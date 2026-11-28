@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { createPortal } from 'react-dom';
 import { Check, Search, Users } from 'lucide-react';
 import type { ChatConversation, ChatUser } from '@kuvert/shared';
-import { Avatar, Input } from '@/components/ui';
+import { Avatar, Badge, Input } from '@/components/ui';
 import { cn, colorFromString } from '@/lib/utils';
 import { otherMember } from './api';
 
@@ -235,6 +235,7 @@ export function UserPicker({
                   <span className="block truncate text-sm font-medium">{u.name}</span>
                   <span className="block truncate text-xs text-muted">{[u.jobTitle, u.department].filter(Boolean).join(' · ') || u.email}</span>
                 </span>
+                {u.guest && <Badge tone="warning">Gast</Badge>}
                 {multi && (
                   <span
                     className={cn(

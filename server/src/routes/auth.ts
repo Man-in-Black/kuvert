@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import QRCode from 'qrcode';
 import { z } from 'zod';
 import type { AppInfo, LoginResult, TwoFactorSetup, TwoFactorStatus } from '@kuvert/shared';
@@ -9,6 +9,7 @@ import { AppError, BadRequestError } from '../core/errors.js';
 import type { ModuleContext } from '../core/module.js';
 import { placesAvailable } from '../core/places.js';
 import { policies } from '../core/policies.js';
+import { finishSso, passwordLoginAllowed, resolveSsoUser, SSO_COOKIE, SsoError, ssoInfo, ssoLogoutUrl, ssoReady, startSso } from '../core/sso.js';
 import { generateRecoveryCodes, generateSecret, otpauthUrl, verifyTotp } from '../core/totp.js';
 import { sessions, toUser, users } from '../core/users.js';
 import { parse } from './util.js';
@@ -39,6 +40,21 @@ function checkSecondFactor(userId: string, code: string): 'totp' | 'recovery' | 
   return null;
 }
 
+/** Module, die Gäste nutzen dürfen */
+const GUEST_MODULES = new Set(['chat', 'meet', 'notifications']);
+/** Verbundene Chat-Dienste und Gast-Links für Anrufe gibt es für Gäste nicht */
+const GUEST_HIDDEN_FEATURES = new Set(['chatBridges', 'meetGuests']);
+
+/** Feature-Flags für Gäste: nur die der erlaubten Module, ohne verbundene Chat-Dienste */
+function guestFeatures(ctx: ModuleContext): Record<string, boolean> {
+  const f: Record<string, boolean> = {};
+  for (const m of ctx.registry.listModules()) {
+    if (!GUEST_MODULES.has(m.id)) continue;
+    for (const feat of m.features ?? []) if (!GUEST_HIDDEN_FEATURES.has(feat)) f[feat] = true;
+  }
+  return f;
+}
+
 export async function authRoutes(app: FastifyInstance, ctx: ModuleContext) {
   app.get('/api/app', { config: { public: true } }, async (req): Promise<AppInfo> => {
     const user = sessions.resolve(req) ?? null;
@@ -49,13 +65,19 @@ export async function authRoutes(app: FastifyInstance, ctx: ModuleContext) {
       setupRequired: users.count() === 0,
       allowRegistration: p.allowRegistration,
       user,
-      modules: ctx.registry.listModules(),
-      accountTypes: user ? ctx.registry.listAccountTypes().filter((t) => policies.accountTypeAllowed(t.type)) : [],
-      features: { ...ctx.registry.features(), ...(user && placesAvailable() ? { places: true } : {}) },
+      // Gäste: nur Chat, Anrufe und Benachrichtigungen (Server sperrt alles andere ohnehin)
+      modules: user?.isGuest ? ctx.registry.listModules().filter((m) => GUEST_MODULES.has(m.id)) : ctx.registry.listModules(),
+      accountTypes: user && !user.isGuest ? ctx.registry.listAccountTypes().filter((t) => policies.accountTypeAllowed(t.type)) : [],
+      features: user?.isGuest ? guestFeatures(ctx) : { ...ctx.registry.features(), ...(user && placesAvailable() ? { places: true } : {}) },
       vapidPublicKey: (ctx.kv.get<string>('push', 'vapidPublicKey') ?? config.vapid.publicKey) || null,
       publicUrl: config.publicUrl,
-      policies: { require2fa: p.require2fa, usersCanCreateApiTokens: p.usersCanCreateApiTokens },
+      policies: {
+        require2fa: p.require2fa,
+        usersCanCreateApiTokens: p.usersCanCreateApiTokens && !user?.isGuest,
+        usersCanInviteGuests: !!user && !user.isGuest && (p.usersCanInviteGuests || user.isAdmin),
+      },
       apiDocsUrl: '/api/docs',
+      sso: ssoInfo(),
     };
   });
 
@@ -76,6 +98,10 @@ export async function authRoutes(app: FastifyInstance, ctx: ModuleContext) {
     if (!row) {
       audit.log('auth.login_failed', { req, actorId: null, details: { email: body.email } });
       throw new AppError(401, 'invalid_credentials', 'E-Mail oder Passwort falsch');
+    }
+    if (!passwordLoginAllowed(row)) {
+      audit.log('auth.login_failed', { req, actorId: row.id, details: { reason: 'sso_only' } });
+      throw new AppError(403, 'password_login_disabled', 'Die Anmeldung mit Passwort ist abgeschaltet – bitte per SSO anmelden');
     }
     if (row.totp_enabled) {
       const ticket = randomId(24);
@@ -107,7 +133,7 @@ export async function authRoutes(app: FastifyInstance, ctx: ModuleContext) {
   });
 
   app.post('/api/auth/register', { config: { public: true, rateLimit: { max: 5, timeWindow: '1 minute' } } }, async (req, reply) => {
-    if (!policies.get().allowRegistration) throw new AppError(403, 'registration_disabled', 'Registrierung ist deaktiviert');
+    if (!policies.get().allowRegistration || !passwordLoginAllowed(null)) throw new AppError(403, 'registration_disabled', 'Registrierung ist deaktiviert');
     const body = parse(registration, req.body);
     const user = await users.create(body);
     sessions.create(reply, req, user.id);
@@ -115,9 +141,67 @@ export async function authRoutes(app: FastifyInstance, ctx: ModuleContext) {
     return { user } satisfies LoginResult;
   });
 
+  /** Abmelden; bei SSO-Sitzungen ggf. mit Adresse zum Abmelden beim Anbieter */
   app.post('/api/auth/logout', { config: { public: true } }, async (req, reply) => {
+    const sso = sessions.resolveWithId(req)?.sso ?? false;
     sessions.destroy(req, reply);
-    return { ok: true };
+    const redirect = sso ? await ssoLogoutUrl() : null;
+    return { ok: true, redirect };
+  });
+
+  /* ═════════════════════════════ SSO (OIDC) ═════════════════════════════ */
+
+  const ssoFail = (reply: FastifyReply, code: string) => {
+    reply.clearCookie(SSO_COOKIE, { path: '/api/auth/sso' });
+    return reply.redirect(`/?sso_error=${encodeURIComponent(code)}`);
+  };
+
+  /** Leitet zum Anbieter weiter */
+  app.get('/api/auth/sso/start', { config: { public: true, rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
+    if (!ssoReady()) return ssoFail(reply, 'unavailable');
+    try {
+      const { url, state } = await startSso();
+      reply.setCookie(SSO_COOKIE, state, {
+        path: '/api/auth/sso',
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: config.secureCookies,
+        maxAge: 600,
+        signed: true,
+      });
+      return reply.redirect(url);
+    } catch (err) {
+      req.log.error({ err }, 'SSO: Anbieter nicht erreichbar');
+      return ssoFail(reply, 'unreachable');
+    }
+  });
+
+  /** Rückkehr vom Anbieter */
+  app.get('/api/auth/sso/callback', { config: { public: true, rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
+    const q = req.query as Record<string, string | undefined>;
+    if (!ssoReady()) return ssoFail(reply, 'unavailable');
+    if (q.error) {
+      audit.log('auth.sso_failed', { req, actorId: null, details: { reason: q.error, description: q.error_description?.slice(0, 200) } });
+      return ssoFail(reply, q.error === 'access_denied' ? 'denied' : 'failed');
+    }
+    if (!q.code || !q.state) return ssoFail(reply, 'state');
+    const raw = req.cookies[SSO_COOKIE];
+    const unsigned = raw ? req.unsignCookie(raw) : undefined;
+    try {
+      const identity = await finishSso({ code: q.code, state: q.state, cookieState: unsigned?.valid ? (unsigned.value ?? undefined) : undefined });
+      const { row, created, linked } = await resolveSsoUser(identity);
+      reply.clearCookie(SSO_COOKIE, { path: '/api/auth/sso' });
+      sessions.create(reply, req, row.id, { sso: true });
+      if (created) audit.log('auth.sso_user_created', { req, actorId: row.id });
+      if (linked) audit.log('auth.sso_linked', { req, actorId: row.id, details: { emailVerified: identity.emailVerified } });
+      audit.log('auth.login', { req, actorId: row.id, details: { sso: true } });
+      return reply.redirect('/');
+    } catch (err) {
+      const code = err instanceof SsoError ? err.code : 'failed';
+      if (!(err instanceof SsoError) || code === 'failed') req.log.warn({ err }, 'SSO-Anmeldung fehlgeschlagen');
+      audit.log('auth.sso_failed', { req, actorId: null, details: { reason: code, message: (err as Error).message?.slice(0, 200) } });
+      return ssoFail(reply, code);
+    }
   });
 
   app.get('/api/auth/me', async (req) => req.user);

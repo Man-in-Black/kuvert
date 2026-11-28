@@ -122,6 +122,19 @@ export interface AdminUser extends User {
   accountCount: number;
   sessionCount: number;
   profile: UserProfile;
+  /** Gast: von wem eingeladen */
+  invitedBy?: string | null;
+  /** Mitglied dieser Sichtbarkeitsgruppen */
+  groupIds: string[];
+}
+
+/** Vom Admin gepflegte Gruppe: Mitglieder sehen sich gegenseitig im Chat (wichtig für Gäste) */
+export interface UserGroup {
+  id: string;
+  name: string;
+  description: string | null;
+  memberIds: string[];
+  createdAt: string;
 }
 
 export interface SystemPolicies {
@@ -135,6 +148,8 @@ export interface SystemPolicies {
   /** Maximale Anzahl Konten pro Benutzer (0 = unbegrenzt) */
   maxAccountsPerUser: number;
   usersCanCreateApiTokens: boolean;
+  /** Alle Benutzer dürfen Gäste in Chats einladen (Admins immer) */
+  usersCanInviteGuests: boolean;
 }
 
 export interface AuditEntry {
@@ -202,7 +217,7 @@ export interface AdminModulesView {
 
 /* ───────────────────────────── Dienste (OAuth-Apps, KI) ───────────────────────────── */
 
-export type ServiceKey = 'microsoft' | 'google' | 'ai' | 'search' | 'places';
+export type ServiceKey = 'microsoft' | 'google' | 'ai' | 'search' | 'places' | 'sso';
 
 /** Herkunft eines Werts: im Admin-Bereich gesetzt, aus der .env oder Standardwert */
 export type SettingSource = 'admin' | 'env' | 'default';
@@ -227,8 +242,14 @@ export interface ServiceSettingsView {
   ai: Record<'enabled' | 'backend' | 'baseUrl' | 'model' | 'apiKey' | 'temperature', ServiceFieldState>;
   search: Record<'enabled' | 'url' | 'apiKey' | 'indexBodies' | 'maxAgeDays' | 'includeTrash' | 'syncIntervalMin', ServiceFieldState>;
   places: Record<'osmEnabled' | 'photonUrl', ServiceFieldState>;
+  sso: Record<
+    'enabled' | 'issuer' | 'clientId' | 'clientSecret' | 'scopes' | 'buttonLabel' | 'passwordLogin' | 'autoCreate' | 'allowedGroup' | 'adminGroup' | 'logoutAtProvider',
+    ServiceFieldState
+  >;
   publicUrl: string;
   redirectUri: string;
+  /** Redirect-URI für die Anmeldung per SSO (OIDC) */
+  ssoRedirectUri: string;
 }
 
 /**

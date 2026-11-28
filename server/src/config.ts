@@ -73,6 +73,27 @@ export interface ServiceConfig {
     /** Photon-Instanz, Standard ist der öffentliche Server von komoot (fair use) */
     photonUrl: string;
   };
+  /** Anmeldung über einen OpenID-Connect-Anbieter (Authentik, Keycloak, Entra ID, …) */
+  sso: {
+    enabled: boolean;
+    /** Issuer-URL, z. B. https://auth.firma.de/application/o/kuvert/ */
+    issuer: string;
+    clientId: string;
+    clientSecret: string;
+    /** Angefragte Scopes (Leerzeichen-getrennt) */
+    scopes: string;
+    buttonLabel: string;
+    /** false = Passwort-Anmeldung nur noch für Administratoren (Notzugang) */
+    passwordLogin: boolean;
+    /** Unbekannte Benutzer beim ersten SSO-Login automatisch anlegen */
+    autoCreate: boolean;
+    /** Nur Mitglieder dieser Gruppe (Claim "groups") dürfen sich anmelden – leer = alle */
+    allowedGroup: string;
+    /** Mitglieder dieser Gruppe werden Administratoren, alle anderen nicht – leer = Admin-Rechte nicht abgleichen */
+    adminGroup: string;
+    /** Beim Abmelden auch die Sitzung beim Anbieter beenden (end_session_endpoint) */
+    logoutAtProvider: boolean;
+  };
 }
 
 export type ServiceOverrides = { [K in keyof ServiceConfig]?: Partial<ServiceConfig[K]> };
@@ -108,6 +129,19 @@ const envDefaults: ServiceConfig = {
   places: {
     osmEnabled: env('PLACES_OSM_ENABLED', 'true') !== 'false',
     photonUrl: env('PHOTON_URL', 'https://photon.komoot.io').replace(/\/+$/, ''),
+  },
+  sso: {
+    enabled: env('OIDC_ENABLED', 'false') === 'true',
+    issuer: env('OIDC_ISSUER'),
+    clientId: env('OIDC_CLIENT_ID'),
+    clientSecret: env('OIDC_CLIENT_SECRET'),
+    scopes: env('OIDC_SCOPES', 'openid email profile'),
+    buttonLabel: env('OIDC_BUTTON_LABEL', 'Mit SSO anmelden'),
+    passwordLogin: env('OIDC_PASSWORD_LOGIN', 'true') !== 'false',
+    autoCreate: env('OIDC_AUTO_CREATE', 'true') !== 'false',
+    allowedGroup: env('OIDC_ALLOWED_GROUP'),
+    adminGroup: env('OIDC_ADMIN_GROUP'),
+    logoutAtProvider: env('OIDC_LOGOUT_AT_PROVIDER', 'false') === 'true',
   },
 };
 
@@ -171,6 +205,10 @@ export const config = {
   get places(): ServiceConfig['places'] {
     return merged('places');
   },
+  /** Anmeldung per SSO (OIDC) – .env-Vorgabe, im Admin-Bereich überschreibbar */
+  get sso(): ServiceConfig['sso'] {
+    return merged('sso');
+  },
   /** Ursprüngliche Werte aus der Umgebung (.env), ohne Admin-Überschreibungen */
   envDefaults,
   vapid: {
@@ -193,6 +231,10 @@ export const config = {
   /** Redirect-URI für alle OAuth-Provider */
   get oauthRedirectUri() {
     return `${publicUrl}/api/oauth/callback`;
+  },
+  /** Redirect-URI für die Anmeldung per SSO (OIDC) */
+  get ssoRedirectUri() {
+    return `${publicUrl}/api/auth/sso/callback`;
   },
 };
 

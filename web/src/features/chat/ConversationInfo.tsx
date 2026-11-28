@@ -2,13 +2,26 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ExternalLink, LogOut, Mail, MoreHorizontal, Shield, ShieldOff, UserMinus, UserPlus } from 'lucide-react';
+import { ExternalLink, Link2, LogOut, Mail, MoreHorizontal, Shield, ShieldOff, UserMinus, UserPlus } from 'lucide-react';
 import type { ChatConversation } from '@kuvert/shared';
 import { Badge, Button, Dropdown, Field, Input, Modal, Spinner, Textarea, useConfirm } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
-import { openCompose } from '@/features/mail/compose-api';
-import { chatApi, chatKeys, conversationTitle, otherMember, patchConversations, replaceConversation, useChatUsers, useMe, useParticipants, useUserMap } from './api';
+import { canCompose, openCompose } from '@/features/mail/compose-api';
+import {
+  chatApi,
+  chatKeys,
+  conversationTitle,
+  otherMember,
+  patchConversations,
+  replaceConversation,
+  useCanInviteGuests,
+  useChatUsers,
+  useMe,
+  useParticipants,
+  useUserMap,
+} from './api';
 import { ConversationAvatar, UserAvatar, UserPicker } from './components';
+import { GuestInviteDialog } from './GuestInviteDialog';
 
 export function ConversationInfo({ conversation: c, onClose }: { conversation: ChatConversation; onClose: () => void }) {
   return (
@@ -98,13 +111,16 @@ function DirectInfo({ c }: { c: ChatConversation }) {
         <div className="text-lg font-semibold">{u.name}</div>
         <div className="text-sm text-muted">{u.email}</div>
         {(u.jobTitle || u.department) && <div className="mt-1 text-sm">{[u.jobTitle, u.department].filter(Boolean).join(' · ')}</div>}
-        <div className="mt-2">
+        <div className="mt-2 flex justify-center gap-1.5">
           {u.disabled ? <Badge tone="danger">Gesperrt</Badge> : u.online ? <Badge tone="success">Online</Badge> : <Badge>Offline</Badge>}
+          {u.guest && <Badge tone="warning">Gast</Badge>}
         </div>
       </div>
-      <Button icon={<Mail className="h-4 w-4" />} onClick={() => openCompose({ to: [{ name: u.name, address: u.email }] })}>
-        E-Mail schreiben
-      </Button>
+      {canCompose() && (
+        <Button icon={<Mail className="h-4 w-4" />} onClick={() => openCompose({ to: [{ name: u.name, address: u.email }] })}>
+          E-Mail schreiben
+        </Button>
+      )}
     </div>
   );
 }
@@ -121,6 +137,8 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
   const [toAdd, setToAdd] = useState<string[]>([]);
+  const [inviting, setInviting] = useState(false);
+  const canInvite = useCanInviteGuests();
   const isOwner = c.myRole === 'owner';
   const dirty = name.trim() !== (c.name ?? '') || description.trim() !== (c.description ?? '');
 
@@ -175,9 +193,16 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
       <div>
         <div className="mb-2 flex items-center justify-between">
           <div className="text-sm font-semibold">{c.members.length} Mitglieder</div>
-          <Button size="sm" variant={adding ? 'ghost' : 'soft'} icon={<UserPlus className="h-4 w-4" />} onClick={() => setAdding((a) => !a)}>
-            {adding ? 'Abbrechen' : 'Hinzufügen'}
-          </Button>
+          <div className="flex gap-1.5">
+            {canInvite && !adding && (
+              <Button size="sm" variant="ghost" icon={<Link2 className="h-4 w-4" />} onClick={() => setInviting(true)}>
+                Gast einladen
+              </Button>
+            )}
+            <Button size="sm" variant={adding ? 'ghost' : 'soft'} icon={<UserPlus className="h-4 w-4" />} onClick={() => setAdding((a) => !a)}>
+              {adding ? 'Abbrechen' : 'Hinzufügen'}
+            </Button>
+          </div>
         </div>
 
         {adding ? (
@@ -221,6 +246,7 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
                     </span>
                     <span className="block truncate text-xs text-muted">{u?.email}</span>
                   </span>
+                  {u?.guest && <Badge tone="warning">Gast</Badge>}
                   {m.role === 'owner' && <Badge tone="primary">Admin</Badge>}
                   {isOwner && !self && (
                     <Dropdown
@@ -260,6 +286,7 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
         </Button>
       </div>
       {dialog}
+      {inviting && <GuestInviteDialog conversationId={c.id} conversationName={c.name} onClose={() => setInviting(false)} />}
     </div>
   );
 }

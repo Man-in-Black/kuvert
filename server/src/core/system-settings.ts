@@ -65,6 +65,23 @@ export const SERVICE_FIELDS: { [K in ServiceKey]: Record<keyof ServiceConfig[K],
     osmEnabled: { type: 'boolean', env: ['PLACES_OSM_ENABLED'] },
     photonUrl: { type: 'string', env: ['PHOTON_URL'], validate: urlCheck },
   },
+  sso: {
+    enabled: { type: 'boolean', env: ['OIDC_ENABLED'] },
+    issuer: { type: 'string', env: ['OIDC_ISSUER'], validate: urlCheck },
+    clientId: { type: 'string', env: ['OIDC_CLIENT_ID'] },
+    clientSecret: { type: 'secret', env: ['OIDC_CLIENT_SECRET'] },
+    scopes: {
+      type: 'string',
+      env: ['OIDC_SCOPES'],
+      validate: (v) => (typeof v === 'string' && !v.split(/\s+/).includes('openid') ? 'Die Scopes müssen „openid“ enthalten' : null),
+    },
+    buttonLabel: { type: 'string', env: ['OIDC_BUTTON_LABEL'] },
+    passwordLogin: { type: 'boolean', env: ['OIDC_PASSWORD_LOGIN'] },
+    autoCreate: { type: 'boolean', env: ['OIDC_AUTO_CREATE'] },
+    allowedGroup: { type: 'string', env: ['OIDC_ALLOWED_GROUP'] },
+    adminGroup: { type: 'string', env: ['OIDC_ADMIN_GROUP'] },
+    logoutAtProvider: { type: 'boolean', env: ['OIDC_LOGOUT_AT_PROVIDER'] },
+  },
 };
 
 const KEYS = Object.keys(SERVICE_FIELDS) as ServiceKey[];
@@ -134,8 +151,10 @@ export const systemSettings = {
       ai: build('ai') as ServiceSettingsView['ai'],
       search: build('search') as ServiceSettingsView['search'],
       places: build('places') as ServiceSettingsView['places'],
+      sso: build('sso') as ServiceSettingsView['sso'],
       publicUrl: config.publicUrl,
       redirectUri: config.oauthRedirectUri,
+      ssoRedirectUri: config.ssoRedirectUri,
     };
   },
 

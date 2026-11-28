@@ -236,6 +236,8 @@ export function systemText(body: string, users: Map<string, ChatUser>, me: strin
       return `${actor} ${self ? 'hast' : 'hat'} ${names} hinzugefügt`;
     case 'removed':
       return `${actor} ${self ? 'hast' : 'hat'} ${names} entfernt`;
+    case 'joined':
+      return `${actor} ${self ? 'bist' : 'ist'} über eine Einladung von ${(e.userIds ?? []).map((id) => (id === me ? 'dir' : userName(id, users, me))).join(', ')} beigetreten`;
     case 'left':
       return `${actor} ${self ? 'hast' : 'hat'} die Gruppe verlassen`;
     case 'renamed':

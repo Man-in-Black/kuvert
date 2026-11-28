@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { X } from 'lucide-react';
+import { UserPlus, X } from 'lucide-react';
 import type { ChatUser } from '@kuvert/shared';
 import { Button, Field, Input, Modal, Select, Spinner, Tabs } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
-import { chatApi, replaceConversation, useChatUsers, useConnections, useMe, useRemoteUsers, useUserMap } from './api';
+import { chatApi, replaceConversation, useCanInviteGuests, useChatUsers, useConnections, useMe, useRemoteUsers, useUserMap } from './api';
 import { UserPicker } from './components';
+import { GuestInviteDialog } from './GuestInviteDialog';
 
 export type NewChatMode = 'direct' | 'group';
 
@@ -26,6 +27,8 @@ export function NewChatDialog({
   const me = useMe();
   const users = useUserMap();
   const { data: all, isLoading } = useChatUsers();
+  const canInvite = useCanInviteGuests();
+  const [inviting, setInviting] = useState(false);
   const { data: connections } = useConnections();
   const [mode, setMode] = useState<NewChatMode>(initialMode);
   /** '' = Kuvert-Chat, sonst ID der Verbindung (Mattermost/Talk) */
@@ -197,7 +200,26 @@ export function NewChatDialog({
             }}
           />
         )}
+
+        {canInvite && !connection && (
+          <div className="flex items-center justify-between gap-3 rounded-xl bg-surface-2 px-3 py-2 text-xs text-muted">
+            <span>{mode === 'direct' ? 'Person ohne Konto?' : 'Gäste ohne Konto lädst du nach dem Erstellen über die Gruppendetails ein.'}</span>
+            {mode === 'direct' && (
+              <Button size="sm" variant="soft" icon={<UserPlus className="h-4 w-4" />} onClick={() => setInviting(true)}>
+                Gast einladen
+              </Button>
+            )}
+          </div>
+        )}
       </div>
+      {inviting && (
+        <GuestInviteDialog
+          onClose={() => {
+            setInviting(false);
+            onClose();
+          }}
+        />
+      )}
     </Modal>
   );
 }

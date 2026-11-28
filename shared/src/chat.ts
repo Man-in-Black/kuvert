@@ -14,6 +14,8 @@ export interface ChatUser {
   disabled?: boolean;
   /** Text nach "@", mit dem man die Person im Chat erwähnt (Kuvert: E-Mail-Name, Mattermost: Benutzername …) */
   mention?: string;
+  /** Gast (per Einladung, kein Mitarbeiter) */
+  guest?: boolean;
 }
 
 export interface ChatMember {
@@ -42,7 +44,8 @@ export interface ChatReaction {
 export interface ChatSystemEvent {
   /** 'text' = fertiger Text eines verbundenen Dienstes (Mattermost, Talk, Teams) */
   /** 'call' = Kuvert-Anruf (Modul meet): wird als Anruf-Karte angezeigt */
-  action: 'created' | 'added' | 'removed' | 'left' | 'renamed' | 'text' | 'call';
+  /** 'joined' = über einen Einladungslink beigetreten (actorId = neue Person, userIds = [wer eingeladen hat]) */
+  action: 'created' | 'added' | 'removed' | 'left' | 'renamed' | 'text' | 'call' | 'joined';
   actorId: string;
   userIds?: string[];
   name?: string;
@@ -295,3 +298,48 @@ export function mentionsHandle(body: string, handle: string | null | undefined):
 
 /** Schnell-Reaktionen in der Nachrichtenleiste */
 export const CHAT_QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🎉'] as const;
+
+/* ───────────────────────────── Gast-Einladungen ───────────────────────────── */
+
+/** Einladungslink für eine Person ohne Kuvert-Konto (einmalig gültig) */
+export interface ChatInvite {
+  id: string;
+  createdBy: string;
+  createdByName: string;
+  /** Gruppen-Chat, dem der Gast beitritt (null = keiner) */
+  conversationId: string | null;
+  conversationName: string | null;
+  /** Nach dem Beitritt eine Direktnachricht mit der einladenden Person öffnen */
+  direct: boolean;
+  /** Sichtbarkeitsgruppen, in die der Gast aufgenommen wird (nur Admins) */
+  groupIds: string[];
+  /** Freitext, z. B. Name oder Firma der eingeladenen Person */
+  note: string | null;
+  createdAt: string;
+  expiresAt: string;
+  usedAt: string | null;
+  usedBy: string | null;
+  usedByName: string | null;
+}
+
+export interface ChatInviteCreated {
+  invite: ChatInvite;
+  /** Vollständiger Link – nur jetzt sichtbar */
+  url: string;
+}
+
+/** Öffentliche Infos zu einem Einladungslink (Seite /invite/<token>) */
+export interface ChatInvitePublic {
+  appName: string;
+  inviterName: string;
+  conversationName: string | null;
+  note: string | null;
+  expiresAt: string;
+  /** Anmeldung mit Passwort möglich (sonst nur Beitritt mit bestehendem Konto) */
+  canRegister: boolean;
+}
+
+export interface ChatInviteAccepted {
+  /** Unterhaltung, die nach dem Beitritt geöffnet wird */
+  conversationId: string | null;
+}

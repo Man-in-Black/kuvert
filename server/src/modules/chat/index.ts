@@ -10,18 +10,36 @@
  * Abschalten: KUVERT_DISABLED_MODULES=chat · nur die Anbindungen: CHAT_BRIDGES=false
  */
 import { z } from 'zod';
-import { DEFAULT_CHAT_SETTINGS, mentionHandle, mentionsHandle, type ChatConversation, type ChatMessage, type ChatRing, type ChatSettings, type ChatUser, type ServerEvent } from '@kuvert/shared';
+import {
+  DEFAULT_CHAT_SETTINGS,
+  mentionHandle,
+  mentionsHandle,
+  type ChatConversation,
+  type ChatInvite,
+  type ChatInviteAccepted,
+  type ChatInviteCreated,
+  type ChatInvitePublic,
+  type ChatMessage,
+  type ChatRing,
+  type ChatSettings,
+  type ChatUser,
+  type LoginResult,
+  type ServerEvent,
+} from '@kuvert/shared';
+import { config } from '../../config.js';
+import { passwordLoginAllowed } from '../../core/sso.js';
+import { policies } from '../../core/policies.js';
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError, NotFoundError } from '../../core/errors.js';
 import { defineModule, type ModuleContext } from '../../core/module.js';
 import { uploads } from '../../core/uploads.js';
-import { users } from '../../core/users.js';
+import { sessions, users } from '../../core/users.js';
 import { parse, sendFile } from '../../routes/util.js';
 import { pushStore } from '../notifications/push.js';
 import { bridgeMigrations, extPrefs, isExternalId, parseExtId, previewText as extPreview } from './bridges/common.js';
 import { gifFile } from './bridges/gif.js';
 import { BridgeManager } from './bridges/manager.js';
-import { MAX_ATTACHMENTS, MAX_BODY, PAGE_SIZE, chatStore, migrations } from './store.js';
+import { MAX_ATTACHMENTS, MAX_BODY, PAGE_SIZE, chatInvites, chatStore, migrations } from './store.js';
 
 let ctxRef: ModuleContext | null = null;
 let manager: BridgeManager | null = null;
@@ -247,6 +265,7 @@ export default defineModule({
       try {
         const n = chatStore.cleanupOrphans();
         if (n) ctx.log.info(`Chat: ${n} verwaiste Unterhaltung(en) entfernt`);
+        chatInvites.cleanup();
       } catch (err) {
         ctx.log.warn({ err }, 'Chat-Aufräumen fehlgeschlagen');
       }
@@ -266,8 +285,8 @@ export default defineModule({
   routes(app, ctx) {
     /* ─────────── Benutzer ─────────── */
 
-    /** Alle Benutzer der Instanz mit Online-Status (Verzeichnis für neue Chats und Namen) */
-    app.get('/users', async () => chatStore.directory(new Set(ctx.bus.onlineUserIds())));
+    /** Sichtbare Benutzer mit Online-Status (Verzeichnis für neue Chats und Namen) – Gäste sehen nur gemeinsame Kontakte */
+    app.get('/users', async (req) => chatStore.directory(new Set(ctx.bus.onlineUserIds()), req.user.id));
 
     /* ─────────── Unterhaltungen ─────────── */
 
@@ -509,6 +528,102 @@ export default defineModule({
       if (!manager) return own;
       const ext = await manager.search(req.user.id, q.slice(0, 200));
       return [...own, ...ext].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 80);
+    });
+
+    /* ─────────── Gäste einladen ─────────── */
+
+    /** Einladungslink für eine Person ohne Konto (Gruppen-Chat oder Direktnachricht mit mir) */
+    app.post('/invites', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (req): Promise<ChatInviteCreated> => {
+      const body = parse(
+        z.object({
+          conversationId: z.string().max(100).nullish(),
+          direct: z.boolean().optional(),
+          groupIds: z.array(z.string().max(100)).max(50).optional(),
+          note: z.string().trim().max(200).nullish(),
+          days: z.number().int().min(1).max(30).default(7),
+        }),
+        req.body ?? {},
+      );
+      if (req.user.isGuest) throw new AppError(403, 'forbidden', 'Gäste können keine weiteren Personen einladen');
+      if (!req.user.isAdmin && !policies.get().usersCanInviteGuests) throw new AppError(403, 'forbidden', 'Gäste einladen ist in dieser Instanz abgeschaltet');
+      let conversationId: string | null = null;
+      if (body.conversationId) {
+        notExternal(body.conversationId);
+        chatStore.requireMember(body.conversationId, req.user.id);
+        // Direktnachrichten lassen sich nicht erweitern → Einladung in eine eigene Direktnachricht
+        if (chatStore.conversationRow(body.conversationId).kind === 'group') conversationId = body.conversationId;
+      }
+      // Sichtbarkeitsgruppen vergibt nur der Admin
+      const groupIds = req.user.isAdmin ? (body.groupIds ?? []) : [];
+      const direct = body.direct ?? !conversationId;
+      const { invite, token } = chatInvites.create({ createdBy: req.user.id, conversationId, direct, groupIds, note: body.note, days: body.days });
+      audit.log('chat.guest_invited', { req, details: { inviteId: invite.id, conversationId, direct, groupIds: invite.groupIds, note: invite.note } });
+      return { invite, url: `${config.publicUrl}/invite/${token}` };
+    });
+
+    /** Eigene Einladungen; Admins mit ?all=1 alle */
+    app.get<{ Querystring: { all?: string } }>('/invites', async (req): Promise<ChatInvite[]> => {
+      if (req.user.isGuest) return [];
+      return chatInvites.list(req.user.isAdmin && req.query.all === '1' ? null : req.user.id);
+    });
+
+    app.delete<IdParams>('/invites/:id', async (req) => {
+      chatInvites.revoke(req.params.id, req.user.id, req.user.isAdmin);
+      audit.log('chat.guest_invite_revoked', { req, details: { inviteId: req.params.id } });
+      return { ok: true };
+    });
+
+    /** Öffentlich: Angaben zur Einladung für die Beitrittsseite */
+    app.get<{ Params: { token: string } }>(
+      '/join/:token',
+      { config: { public: true, rateLimit: { max: 30, timeWindow: '1 minute' } } },
+      async (req): Promise<ChatInvitePublic> => {
+        const r = chatInvites.validate(req.params.token);
+        return { appName: config.appName, ...chatInvites.publicInfo(r), canRegister: passwordLoginAllowed({ is_admin: 0, is_guest: 1 }) };
+      },
+    );
+
+    /** Einladung einlösen: Mitglieder benachrichtigen */
+    const afterAccept = (userId: string, res: ReturnType<typeof chatInvites.accept>) => {
+      for (const m of res.messages) {
+        publishMessage(m);
+        publishToMembers(m.conversationId, { type: 'chat.conversation', conversationId: m.conversationId });
+      }
+      if (res.directCreated) publishTo([userId], { type: 'chat.conversation', conversationId: res.directCreated });
+    };
+
+    /** Öffentlich: als Gast mit neuem Konto beitreten (Name, E-Mail, Passwort) */
+    app.post<{ Params: { token: string } }>(
+      '/join/:token/register',
+      { config: { public: true, rateLimit: { max: 5, timeWindow: '1 minute' } } },
+      async (req, reply): Promise<LoginResult & ChatInviteAccepted> => {
+        const body = parse(z.object({ name: z.string().trim().min(1).max(200), email: z.string().trim().email().max(200), password: z.string().min(8).max(500) }), req.body);
+        const invite = chatInvites.validate(req.params.token);
+        if (users.byEmail(body.email)) {
+          throw new AppError(409, 'exists', 'Für diese E-Mail-Adresse gibt es schon ein Konto – bitte anmelden und die Einladung danach annehmen');
+        }
+        const user = await users.create({ ...body, isGuest: true, invitedBy: invite.created_by });
+        let res: ReturnType<typeof chatInvites.accept>;
+        try {
+          res = chatInvites.accept(invite, user.id);
+        } catch (err) {
+          users.delete(user.id); // Link wurde parallel eingelöst → kein verwaistes Gastkonto
+          throw err;
+        }
+        sessions.create(reply, req, user.id);
+        audit.log('chat.guest_joined', { req, actorId: user.id, details: { inviteId: invite.id, invitedBy: invite.created_by, email: user.email } });
+        afterAccept(user.id, res);
+        return { user: users.get(user.id)!, conversationId: res.conversationId };
+      },
+    );
+
+    /** Mit bestehendem Konto beitreten (angemeldet) */
+    app.post<{ Params: { token: string } }>('/join/:token/accept', async (req): Promise<ChatInviteAccepted> => {
+      const invite = chatInvites.validate(req.params.token);
+      const res = chatInvites.accept(invite, req.user.id);
+      audit.log('chat.guest_invite_accepted', { req, details: { inviteId: invite.id, invitedBy: invite.created_by } });
+      afterAccept(req.user.id, res);
+      return { conversationId: res.conversationId };
     });
 
     /* ─────────── Dateien ─────────── */

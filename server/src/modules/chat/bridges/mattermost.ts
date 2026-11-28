@@ -164,6 +164,17 @@ const WEBHOOK_PREFIX = 'webhook:';
 
 const isTrue = (v: unknown) => v === true || v === 'true';
 
+/**
+ * Status abfragen: Mattermost meldet status_change per WebSocket nur an die betroffene Person
+ * selbst – die eigene Weboberfläche fragt die Status deshalb jede Minute ab. Kuvert ebenso.
+ */
+const STATUS_POLL = 60_000;
+/** Höchstzahl abgefragter Personen je Durchlauf (Mattermost erlaubt 200 je Anfrage) */
+const STATUS_MAX = 1000;
+
+/** Angemeldet = alles außer "offline" (auch abwesend und "nicht stören") */
+const mmOnline = (status: string | undefined) => !!status && status !== 'offline';
+
 /** Mattermost-Markdown der Anhänge → Chat-Markdown (Emoji-Kürzel, Überschriften als Fettschrift) */
 function mmText(s: string): string {
   return replaceShortcodes(s)
@@ -273,6 +284,8 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
   /** Calls-Plugin vorhanden (null = unbekannt) */
   private callsAvailable: boolean | null = null;
   private callTimers = new Map<string, NodeJS.Timeout>();
+  private statusTimer: NodeJS.Timeout | null = null;
+  private statusPolling = false;
 
   constructor(conn: ConnectionRecord, host: BridgeHost) {
     super(conn, host);
@@ -348,6 +361,29 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
     if (!ids.length) return;
     const list = await this.api<{ user_id: string; status: string }[]>('/users/status/ids', { method: 'POST', body: ids }).catch(() => []);
     for (const s of list) this.statuses.set(s.user_id, s.status);
+  }
+
+  /** Status bekannter Personen (Direktnachrichten und bisher gesehene) neu abfragen und Änderungen melden */
+  private async pollStatuses() {
+    if (this.stopped || this.statusPolling || !this.host.online()) return;
+    this.statusPolling = true;
+    try {
+      const ids = new Set(this.statuses.keys());
+      for (const ch of this.channels.values()) {
+        const other = this.otherOf(ch);
+        if (other) ids.add(other);
+      }
+      ids.delete(this.conn.remoteUserId);
+      const list = [...ids].slice(0, STATUS_MAX);
+      const before = new Map(list.map((id) => [id, mmOnline(this.statuses.get(id))]));
+      for (let i = 0; i < list.length; i += 200) await this.loadStatuses(list.slice(i, i + 200));
+      for (const id of list) {
+        const online = mmOnline(this.statuses.get(id));
+        if (online !== before.get(id)) this.host.publish({ type: 'chat.presence', userId: this.uid(id)!, online });
+      }
+    } finally {
+      this.statusPolling = false;
+    }
   }
 
   private async getTeams(): Promise<MmTeam[]> {
@@ -471,7 +507,7 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
       name: mmDisplayName(u),
       email: u.email ?? '',
       avatarUrl: this.avatarUrl(u.id),
-      online: this.statuses.get(u.id) === 'online',
+      online: mmOnline(this.statuses.get(u.id)),
       jobTitle: u.position || undefined,
       disabled: (u.delete_at ?? 0) > 0 || undefined,
       mention: u.username || undefined,
@@ -959,14 +995,23 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
     this.stopped = false;
     this.host.setStatus('connecting');
     this.connect();
+    this.statusTimer = setInterval(() => void this.pollStatuses(), STATUS_POLL);
+    this.statusTimer.unref();
+  }
+
+  /** Kuvert-Benutzer kommt online → Status sofort auffrischen statt bis zur nächsten Runde zu warten */
+  presence(online: boolean) {
+    if (online) void this.pollStatuses();
   }
 
   stop() {
     this.stopped = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.statusTimer) clearInterval(this.statusTimer);
     this.reconnectTimer = null;
     this.pingTimer = null;
+    this.statusTimer = null;
     for (const t of this.callTimers.values()) clearTimeout(t);
     this.callTimers.clear();
     try {
@@ -1100,7 +1145,7 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
       case 'status_change': {
         if (!data.user_id) return;
         this.statuses.set(data.user_id, data.status);
-        this.host.publish({ type: 'chat.presence', userId: this.uid(data.user_id)!, online: data.status === 'online' });
+        this.host.publish({ type: 'chat.presence', userId: this.uid(data.user_id)!, online: mmOnline(data.status) });
         return;
       }
       case 'user_removed': {

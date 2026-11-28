@@ -616,7 +616,10 @@ export const meetCalls = {
     const c = requireCall(callId);
     requireParticipant(c, byUserId);
     const caller = userName(byUserId);
+    // Nur Personen, die man auch im Chat sieht (Gäste sehen nicht alle Benutzer)
+    const visible = chatStore.visibleUserIds(byUserId);
     for (const id of new Set(userIds)) {
+      if (!visible.has(id)) continue;
       const u = users.get(id);
       if (!u || users.require(id).disabled || c.participants.has(id)) continue;
       c.invited.add(id);

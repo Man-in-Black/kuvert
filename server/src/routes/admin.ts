@@ -12,9 +12,11 @@ import type { ModuleContext } from '../core/module.js';
 import { envAllows, moduleAvailable, moduleSettings, restartable } from '../core/module-settings.js';
 import { allModules } from '../modules/index.js';
 import { policies } from '../core/policies.js';
+import { userGroups } from '../core/groups.js';
 import { apiTokens } from '../core/tokens.js';
 import { sessions, users } from '../core/users.js';
 import { systemSettings } from '../core/system-settings.js';
+import { testSso } from '../core/sso.js';
 import { createBackend } from '../modules/ai/backends.js';
 import { parse } from './util.js';
 
@@ -40,7 +42,8 @@ function dirSize(dir: string): number {
 export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
   // Alle Routen unter /api/admin erfordern Admin-Rechte
   app.addHook('preHandler', async (req) => {
-    if (req.url.startsWith('/api/admin/')) requireAdmin(req);
+    // Routenmuster statt roher URL (der Router dekodiert /api/%61dmin/… zu /api/admin/…)
+    if ((req.routeOptions.url ?? req.url).startsWith('/api/admin/')) requireAdmin(req);
   });
 
   app.get('/api/admin/overview', async (): Promise<AdminOverview> => {
@@ -84,11 +87,12 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
         password: z.string().min(8),
         isAdmin: z.boolean().optional(),
         mustChangePassword: z.boolean().optional(),
+        isGuest: z.boolean().optional(),
       }),
       req.body,
     );
-    const user = await users.create(body);
-    audit.log('admin.user_created', { req, userId: user.id, details: { email: user.email, isAdmin: !!body.isAdmin } });
+    const user = await users.create({ ...body, invitedBy: body.isGuest ? req.user.id : null });
+    audit.log('admin.user_created', { req, userId: user.id, details: { email: user.email, isAdmin: !!user.isAdmin, isGuest: !!body.isGuest } });
     return user;
   });
 
@@ -101,13 +105,19 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
 
   app.patch<{ Params: { id: string } }>('/api/admin/users/:id', async (req) => {
     const body = parse(
-      z.object({ name: z.string().min(1).max(200).optional(), email: z.string().email().optional(), isAdmin: z.boolean().optional(), disabled: z.boolean().optional() }),
+      z.object({
+        name: z.string().min(1).max(200).optional(),
+        email: z.string().email().optional(),
+        isAdmin: z.boolean().optional(),
+        disabled: z.boolean().optional(),
+        isGuest: z.boolean().optional(),
+      }),
       req.body,
     );
-    if (req.params.id === req.user.id && (body.disabled || body.isAdmin === false)) {
+    if (req.params.id === req.user.id && (body.disabled || body.isAdmin === false || body.isGuest)) {
       throw new BadRequestError('Eigenes Konto kann nicht deaktiviert oder herabgestuft werden');
     }
-    guardLastAdmin(req.params.id, body.isAdmin === false || body.disabled === true);
+    guardLastAdmin(req.params.id, body.isAdmin === false || body.disabled === true || body.isGuest === true);
     const user = users.update(req.params.id, body);
     audit.log('admin.user_updated', { req, userId: req.params.id, details: body });
     return user;
@@ -138,6 +148,16 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
     return { ok: true };
   });
 
+  /** SSO-Verknüpfung lösen: der nächste SSO-Login ordnet wieder über die E-Mail-Adresse zu */
+  app.post<{ Params: { id: string } }>('/api/admin/users/:id/unlink-sso', async (req) => {
+    const row = users.require(req.params.id);
+    if (!row.sso_subject) throw new BadRequestError('Der Benutzer ist nicht mit SSO verknüpft');
+    users.linkSso(row.id, null);
+    sessions.revokeSso(row.id);
+    audit.log('admin.sso_unlinked', { req, userId: row.id });
+    return { ok: true };
+  });
+
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/logout', async (req) => {
     sessions.revokeAll(req.params.id);
     apiTokens.deleteAllForUser(req.params.id);
@@ -148,6 +168,37 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
   app.get<{ Params: { id: string } }>('/api/admin/users/:id/accounts', async (req) => ctx.accounts.list(req.params.id).map((a) => ctx.accounts.toInfo(a)));
 
   app.get<{ Params: { id: string } }>('/api/admin/users/:id/sessions', async (req) => sessions.list(req.params.id));
+
+  /* ───────────── Gruppen (Sichtbarkeit im Chat) ───────────── */
+
+  const groupSchema = z.object({
+    name: z.string().trim().min(1).max(80),
+    description: z.string().max(500).nullish(),
+    memberIds: z.array(z.string().max(100)).max(2000).optional(),
+  });
+
+  app.get('/api/admin/groups', async () => userGroups.list());
+
+  app.post('/api/admin/groups', async (req) => {
+    const body = parse(groupSchema, req.body);
+    const group = userGroups.create(body);
+    audit.log('admin.group_created', { req, details: { id: group.id, name: group.name, members: group.memberIds.length } });
+    return group;
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/admin/groups/:id', async (req) => {
+    const body = parse(groupSchema.partial(), req.body);
+    const group = userGroups.update(req.params.id, body);
+    audit.log('admin.group_updated', { req, details: { id: group.id, name: group.name, members: group.memberIds.length } });
+    return group;
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/admin/groups/:id', async (req) => {
+    const group = userGroups.get(req.params.id);
+    userGroups.delete(req.params.id);
+    audit.log('admin.group_deleted', { req, details: { id: group.id, name: group.name } });
+    return { ok: true };
+  });
 
   /* ───────────── Richtlinien ───────────── */
 
@@ -162,6 +213,7 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
         allowedAccountTypes: z.array(z.string()).optional(),
         maxAccountsPerUser: z.number().int().min(0).max(1000).optional(),
         usersCanCreateApiTokens: z.boolean().optional(),
+        usersCanInviteGuests: z.boolean().optional(),
       }),
       req.body,
     );
@@ -229,6 +281,7 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
         ai: z.record(z.string(), fieldValue).optional(),
         search: z.record(z.string(), fieldValue).optional(),
         places: z.record(z.string(), fieldValue).optional(),
+        sso: z.record(z.string(), fieldValue).optional(),
       }),
       req.body,
     );
@@ -241,6 +294,15 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
     }
     if (changed.length) audit.log('admin.services_updated', { req, details: { fields: changed } });
     return systemSettings.view();
+  });
+
+  /** SSO-Anbieter testen (Discovery mit den gespeicherten Einstellungen) */
+  app.post('/api/admin/services/sso/test', async () => {
+    try {
+      return { ok: true, ...(await testSso()) };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
   });
 
   /** KI-Verbindung testen – optional mit noch nicht gespeicherten Werten */

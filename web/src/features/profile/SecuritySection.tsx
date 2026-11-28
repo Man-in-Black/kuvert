@@ -1,10 +1,10 @@
 import { useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { KeyRound, LockKeyhole, LogOut, Monitor, ShieldCheck, ShieldOff, Smartphone, Tablet, Terminal } from 'lucide-react';
+import { Fingerprint, KeyRound, LockKeyhole, LogOut, Monitor, ShieldCheck, ShieldOff, Smartphone, Tablet, Terminal } from 'lucide-react';
 import type { SessionInfo, TwoFactorStatus } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
-import { qk } from '@/lib/queries';
+import { qk, useAppInfo } from '@/lib/queries';
 import { cn } from '@/lib/utils';
 import { Badge, Button, Card, Field, Input, Modal, PageHeader, Skeleton, useConfirm } from '@/components/ui';
 import { TwoFactorWizard, RecoveryCodes } from '@/pages/TwoFactorWizard';
@@ -16,6 +16,9 @@ const twoFaKey = ['auth', '2fa'] as const;
 const sessionsKey = ['profile', 'sessions'] as const;
 
 export function SecuritySection() {
+  const { data: app } = useAppInfo();
+  // SSO-Benutzer melden sich beim Anbieter an – Passwort und 2FA gibt es dann nur noch für Administratoren (Notzugang)
+  const ssoOnly = !!app?.user?.ssoLinked && !!app.sso && !app.sso.passwordLogin && !app.user.isAdmin;
   return (
     <div className="space-y-5">
       <PageHeader
@@ -23,8 +26,19 @@ export function SecuritySection() {
         title="Sicherheit"
         description="Passwort, Zwei-Faktor-Authentifizierung und angemeldete Geräte verwalten."
       />
-      <TwoFactorCard />
-      <PasswordCard />
+      {app?.user?.ssoLinked && (
+        <Card
+          icon={<Fingerprint />}
+          title="Anmeldung per SSO"
+          description={
+            ssoOnly
+              ? 'Dein Konto ist mit dem Anmeldedienst deiner Organisation verknüpft. Passwort und zweiten Faktor verwaltest du dort.'
+              : 'Dein Konto ist mit dem Anmeldedienst deiner Organisation verknüpft. Passwort und zweiter Faktor hier gelten nur für die Anmeldung mit Passwort.'
+          }
+        />
+      )}
+      {!ssoOnly && <TwoFactorCard />}
+      {!ssoOnly && <PasswordCard />}
       <SessionsCard />
     </div>
   );

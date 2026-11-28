@@ -90,6 +90,9 @@ export function PoliciesSection() {
         <SettingRow label="Benutzer dürfen API-Tokens erstellen" hint="Administratoren können immer Tokens erstellen.">
           <Switch checked={draft.usersCanCreateApiTokens} onChange={(v) => set('usersCanCreateApiTokens', v)} />
         </SettingRow>
+        <SettingRow label="Benutzer dürfen Gäste in Chats einladen" hint="Per Einladungslink; Gäste sehen nur gemeinsame Kontakte. Administratoren können immer einladen.">
+          <Switch checked={draft.usersCanInviteGuests} onChange={(v) => set('usersCanInviteGuests', v)} />
+        </SettingRow>
       </Card>
 
       <Card icon={<Plug />} title="Konten" description="Welche Anbieter Benutzer verbinden dürfen und wie viele Konten erlaubt sind.">

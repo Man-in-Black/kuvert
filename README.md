@@ -29,7 +29,7 @@ Läuft als ein Docker-Container.
 | **KI-Triage** | Neue Mails automatisch nach **Priorität** (hoch/normal/niedrig) und **Kategorie** einordnen: Etikett in der Liste, Filter „Wichtig“, nach Priorität sortieren/filtern, Begründung in der Leseansicht, Korrektur per Klick, als erledigt markieren, eigene Kategorien und Regeln, Webhook `mail.triage` – *Einstellungen → KI-Triage* |
 | **Cloud-Anhänge** | Aus OneDrive / Google Drive / Nextcloud anhängen oder als Freigabelink einfügen; Mail-Anhänge in der Cloud speichern |
 | **Benachrichtigungen** | Echtzeit (SSE), Desktop-Benachrichtigungen, Web Push (auch bei geschlossenem Tab), Terminerinnerungen |
-| **Mehrbenutzer & Admin** | Benutzerverwaltung (anlegen, sperren, Rollen, Passwort-Reset mit Änderungspflicht, 2FA zurücksetzen, überall abmelden), Richtlinien (2FA-Pflicht, Registrierung, Sitzungsdauer, erlaubte Kontotypen, max. Konten), Audit-Log, System-Übersicht |
+| **Mehrbenutzer & Admin** | Anmeldung per **SSO (OpenID Connect)**, z. B. Authentik oder Keycloak, Benutzerverwaltung (anlegen, sperren, Rollen, Passwort-Reset mit Änderungspflicht, 2FA zurücksetzen, überall abmelden), Richtlinien (2FA-Pflicht, Registrierung, Sitzungsdauer, erlaubte Kontotypen, max. Konten), Audit-Log, System-Übersicht |
 | **Profil & Sicherheit** | Profilbild und Stammdaten, Passwort, **2FA per TOTP** (Authenticator-App) mit Wiederherstellungscodes, aktive Sitzungen/Geräte verwalten, Datenexport |
 | **API** | REST-API für alle Funktionen, persönliche **API-Tokens** mit Scopes (read/write/admin), interaktive Doku (OpenAPI/Swagger) unter `/api/docs`, **Webhooks** mit HMAC-Signatur (z. B. für n8n, Node-RED) |
 | **mailcow** | Admin: Postfächer, Domains, Aliasse, Quarantäne, Provisionierung (Postfach + Kuvert-Konto in einem Schritt). Benutzer: Kontingent, Wegwerf-Adressen, App-Passwörter, Quarantäne, Passwort ändern. Kontotyp „mailcow“ richtet IMAP/SMTP + SOGo-Kalender/Kontakte automatisch ein |
@@ -136,7 +136,7 @@ Erneut ausführen erneuert den Clientschlüssel (der alte wird entfernt). Voraus
    (oder beides unter *Admin → Dienste & Anmeldung* eintragen)
 3. **API-Berechtigungen → Microsoft Graph → Delegiert**:
    `openid profile email offline_access User.Read User.ReadBasic.All People.Read Mail.ReadWrite Mail.Send Mail.ReadWrite.Shared Mail.Send.Shared MailboxSettings.ReadWrite Calendars.ReadWrite Calendars.ReadWrite.Shared Contacts.ReadWrite Tasks.ReadWrite Files.ReadWrite.All OnlineMeetings.ReadWrite`
-   (optional für Teams-Chats im Kuvert-Chat: `Chat.ReadWrite`)
+   (optional für Teams-Chats im Kuvert-Chat: `Chat.ReadWrite`, für den Online-Status der Teams-Kontakte `Presence.Read.All`)
    → ggf. **Administratorzustimmung erteilen**.
 4. In Kuvert: *Einstellungen → Konten → Konto hinzufügen → Microsoft 365*.
 
@@ -276,6 +276,14 @@ oder per Mehrfachauswahl → „Mit KI einordnen“.
 - **2FA:** *Einstellungen → Sicherheit* → QR-Code mit einer Authenticator-App scannen (Aegis, Google/Microsoft
   Authenticator, 1Password, Bitwarden …). Wiederherstellungscodes sicher aufbewahren. Per Richtlinie kann 2FA für
   alle verpflichtend gemacht werden – Benutzer ohne 2FA werden dann nach dem Login durch die Einrichtung geführt.
+- **SSO (OpenID Connect):** Kuvert lässt sich hinter Authentik, Keycloak, Zitadel, Entra ID & Co. stellen –
+  *Admin → Dienste & Anmeldung → Anmeldung per SSO* (oder `OIDC_*` in der `.env`). Redirect-URI beim Anbieter:
+  `<PUBLIC_URL>/api/auth/sso/callback`. Benutzer werden über die SSO-Kennung, beim ersten Login über die
+  E-Mail-Adresse zugeordnet und auf Wunsch automatisch angelegt; optional nur Mitglieder einer Gruppe zulassen und
+  Admin-Rechte aus einer Gruppe übernehmen (Claim `groups`). Mit „Anmeldung mit Passwort erlauben“ = aus ist Kuvert
+  nur noch per SSO erreichbar; Administratoren behalten die Passwort-Anmeldung (mit 2FA) als Notzugang. Der zweite
+  Faktor liegt bei SSO-Anmeldungen beim Anbieter, die 2FA-Pflicht in Kuvert gilt dann nur für Passwort-Anmeldungen.
+  API-Tokens und Gast-Links für Meetings funktionieren unabhängig davon weiter.
 - **Audit-Log:** Anmeldungen (auch fehlgeschlagene), 2FA-Änderungen, Admin-Aktionen, Tokens und Konten werden
   protokolliert (Aufbewahrung 365 Tage).
 - **Module:** Unter *Admin → Module* lassen sich Module ein- und ausschalten (z. B. Chat, Anrufe, KI-Triage, 3CX).

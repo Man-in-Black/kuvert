@@ -220,7 +220,8 @@ function AddConnectionDialog({ type, onClose, onAdded }: { type: ChatBridgeType;
                 <div className="space-y-2 rounded-xl border border-warning/40 bg-warning/10 p-3 text-sm">
                   <p>
                     Kuvert darf noch nicht auf deine Teams-Chats zugreifen. Melde dich einmal bei Microsoft an und erteile die Berechtigung
-                    „Chats lesen und schreiben“ – danach wird die Verbindung automatisch eingerichtet.
+                    „Chats lesen und schreiben“ (und für den Online-Status „Anwesenheitsinformationen lesen“) – danach wird die Verbindung
+                    automatisch eingerichtet.
                   </p>
                   <p className="text-xs text-muted">
                     Lässt deine Organisation keine eigene Zustimmung zu, kann ein Administrator die Berechtigung erteilen (Admin → Dienste &amp; Anmeldung →
@@ -322,7 +323,7 @@ function startTeamsConsent(accountId: string) {
   } catch {
     /* ohne Speicher muss der Benutzer danach erneut auf „Verbinden“ klicken */
   }
-  const q = new URLSearchParams({ accountId, features: 'chat', returnTo: '/settings/chat' });
+  const q = new URLSearchParams({ accountId, features: 'chat,presence', returnTo: '/settings/chat' });
   window.location.href = `/api/accounts/oauth/microsoft/start?${q.toString()}`;
 }
 

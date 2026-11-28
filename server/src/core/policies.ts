@@ -13,6 +13,7 @@ export const policies = {
       allowedAccountTypes: [],
       maxAccountsPerUser: 0,
       usersCanCreateApiTokens: true,
+      usersCanInviteGuests: true,
       ...stored,
     };
   },

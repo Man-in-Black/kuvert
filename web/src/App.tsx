@@ -14,6 +14,7 @@ import { StandaloneWindow, WINDOW_PREFIX } from '@/layout/StandaloneWindow';
 import { LoginPage } from '@/pages/Login';
 import { ForcedPasswordPage, ForcedTwoFactorPage } from '@/pages/ForcedSteps';
 import { BrandMark } from '@/pages/AuthLayout';
+import { InvitePage, inviteToken } from '@/pages/InvitePage';
 
 /** Gastseite für Einladungslinks (/join/<token>) – erst bei Bedarf laden */
 const GuestJoinPage = lazy(() => import('@/features/meet/JoinPages'));
@@ -100,11 +101,21 @@ function AuthGate() {
       </>
     );
   }
+  // Chat-Einladung (/invite/<token>): Gastkonto anlegen, anmelden oder mit eigenem Konto annehmen
+  const chatInvite = !app.setupRequired ? inviteToken(location.pathname) : null;
+  if (chatInvite && !app.user) {
+    return (
+      <>
+        <PublicTheme />
+        <InvitePage token={chatInvite} user={null} sso={app.sso} />
+      </>
+    );
+  }
   if (app.setupRequired || !app.user) {
     return (
       <>
         <PublicTheme />
-        <LoginPage setup={app.setupRequired} allowRegistration={app.allowRegistration} />
+        <LoginPage setup={app.setupRequired} allowRegistration={app.allowRegistration} sso={app.sso} />
       </>
     );
   }
@@ -121,6 +132,14 @@ function AuthGate() {
       <>
         <PublicTheme />
         <ForcedTwoFactorPage />
+      </>
+    );
+  }
+  if (chatInvite) {
+    return (
+      <>
+        <PublicTheme />
+        <InvitePage token={chatInvite} user={app.user} sso={app.sso} />
       </>
     );
   }

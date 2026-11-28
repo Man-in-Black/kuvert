@@ -3,15 +3,18 @@
  * Lesestand, Nachrichten (fortlaufende seq), Reaktionen und Dateianhänge.
  * Dateien liegen unter <DATA_DIR>/chat-files/<id>.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ChatAttachment, ChatConversation, ChatMember, ChatMessage, ChatReaction, ChatSystemEvent, ChatUser } from '@kuvert/shared';
+import type { ChatAttachment, ChatConversation, ChatInvite, ChatMember, ChatMessage, ChatReaction, ChatSystemEvent, ChatUser } from '@kuvert/shared';
 import { mentionHandle } from '@kuvert/shared';
 import { config } from '../../config.js';
-import { uuid } from '../../core/crypto.js';
+import { randomId, uuid } from '../../core/crypto.js';
 import { getDb } from '../../core/db.js';
 import { AppError, BadRequestError, NotFoundError } from '../../core/errors.js';
 import { uploads } from '../../core/uploads.js';
+import { userGroups } from '../../core/groups.js';
+import { policies } from '../../core/policies.js';
 import { toUser, type UserRow } from '../../core/users.js';
 import { kuvertCalls } from './calls.js';
 
@@ -74,6 +77,25 @@ export const migrations = [
       );
       CREATE INDEX chat_files_message ON chat_files(message_id);
       CREATE INDEX chat_files_conv ON chat_files(conversation_id);
+    `,
+  },
+  {
+    id: 'chat-002-guest-invites',
+    sql: `
+      CREATE TABLE chat_invites (
+        id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        conversation_id TEXT REFERENCES chat_conversations(id) ON DELETE SET NULL,
+        direct INTEGER NOT NULL DEFAULT 1,
+        group_ids_json TEXT NOT NULL DEFAULT '[]',
+        note TEXT,
+        created_at TEXT NOT NULL DEFAULT (${ISO_NOW}),
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        used_by TEXT REFERENCES users(id) ON DELETE SET NULL
+      );
+      CREATE INDEX chat_invites_creator ON chat_invites(created_by);
     `,
   },
 ];
@@ -209,8 +231,35 @@ function removeFiles(where: string, ...params: unknown[]) {
 export const chatStore = {
   /* ─────────── Benutzerverzeichnis ─────────── */
 
-  directory(online: Set<string>): ChatUser[] {
-    const rows = db().prepare('SELECT * FROM users ORDER BY name COLLATE NOCASE').all() as UserRow[];
+  /**
+   * Wen darf viewerId im Chat sehen (Verzeichnis, neue Chats, Mitglieder hinzufügen, Anrufe)?
+   * - immer sich selbst, Personen aus gemeinsamen Unterhaltungen und Gruppen (Admin) sowie
+   *   die einladende bzw. selbst eingeladene Personen
+   * - interne Benutzer zusätzlich alle anderen internen Benutzer (Gäste nur über die Punkte oben)
+   */
+  visibleUserIds(viewerId: string): Set<string> {
+    const me = db().prepare('SELECT is_guest, invited_by FROM users WHERE id = ?').get(viewerId) as { is_guest: number; invited_by: string | null } | undefined;
+    if (!me) return new Set();
+    const rows = db()
+      .prepare(
+        `SELECT u.id FROM users u
+         WHERE u.id = @me
+            OR (@guest = 0 AND u.is_guest = 0)
+            OR u.id = @invitedBy
+            OR u.invited_by = @me
+            OR EXISTS (SELECT 1 FROM user_group_members a JOIN user_group_members b ON b.group_id = a.group_id
+                       WHERE a.user_id = @me AND b.user_id = u.id)
+            OR EXISTS (SELECT 1 FROM chat_members a JOIN chat_members b ON b.conversation_id = a.conversation_id
+                       WHERE a.user_id = @me AND b.user_id = u.id)`,
+      )
+      .all({ me: viewerId, guest: me.is_guest ? 1 : 0, invitedBy: me.invited_by }) as { id: string }[];
+    return new Set(rows.map((r) => r.id));
+  },
+
+  /** Benutzerverzeichnis; mit viewerId nur die für diese Person sichtbaren Benutzer */
+  directory(online: Set<string>, viewerId?: string): ChatUser[] {
+    const visible = viewerId ? this.visibleUserIds(viewerId) : null;
+    const rows = (db().prepare('SELECT * FROM users ORDER BY name COLLATE NOCASE').all() as UserRow[]).filter((r) => !visible || visible.has(r.id));
     return rows.map((r) => {
       const u = toUser(r);
       const profile = JSON.parse(r.profile_json || '{}') as { jobTitle?: string; department?: string };
@@ -224,17 +273,19 @@ export const chatStore = {
         department: profile.department || undefined,
         disabled: !!r.disabled || undefined,
         mention: mentionHandle(u.email),
+        guest: !!r.is_guest || undefined,
       };
     });
   },
 
-  /** Aktive (nicht gesperrte) Benutzer-IDs aus einer Liste */
-  activeUserIds(ids: string[]): string[] {
+  /** Aktive (nicht gesperrte) Benutzer-IDs aus einer Liste; mit viewerId nur die für diese Person sichtbaren */
+  activeUserIds(ids: string[], viewerId?: string): string[] {
     if (!ids.length) return [];
     const rows = db()
       .prepare(`SELECT id FROM users WHERE disabled = 0 AND id IN (${placeholders(ids.length)})`)
       .all(...ids) as { id: string }[];
-    return rows.map((r) => r.id);
+    const visible = viewerId ? this.visibleUserIds(viewerId) : null;
+    return rows.map((r) => r.id).filter((id) => !visible || visible.has(id));
   },
 
   /* ─────────── Mitgliedschaft ─────────── */
@@ -330,10 +381,10 @@ export const chatStore = {
     return c;
   },
 
-  /** Direktnachricht holen oder anlegen. created = neu angelegt */
-  openDirect(userId: string, otherId: string): { id: string; created: boolean } {
+  /** Direktnachricht holen oder anlegen. created = neu angelegt · trusted = ohne Sichtbarkeitsprüfung (Einladungslink) */
+  openDirect(userId: string, otherId: string, opts: { trusted?: boolean } = {}): { id: string; created: boolean } {
     if (userId === otherId) throw new BadRequestError('Wähle eine andere Person aus');
-    if (!this.activeUserIds([otherId]).length) throw new NotFoundError('Benutzer');
+    if (!this.activeUserIds([otherId], opts.trusted ? undefined : userId).length) throw new NotFoundError('Benutzer');
     const key = [userId, otherId].sort().join(':');
     const existing = db().prepare('SELECT id FROM chat_conversations WHERE direct_key = ?').get(key) as { id: string } | undefined;
     if (existing) {
@@ -356,7 +407,7 @@ export const chatStore = {
   createGroup(userId: string, input: { name: string; description?: string | null; memberIds: string[] }): string {
     const name = input.name.trim();
     if (!name) throw new BadRequestError('Bitte einen Gruppennamen angeben');
-    const others = this.activeUserIds([...new Set(input.memberIds)].filter((id) => id !== userId));
+    const others = this.activeUserIds([...new Set(input.memberIds)].filter((id) => id !== userId), userId);
     const id = uuid();
     db().transaction(() => {
       db()
@@ -404,7 +455,7 @@ export const chatStore = {
     const c = this.conversationRow(conversationId);
     if (c.kind !== 'group') throw new BadRequestError('Mitglieder lassen sich nur zu Gruppen hinzufügen');
     const current = new Set(this.memberIds(conversationId));
-    const added = this.activeUserIds([...new Set(userIds)].filter((id) => !current.has(id)));
+    const added = this.activeUserIds([...new Set(userIds)].filter((id) => !current.has(id)), actorId);
     if (!added.length) return { added, message: null };
     let message: ChatMessage | null = null;
     db().transaction(() => {
@@ -638,5 +689,154 @@ export const chatStore = {
     const file = path.join(fileDir, f.id);
     if (!fs.existsSync(file)) throw new NotFoundError('Datei');
     return { filename: f.filename, contentType: f.content_type, data: fs.readFileSync(file) };
+  },
+};
+
+/* ───────────────────────────── Gast-Einladungen ───────────────────────────── */
+
+interface InviteRow {
+  id: string;
+  token_hash: string;
+  created_by: string;
+  conversation_id: string | null;
+  direct: number;
+  group_ids_json: string;
+  note: string | null;
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+  used_by: string | null;
+}
+
+const hashToken = (token: string) => crypto.createHash('sha256').update(token).digest('hex');
+
+/** Fehler für abgelaufene, benutzte oder widerrufene Links (Existenz wird nicht weiter erklärt) */
+const inviteGone = () => new AppError(410, 'invite_invalid', 'Diese Einladung ist ungültig, abgelaufen oder wurde bereits verwendet');
+
+export const chatInvites = {
+  /** Einladungslink anlegen – das Token ist nur in der Antwort sichtbar, gespeichert wird sein Hash */
+  create(input: { createdBy: string; conversationId: string | null; direct: boolean; groupIds: string[]; note?: string | null; days: number }): {
+    invite: ChatInvite;
+    token: string;
+  } {
+    const token = randomId(24);
+    const id = uuid();
+    const expires = new Date(Date.now() + input.days * 86_400_000).toISOString();
+    db()
+      .prepare(
+        'INSERT INTO chat_invites (id, token_hash, created_by, conversation_id, direct, group_ids_json, note, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(id, hashToken(token), input.createdBy, input.conversationId, input.direct ? 1 : 0, JSON.stringify(userGroups.existingIds(input.groupIds)), input.note?.trim() || null, expires);
+    return { invite: this.get(id), token };
+  },
+
+  toInvites(rows: InviteRow[]): ChatInvite[] {
+    const names = new Map(
+      (db().prepare('SELECT id, name FROM users').all() as { id: string; name: string }[]).map((u) => [u.id, u.name] as const),
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      createdBy: r.created_by,
+      createdByName: names.get(r.created_by) ?? 'Unbekannt',
+      conversationId: r.conversation_id,
+      conversationName: r.conversation_id
+        ? ((db().prepare('SELECT name FROM chat_conversations WHERE id = ?').get(r.conversation_id) as { name: string | null } | undefined)?.name ?? null)
+        : null,
+      direct: !!r.direct,
+      groupIds: JSON.parse(r.group_ids_json || '[]') as string[],
+      note: r.note,
+      createdAt: r.created_at,
+      expiresAt: r.expires_at,
+      usedAt: r.used_at,
+      usedBy: r.used_by,
+      usedByName: r.used_by ? (names.get(r.used_by) ?? null) : null,
+    }));
+  },
+
+  get(id: string): ChatInvite {
+    const r = db().prepare('SELECT * FROM chat_invites WHERE id = ?').get(id) as InviteRow | undefined;
+    if (!r) throw new NotFoundError('Einladung');
+    return this.toInvites([r])[0]!;
+  },
+
+  /** Eigene (oder mit all: alle) Einladungen der letzten 30 Tage, neueste zuerst */
+  list(userId: string | null): ChatInvite[] {
+    const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const rows = db()
+      .prepare(
+        `SELECT * FROM chat_invites WHERE (created_at > ? OR (used_at IS NULL AND expires_at > ${ISO_NOW}))
+         ${userId ? 'AND created_by = ?' : ''} ORDER BY created_at DESC LIMIT 300`,
+      )
+      .all(...(userId ? [since, userId] : [since])) as InviteRow[];
+    return this.toInvites(rows);
+  },
+
+  revoke(id: string, userId: string, isAdmin: boolean) {
+    const r = db().prepare('SELECT created_by FROM chat_invites WHERE id = ?').get(id) as { created_by: string } | undefined;
+    if (!r || (r.created_by !== userId && !isAdmin)) throw new NotFoundError('Einladung');
+    db().prepare('DELETE FROM chat_invites WHERE id = ?').run(id);
+  },
+
+  /**
+   * Gültige Einladung zum Token – sonst 410. Prüft auch, ob die einladende Person noch einladen darf
+   * und (bei Gruppen-Chats) noch Mitglied der Gruppe ist.
+   */
+  validate(token: string): InviteRow {
+    if (!/^[\w-]{20,64}$/.test(token)) throw inviteGone();
+    const r = db().prepare('SELECT * FROM chat_invites WHERE token_hash = ?').get(hashToken(token)) as InviteRow | undefined;
+    if (!r || r.used_at || r.expires_at <= now()) throw inviteGone();
+    const inviter = db().prepare('SELECT is_admin, is_guest, disabled FROM users WHERE id = ?').get(r.created_by) as
+      | { is_admin: number; is_guest: number; disabled: number }
+      | undefined;
+    if (!inviter || inviter.disabled || inviter.is_guest) throw inviteGone();
+    if (!inviter.is_admin && !policies.get().usersCanInviteGuests) throw inviteGone();
+    if (r.conversation_id && !chatStore.member(r.conversation_id, r.created_by)) throw inviteGone();
+    return r;
+  },
+
+  /** Öffentliche Angaben für die Beitrittsseite */
+  publicInfo(r: InviteRow): { inviterName: string; conversationName: string | null; note: string | null; expiresAt: string } {
+    const i = this.toInvites([r])[0]!;
+    return { inviterName: i.createdByName, conversationName: i.conversationName, note: i.note, expiresAt: i.expiresAt };
+  },
+
+  /**
+   * Einladung einlösen (einmalig): Gruppen-Chat beitreten, Sichtbarkeitsgruppen, Direktnachricht mit der
+   * einladenden Person. Liefert die zu öffnende Unterhaltung und die neuen Systemnachrichten.
+   */
+  accept(r: InviteRow, userId: string): { conversationId: string | null; messages: ChatMessage[]; directCreated: string | null } {
+    const messages: ChatMessage[] = [];
+    let conversationId: string | null = null;
+    let directCreated: string | null = null;
+    db().transaction(() => {
+      const res = db().prepare(`UPDATE chat_invites SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL`).run(now(), userId, r.id);
+      if (res.changes !== 1) throw inviteGone();
+      userGroups.addUser(userId, JSON.parse(r.group_ids_json || '[]') as string[]);
+      if (r.conversation_id && !this.isMemberAlready(r.conversation_id, userId)) {
+        db()
+          .prepare('INSERT INTO chat_members (conversation_id, user_id, role, last_read_seq) VALUES (?, ?, ?, ?)')
+          .run(r.conversation_id, userId, 'member', chatStore.maxSeq(r.conversation_id));
+        messages.push(chatStore.addSystemMessage(r.conversation_id, { action: 'joined', actorId: userId, userIds: [r.created_by] }));
+      }
+      if (r.conversation_id) conversationId = r.conversation_id;
+      if (r.direct && r.created_by !== userId) {
+        const d = chatStore.openDirect(userId, r.created_by, { trusted: true });
+        // Systemnachricht: Direktnachricht erscheint so auch bei der einladenden Person
+        messages.push(chatStore.addSystemMessage(d.id, { action: 'joined', actorId: userId, userIds: [r.created_by] }));
+        if (d.created) directCreated = d.id;
+        conversationId ??= d.id;
+      }
+    })();
+    return { conversationId, messages, directCreated };
+  },
+
+  isMemberAlready(conversationId: string, userId: string): boolean {
+    return !!chatStore.member(conversationId, userId);
+  },
+
+  /** Abgelaufene bzw. eingelöste Einladungen nach 90 Tagen entfernen */
+  cleanup(): number {
+    const cutoff = new Date(Date.now() - 90 * 86_400_000).toISOString();
+    return db().prepare('DELETE FROM chat_invites WHERE expires_at < ? OR used_at < ?').run(cutoff, cutoff).changes;
   },
 };

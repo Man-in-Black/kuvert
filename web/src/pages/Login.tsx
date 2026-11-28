@@ -1,15 +1,41 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, KeyRound, LogIn, ShieldCheck, UserPlus } from 'lucide-react';
-import type { LoginResult } from '@kuvert/shared';
+import { ArrowLeft, Fingerprint, KeyRound, LogIn, ShieldCheck, UserPlus } from 'lucide-react';
+import type { LoginResult, SsoInfo } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk } from '@/lib/queries';
 import { Button, Field, Input } from '@/components/ui';
 import { AuthHeading, AuthLayout, ErrorBox } from './AuthLayout';
 import { CodeInput } from './CodeInput';
 
-/** Anmeldung (inkl. zweitem Faktor), Registrierung bzw. Ersteinrichtung (erster Benutzer = Administrator). */
-export function LoginPage({ setup, allowRegistration }: { setup: boolean; allowRegistration: boolean }) {
+const SSO_ERRORS: Record<string, string> = {
+  state: 'Die Anmeldung ist abgelaufen – bitte erneut versuchen.',
+  denied: 'Die Anmeldung wurde beim Anmeldedienst abgebrochen.',
+  no_email: 'Der Anmeldedienst liefert keine E-Mail-Adresse.',
+  not_allowed: 'Dein Konto ist für Kuvert nicht freigeschaltet.',
+  no_account: 'Für deine E-Mail-Adresse gibt es kein Kuvert-Konto. Bitte wende dich an die Administration.',
+  disabled: 'Dieses Benutzerkonto ist deaktiviert.',
+  unavailable: 'Die Anmeldung per SSO ist nicht eingerichtet.',
+  unreachable: 'Der Anmeldedienst ist gerade nicht erreichbar.',
+};
+
+/** Fehler aus der SSO-Rückleitung (?sso_error=…) einmalig lesen und aus der Adresse entfernen */
+function useSsoError(): string | null {
+  const [error] = useState(() => {
+    const code = new URLSearchParams(window.location.search).get('sso_error');
+    return code ? (SSO_ERRORS[code] ?? 'Die Anmeldung per SSO ist fehlgeschlagen.') : null;
+  });
+  useEffect(() => {
+    if (!error) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('sso_error');
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+  }, [error]);
+  return error;
+}
+
+/** Anmeldung (inkl. zweitem Faktor und SSO), Registrierung bzw. Ersteinrichtung (erster Benutzer = Administrator). */
+export function LoginPage({ setup, allowRegistration, sso }: { setup: boolean; allowRegistration: boolean; sso: SsoInfo | null }) {
   const qc = useQueryClient();
   const [mode, setMode] = useState<'login' | 'register'>(setup ? 'register' : 'login');
   const [email, setEmail] = useState('');
@@ -19,7 +45,11 @@ export function LoginPage({ setup, allowRegistration }: { setup: boolean; allowR
   const [code, setCode] = useState('');
   const [useRecovery, setUseRecovery] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const ssoError = useSsoError();
+  const [error, setError] = useState<string | null>(ssoError);
+  const [ssoBusy, setSsoBusy] = useState(false);
+  /** Nur SSO: Passwortformular als Notzugang für Administratoren aufklappen */
+  const [showPassword, setShowPassword] = useState(false);
 
   const finish = async () => {
     await qc.invalidateQueries({ queryKey: qk.app });
@@ -134,6 +164,12 @@ export function LoginPage({ setup, allowRegistration }: { setup: boolean; allowR
 
   /* ───────────── Schritt 1: Zugangsdaten ───────────── */
   const isRegister = mode === 'register';
+  const ssoButton = !setup && !isRegister && sso;
+  const passwordForm = setup || !sso || sso.passwordLogin || showPassword;
+  const startSso = () => {
+    setSsoBusy(true);
+    window.location.href = '/api/auth/sso/start';
+  };
   return (
     <AuthLayout>
       <AuthHeading
@@ -144,10 +180,33 @@ export function LoginPage({ setup, allowRegistration }: { setup: boolean; allowR
             ? 'Lege das Administrator-Konto an. Weitere Benutzer verwaltest du anschließend im Admin-Bereich.'
             : isRegister
               ? 'Erstelle ein neues Benutzerkonto.'
-              : 'Melde dich mit deiner E-Mail-Adresse an.'
+              : sso && !sso.passwordLogin
+                ? 'Melde dich über den Anmeldedienst deiner Organisation an.'
+                : 'Melde dich mit deiner E-Mail-Adresse an.'
         }
       />
-      <form onSubmit={submit} className="space-y-4">
+      {ssoButton && (
+        <div className="space-y-4">
+          <Button variant={sso.passwordLogin ? 'secondary' : 'primary'} size="lg" className="w-full justify-center" loading={ssoBusy} onClick={startSso} icon={<Fingerprint />}>
+            {sso.label}
+          </Button>
+          {error && !passwordForm && <ErrorBox>{error}</ErrorBox>}
+          {passwordForm ? (
+            <div className="flex items-center gap-3 text-xs text-subtle">
+              <div className="h-px flex-1 bg-border" />
+              oder mit Passwort
+              <div className="h-px flex-1 bg-border" />
+            </div>
+          ) : (
+            <p className="pt-1 text-center text-xs">
+              <button type="button" className="text-muted transition-colors hover:text-fg" onClick={() => setShowPassword(true)}>
+                Notzugang für Administratoren
+              </button>
+            </p>
+          )}
+        </div>
+      )}
+      {passwordForm && <form onSubmit={submit} className={ssoButton ? 'mt-4 space-y-4' : 'space-y-4'}>
         {isRegister && (
           <Field label="Name">
             <Input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="name" className="h-10" placeholder="Max Mustermann" />
@@ -180,7 +239,7 @@ export function LoginPage({ setup, allowRegistration }: { setup: boolean; allowR
         <Button type="submit" variant="primary" size="lg" className="mt-2 w-full justify-center" loading={busy}>
           {setup ? 'Einrichten & loslegen' : isRegister ? 'Registrieren' : 'Anmelden'}
         </Button>
-        {!setup && allowRegistration && (
+        {!setup && allowRegistration && (!sso || sso.passwordLogin) && (
           <p className="pt-1 text-center text-xs text-muted">
             {isRegister ? 'Bereits registriert? ' : 'Noch kein Konto? '}
             <button
@@ -195,7 +254,7 @@ export function LoginPage({ setup, allowRegistration }: { setup: boolean; allowR
             </button>
           </p>
         )}
-      </form>
+      </form>}
     </AuthLayout>
   );
 }

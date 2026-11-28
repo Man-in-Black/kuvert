@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
@@ -106,11 +106,27 @@ export async function buildServer(): Promise<{ app: FastifyInstance; ctx: Module
 
   /* ───────────── Authentifizierung, Scopes & CSRF ───────────── */
   const isPublicPath = (url: string) => url.startsWith('/api/docs');
+  /**
+   * Pfad der getroffenen Route (z. B. /api/chat/connections/:id) statt der rohen URL: Der Router dekodiert
+   * %-Kodierung, `/api/chat/%63onnections` landet also bei /api/chat/connections – Pfadregeln müssen das Muster prüfen.
+   */
+  const routePath = (req: FastifyRequest) => req.routeOptions.url ?? req.url;
   /** Erlaubte Pfade, solange 2FA-Einrichtung bzw. Passwortänderung erzwungen wird */
-  const restrictedAllow = (url: string) => /^\/api\/(app|auth\/|profile(\?|$)|events|users\/[^/]+\/avatar)/.test(url);
+  const restrictedAllow = (url: string) => /^\/api\/(app(\?|$)|auth\/|profile(\?|$)|events|users\/[^/]+\/avatar)/.test(url);
+  /**
+   * Gäste (per Einladung) dürfen nur Chat, Anrufe, Profil/Sicherheit und die nötigen Grundfunktionen nutzen –
+   * kein Mail, Kalender, Kontakte, keine Konten, API-Tokens, Webhooks oder verbundenen Chat-Dienste.
+   */
+  const guestAllow = (url: string) =>
+    /^\/api\/(app(\?|$)|auth\/|events|settings(\?|$)|uploads|users\/[^/]+\/avatar|notifications\/|profile(\?|$|\/(avatar|sessions|export))|chat\/(?!connections|categories|ext\/)|meet\/(?!meetings|admin|c\/[^/]+\/guest-link))/.test(url);
+  const guestCheck = (req: FastifyRequest) => {
+    if (req.user.isGuest && !guestAllow(routePath(req))) throw new AppError(403, 'guest_forbidden', 'Für Gäste nicht verfügbar');
+  };
 
   app.addHook('onRequest', async (req) => {
-    if (!req.url.startsWith('/api/') || isPublicPath(req.url)) return;
+    // Routenmuster statt roher URL – sonst ließe sich die Prüfung mit /%61pi/… komplett umgehen
+    const route = routePath(req);
+    if (!route.startsWith('/api/') || isPublicPath(route)) return;
     const authz = req.headers.authorization;
     const bearer = authz?.startsWith('Bearer ') ? authz.slice(7).trim() : undefined;
 
@@ -119,7 +135,7 @@ export async function buildServer(): Promise<{ app: FastifyInstance; ctx: Module
       const t = apiTokens.resolve(bearer);
       if (!t) throw new AppError(401, 'invalid_token', 'API-Token ungültig oder abgelaufen');
       const readOnly = ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
-      if (req.url.startsWith('/api/admin')) {
+      if (routePath(req).startsWith('/api/admin')) {
         if (!t.scopes.includes('admin') || !t.user.isAdmin) throw new AppError(403, 'insufficient_scope', 'Token benötigt den Scope "admin"');
       } else if (!readOnly && !t.scopes.includes('write')) {
         throw new AppError(403, 'insufficient_scope', 'Token benötigt den Scope "write"');
@@ -127,9 +143,10 @@ export async function buildServer(): Promise<{ app: FastifyInstance; ctx: Module
         throw new AppError(403, 'insufficient_scope', 'Token benötigt den Scope "read"');
       }
       // Sicherheitsrelevante Selbstverwaltung nur über die Browser-Sitzung
-      if (/^\/api\/(auth\/|profile\/tokens)/.test(req.url)) throw new AppError(403, 'session_required', 'Nur mit Browser-Anmeldung möglich');
+      if (/^\/api\/(auth\/|profile\/tokens)/.test(routePath(req))) throw new AppError(403, 'session_required', 'Nur mit Browser-Anmeldung möglich');
       req.user = t.user;
       req.auth = { type: 'token', tokenId: t.tokenId, scopes: t.scopes };
+      guestCheck(req);
       return;
     }
 
@@ -139,14 +156,15 @@ export async function buildServer(): Promise<{ app: FastifyInstance; ctx: Module
     if (req.routeOptions.config?.public) return;
     const s = sessions.resolveWithId(req);
     if (!s) throw new AppError(401, 'unauthenticated', 'Nicht angemeldet');
-    if (s.user.mustSetup2fa && !restrictedAllow(req.url)) {
+    if (s.user.mustSetup2fa && !restrictedAllow(routePath(req))) {
       throw new AppError(403, 'two_factor_setup_required', 'Bitte zuerst die Zwei-Faktor-Authentifizierung einrichten');
     }
-    if (s.user.mustChangePassword && !restrictedAllow(req.url)) {
+    if (s.user.mustChangePassword && !restrictedAllow(routePath(req))) {
       throw new AppError(403, 'password_change_required', 'Bitte zuerst ein neues Passwort festlegen');
     }
     req.user = s.user;
     req.auth = { type: 'session', sessionId: s.sessionId };
+    guestCheck(req);
   });
 
   app.setErrorHandler((err: FastifyError | AppError, req, reply) => {

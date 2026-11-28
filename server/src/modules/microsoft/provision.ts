@@ -20,10 +20,10 @@ import { apiJson, type RequestOptions } from '../../core/http.js';
 import type { ModuleContext } from '../../core/module.js';
 import { decodeJwtPayload } from '../../core/oauth.js';
 import { systemSettings } from '../../core/system-settings.js';
-import { MS_CHAT_SCOPES, MS_SCOPES as MS_BASE_SCOPES } from './oauth.js';
+import { MS_CHAT_SCOPES, MS_PRESENCE_SCOPES, MS_SCOPES as MS_BASE_SCOPES } from './oauth.js';
 
 /** Die automatisch eingerichtete App bekommt auch die Teams-Chat-Berechtigung (Admin-Zustimmung für alle) */
-const MS_SCOPES = [...MS_BASE_SCOPES, ...MS_CHAT_SCOPES];
+const MS_SCOPES = [...MS_BASE_SCOPES, ...MS_CHAT_SCOPES, ...MS_PRESENCE_SCOPES];
 
 /** Öffentlicher Client "Microsoft Graph Command Line Tools" (Microsoft, in jedem Tenant verfügbar) */
 const BOOTSTRAP_CLIENT_ID = '14d82eec-204b-4c2f-b7e8-296a70dab67e';

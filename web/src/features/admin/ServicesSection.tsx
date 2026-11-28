@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Bot, ExternalLink, KeyRound, Link2, MapPin, RotateCcw, RotateCw, Search, Sparkles, Wifi } from 'lucide-react';
+import { Bot, ExternalLink, Fingerprint, KeyRound, Link2, MapPin, RotateCcw, RotateCw, Search, Sparkles, Wifi } from 'lucide-react';
 import type { AiModelInfo, SearchAdminStatus, ServiceFieldState, ServiceKey, ServiceSettingsPatch, ServiceSettingsView } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk, useFeature } from '@/lib/queries';
@@ -28,7 +28,14 @@ const GOOGLE_APIS = 'Gmail API, Google Calendar API, People API, Google Tasks AP
 function initialDraft(view: ServiceSettingsView): Draft {
   const pick = (section: Record<string, ServiceFieldState>) =>
     Object.fromEntries(Object.entries(section).map(([k, f]) => [k, f.secret ? '' : (f.value ?? '')])) as Record<string, Value>;
-  return { microsoft: pick(view.microsoft), google: pick(view.google), ai: pick(view.ai), search: pick(view.search), places: pick(view.places) };
+  return {
+    microsoft: pick(view.microsoft),
+    google: pick(view.google),
+    ai: pick(view.ai),
+    search: pick(view.search),
+    places: pick(view.places),
+    sso: pick(view.sso),
+  };
 }
 
 export function ServicesSection() {
@@ -49,7 +56,7 @@ export function ServicesSection() {
   const patch = useMemo<ServiceSettingsPatch>(() => {
     if (!view || !draft) return {};
     const out: ServiceSettingsPatch = {};
-    for (const key of ['microsoft', 'google', 'ai', 'search', 'places'] as ServiceKey[]) {
+    for (const key of ['microsoft', 'google', 'ai', 'search', 'places', 'sso'] as ServiceKey[]) {
       const section = view[key] as Record<string, ServiceFieldState>;
       const changes: Record<string, Value | null> = {};
       for (const [field, state] of Object.entries(section)) {
@@ -115,7 +122,7 @@ export function ServicesSection() {
       <PageHeader
         icon={<KeyRound />}
         title="Dienste & Anmeldung"
-        description="Zugangsdaten für Microsoft 365, Google und den KI-Assistenten. Werte aus der .env gelten als Vorgabe – hier gesetzte Werte überschreiben sie und wirken sofort, ohne Neustart."
+        description="Zugangsdaten für Microsoft 365, Google, die Anmeldung per SSO und den KI-Assistenten. Werte aus der .env gelten als Vorgabe – hier gesetzte Werte überschreiben sie und wirken sofort, ohne Neustart."
         actions={
           <div className="flex gap-2">
             {dirty && (
@@ -219,6 +226,9 @@ export function ServicesSection() {
           </ol>
         </Guide>
       </Card>
+
+      {/* ───────────── Anmeldung per SSO ───────────── */}
+      <SsoCard view={view} draft={draft.sso} field={(n) => field('sso', n)} dirty={!!patch.sso} />
 
       {/* ───────────── KI ───────────── */}
       <AiCard view={view} draft={draft.ai} field={(n) => field('ai', n)} />
@@ -521,6 +531,104 @@ function SearchCard({ draft, field, saved }: { draft: Record<string, Value>; fie
         </div>
       )}
       {confirmRebuild.dialog}
+    </Card>
+  );
+}
+
+/* ═════════════════════════════ Anmeldung per SSO (OIDC) ═════════════════════════════ */
+
+interface SsoTestResult {
+  ok: boolean;
+  issuer?: string;
+  endSession?: boolean;
+  userinfo?: boolean;
+  error?: string;
+}
+
+function SsoCard({ view, draft, field, dirty }: { view: ServiceSettingsView; draft: Record<string, Value>; field: (name: string) => FieldProps; dirty: boolean }) {
+  const enabled = field('enabled');
+  const passwordLogin = field('passwordLogin');
+  const autoCreate = field('autoCreate');
+  const logoutAtProvider = field('logoutAtProvider');
+  const configured = !!draft.issuer && !!draft.clientId;
+  const test = useMutation({ mutationFn: () => api<SsoTestResult>('/admin/services/sso/test', { method: 'POST' }) });
+
+  return (
+    <Card
+      icon={<Fingerprint />}
+      title="Anmeldung per SSO (OpenID Connect)"
+      description="Kuvert hinter Authentik, Keycloak, Zitadel, Entra ID oder einen anderen OIDC-Anbieter stellen. Benutzer melden sich dort an, Kuvert übernimmt Konto und Gruppen."
+      actions={draft.enabled && configured ? <Badge tone="success">Aktiv</Badge> : draft.enabled ? <Badge tone="warning">Unvollständig</Badge> : <Badge>Aus</Badge>}
+    >
+      <SettingRow label={<Label text="Anmeldung per SSO anbieten" {...enabled} />} hint="Zeigt auf der Anmeldeseite einen Knopf zum Anbieter.">
+        <Switch checked={!!draft.enabled} onChange={(v) => enabled.onChange(v)} />
+      </SettingRow>
+      <div className="border-b border-border py-3">
+        <div className="mb-1.5 text-sm font-medium">Redirect-URI beim Anbieter</div>
+        <CodeBox value={view.ssoRedirectUri} />
+      </div>
+      <FieldRow
+        label="Issuer-URL"
+        {...field('issuer')}
+        placeholder="https://auth.firma.de/application/o/kuvert/"
+        hint="Die Adresse, unter der /.well-known/openid-configuration liegt. Authentik: „OpenID Configuration Issuer“ des Providers (mit abschließendem /)."
+      />
+      <FieldRow label="Client-ID" {...field('clientId')} />
+      <FieldRow label="Client-Secret" {...field('clientSecret')} />
+      <FieldRow label="Scopes" {...field('scopes')} placeholder="openid email profile" hint="Für Gruppen-Abgleich muss der Anbieter den Claim „groups“ liefern (Authentik: im Scope „profile“ enthalten)." />
+      <FieldRow label="Beschriftung des Knopfs" {...field('buttonLabel')} placeholder="Mit SSO anmelden" />
+      <SettingRow
+        label={<Label text="Anmeldung mit Passwort erlauben" {...passwordLogin} />}
+        hint="Aus = Kuvert ist nur noch über den Anbieter erreichbar. Administratoren behalten die Passwort-Anmeldung als Notzugang (Link „Notzugang für Administratoren“), Selbstregistrierung ist dann gesperrt."
+      >
+        <Switch checked={!!draft.passwordLogin} onChange={(v) => passwordLogin.onChange(v)} />
+      </SettingRow>
+      <SettingRow
+        label={<Label text="Benutzer automatisch anlegen" {...autoCreate} />}
+        hint="Unbekannte Benutzer bekommen beim ersten Login ein Kuvert-Konto. Aus = nur Benutzer, die es in Kuvert schon gibt (Zuordnung über die E-Mail-Adresse)."
+      >
+        <Switch checked={!!draft.autoCreate} onChange={(v) => autoCreate.onChange(v)} />
+      </SettingRow>
+      <FieldRow label="Nur Mitglieder der Gruppe (optional)" {...field('allowedGroup')} placeholder="kuvert-users" hint="Leer = jeder, den der Anbieter durchlässt." />
+      <FieldRow
+        label="Administratoren-Gruppe (optional)"
+        {...field('adminGroup')}
+        placeholder="kuvert-admins"
+        hint="Mitglieder werden bei jeder Anmeldung zu Administratoren, alle anderen verlieren die Admin-Rechte (außer dem letzten Administrator). Leer = Admin-Rechte nur in Kuvert pflegen."
+      />
+      <SettingRow
+        label={<Label text="Beim Abmelden auch beim Anbieter abmelden" {...logoutAtProvider} />}
+        hint={`Leitet nach dem Abmelden zum end_session_endpoint des Anbieters. Dort ggf. ${view.publicUrl}/ als Post-Logout-Redirect erlauben.`}
+      >
+        <Switch checked={!!draft.logoutAtProvider} onChange={(v) => logoutAtProvider.onChange(v)} />
+      </SettingRow>
+      <div className="flex flex-wrap items-center gap-3 pt-3">
+        <Button size="sm" icon={<Wifi />} loading={test.isPending} disabled={dirty || !configured} onClick={() => test.mutate()}>
+          Verbindung testen
+        </Button>
+        {dirty && <span className="text-xs text-muted">Zum Testen zuerst speichern.</span>}
+        {test.data &&
+          (test.data.ok ? (
+            <span className="text-xs text-success">
+              Anbieter erreichbar ({test.data.issuer}){test.data.endSession ? '' : ' – ohne Abmelde-Endpunkt'}
+            </span>
+          ) : (
+            <span className="text-xs text-danger">{test.data.error}</span>
+          ))}
+      </div>
+      <Guide title="Einrichtung in Authentik">
+        <ol className="list-decimal space-y-1.5 pl-4">
+          <li>
+            Applications → Providers → <b>OAuth2/OpenID Provider</b> anlegen, Client-Typ <b>Confidential</b>, Redirect-URI (strict) siehe oben.
+          </li>
+          <li>Scopes: openid, email, profile (Standard). Client-ID und Client-Secret hier eintragen.</li>
+          <li>
+            Applications → <b>Application</b> anlegen und mit dem Provider verknüpfen. Die Issuer-URL ist <code>https://&lt;authentik&gt;/application/o/&lt;slug&gt;/</code>.
+          </li>
+          <li>Wer Kuvert nutzen darf, steuerst du in Authentik über Policy-/Gruppen-Bindungen der Application – oder hier über „Nur Mitglieder der Gruppe“.</li>
+          <li>Erst testen, dann bei Bedarf „Anmeldung mit Passwort erlauben“ abschalten.</li>
+        </ol>
+      </Guide>
     </Card>
   );
 }

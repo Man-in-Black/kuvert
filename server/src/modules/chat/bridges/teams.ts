@@ -11,6 +11,9 @@
  * Anrufe: Graph zeigt im Chat nur Systemnachrichten (callStarted/callEnded) – Kuvert klingelt bei
  * "Anruf gestartet" von jemand anderem und meldet in 1:1-Chats beendete Anrufe ohne mich als verpasst.
  * Das eigentliche Klingeln eines 1:1-Anrufs sieht Graph ohne Kommunikations-API (Bot) nicht.
+ *
+ * Online-Status: Graph-Präsenz (Presence.Read.All, Zusatzfunktion "presence") jede Minute bei geöffnetem
+ * Browser. Fehlt die Berechtigung, bleibt der Status aus und wird später erneut versucht.
  */
 import type { ChatAttachment, ChatCall, ChatCapabilities, ChatConversation, ChatMember, ChatMessage, ChatMessagePage, ChatReaction, ChatRing, ChatUser } from '@kuvert/shared';
 import { mentionHandle } from '@kuvert/shared';
@@ -115,6 +118,14 @@ const RING_MAX_AGE = 2 * 60_000;
 const MISSED_MAX_AGE = 15 * 60_000;
 /** Anruf ohne Ende-Meldung gilt danach als beendet */
 const STALE_CALL_MS = 8 * 3600_000;
+/** Online-Status abfragen (nur bei geöffnetem Browser) */
+const PRESENCE_POLL = 60_000;
+/** Ohne Berechtigung erst nach dieser Pause erneut versuchen */
+const PRESENCE_RETRY = 30 * 60_000;
+/** Höchstzahl Personen je Präsenz-Anfrage (Graph-Grenze) */
+const PRESENCE_MAX = 650;
+/** Als offline gelten nur diese Präsenzen (abwesend, beschäftigt usw. = angemeldet) */
+const OFFLINE_PRESENCE = new Set(['Offline', 'PresenceUnknown']);
 
 const CAPS: ChatCapabilities = { edit: true, delete: true, react: true, reply: true, files: false, typing: false, readReceipts: false, manage: false, calls: true };
 
@@ -319,6 +330,12 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
   private stopped = true;
   private initialized = false;
   private polling = false;
+  /** Online-Status je Teams-Benutzer-ID */
+  private online = new Map<string, boolean>();
+  private presenceTimer: NodeJS.Timeout | null = null;
+  private presencePolling = false;
+  /** Präsenz bis zu diesem Zeitpunkt nicht abfragen (Berechtigung fehlt) */
+  private presenceBlockedUntil = 0;
 
   constructor(
     conn: ConnectionRecord,
@@ -515,6 +532,10 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
     if (this.cache.size > 3000) this.cache.delete(this.cache.keys().next().value!);
   }
 
+  private isOnline(remoteId: string | null | undefined): boolean {
+    return !!remoteId && this.online.get(remoteId) === true;
+  }
+
   private others(c: GChat): GMember[] {
     return (c.members ?? []).filter((m) => m.userId && m.userId !== this.conn.remoteUserId);
   }
@@ -565,7 +586,7 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
       name: m.displayName || m.email || 'Unbekannt',
       email: m.email ?? '',
       avatarUrl: this.avatarUrl(m.userId!),
-      online: false,
+      online: this.isOnline(m.userId),
     }));
     const st = this.state.get(c.id);
     return {
@@ -680,7 +701,7 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
         name: m.displayName || m.email || 'Unbekannt',
         email: m.email ?? '',
         avatarUrl: this.avatarUrl(m.userId!),
-        online: false,
+        online: this.isOnline(m.userId),
         mention: mentionHandle(m.email),
       }));
   }
@@ -939,7 +960,7 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
         name: u.displayName || u.mail || u.userPrincipalName || u.id,
         email: u.mail || u.userPrincipalName || '',
         avatarUrl: this.avatarUrl(u.id),
-        online: false,
+        online: this.isOnline(u.id),
         jobTitle: u.jobTitle ?? undefined,
         department: u.department ?? undefined,
       }));
@@ -982,19 +1003,64 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
     this.schedule(0);
     this.hotTimer = setInterval(() => void this.pollHot(), HOT_POLL);
     this.hotTimer.unref();
+    this.presenceTimer = setInterval(() => void this.pollPresence(), PRESENCE_POLL);
+    this.presenceTimer.unref();
   }
 
   stop() {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     if (this.hotTimer) clearInterval(this.hotTimer);
+    if (this.presenceTimer) clearInterval(this.presenceTimer);
     this.timer = null;
     this.hotTimer = null;
+    this.presenceTimer = null;
     this.hot.clear();
   }
 
   presence(online: boolean) {
-    if (online && !this.stopped) this.schedule(500);
+    if (online && !this.stopped) {
+      this.schedule(500);
+      void this.pollPresence();
+    }
+  }
+
+  /** Online-Status der Personen aus den Chats abfragen (1:1-Partner zuerst) und Änderungen melden */
+  private async pollPresence() {
+    if (this.stopped || this.presencePolling || !this.initialized || !this.host.online() || Date.now() < this.presenceBlockedUntil) return;
+    const direct: string[] = [];
+    const group: string[] = [];
+    for (const c of this.chats.values()) for (const m of this.others(c)) (c.chatType === 'oneOnOne' ? direct : group).push(m.userId!);
+    const ids = [...new Set([...direct, ...group])].slice(0, PRESENCE_MAX);
+    if (!ids.length) return;
+    this.presencePolling = true;
+    try {
+      const res = await this.call((g) =>
+        g.json<{ value?: { id: string; availability?: string }[] }>('/communications/getPresencesByUserId', { method: 'POST', retries: 1, body: { ids } }),
+      );
+      for (const p of res.value ?? []) {
+        const online = !!p.availability && !OFFLINE_PRESENCE.has(p.availability);
+        if ((this.online.get(p.id) ?? false) !== online) this.host.publish({ type: 'chat.presence', userId: this.uid(p.id)!, online });
+        this.online.set(p.id, online);
+      }
+      this.rememberPresenceGrant();
+    } catch (err) {
+      if (err instanceof AppError && (err.status === 403 || err.status === 401)) {
+        this.presenceBlockedUntil = Date.now() + PRESENCE_RETRY;
+        this.host.log.debug('Teams: Online-Status nicht verfügbar (Berechtigung Presence.Read.All fehlt)');
+      } else {
+        this.host.log.debug({ err }, 'Teams: Online-Status nicht abrufbar');
+      }
+    } finally {
+      this.presencePolling = false;
+    }
+  }
+
+  /** Berechtigung vorhanden (z. B. per Administratorzustimmung) → ab jetzt auch beim Token-Refresh anfragen */
+  private rememberPresenceGrant() {
+    const ctx = this.graph.ctx;
+    const features = Array.isArray(ctx.account.config.oauthFeatures) ? (ctx.account.config.oauthFeatures as unknown[]).map(String) : [];
+    if (!features.includes('presence')) ctx.setConfig({ oauthFeatures: [...features, 'presence'] });
   }
 
   private schedule(ms: number) {
@@ -1130,8 +1196,10 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
         this.calls.delete(id);
         this.host.publish({ type: 'chat.call', conversationId: this.convId(id), call: null });
       }
+      const first = !this.initialized;
       this.initialized = true;
       this.host.setStatus('ok');
+      if (first) void this.pollPresence();
     } catch (err) {
       this.host.setStatus('error', this.statusText(err));
     } finally {

@@ -14,12 +14,18 @@ export function useLogout() {
   const qc = useQueryClient();
   const navigate = useNavigate();
   return async () => {
+    let redirect: string | null = null;
     try {
-      await api('/auth/logout', { method: 'POST' });
+      const res = await api<{ redirect?: string | null }>('/auth/logout', { method: 'POST' });
+      redirect = res.redirect ?? null;
     } finally {
-      qc.clear();
-      await qc.invalidateQueries({ queryKey: qk.app });
-      navigate('/');
+      // SSO: auch beim Anbieter abmelden (falls im Admin-Bereich eingeschaltet)
+      if (redirect) window.location.href = redirect;
+      else {
+        qc.clear();
+        await qc.invalidateQueries({ queryKey: qk.app });
+        navigate('/');
+      }
     }
   };
 }

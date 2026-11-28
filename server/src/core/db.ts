@@ -157,6 +157,33 @@ const coreMigrations: { id: string; sql: string }[] = [
       CREATE INDEX audit_user ON audit_log(user_id);
     `,
   },
+  {
+    id: 'core-003-sso',
+    sql: `
+      ALTER TABLE users ADD COLUMN sso_subject TEXT;
+      CREATE UNIQUE INDEX users_sso_subject ON users(sso_subject);
+      ALTER TABLE sessions ADD COLUMN sso INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    id: 'core-004-guests-groups',
+    sql: `
+      ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users ADD COLUMN invited_by TEXT;
+      CREATE TABLE user_groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      );
+      CREATE TABLE user_group_members (
+        group_id TEXT NOT NULL REFERENCES user_groups(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY (group_id, user_id)
+      );
+      CREATE INDEX user_group_members_user ON user_group_members(user_id);
+    `,
+  },
 ];
 
 const moduleMigrations: { id: string; sql: string }[] = [];

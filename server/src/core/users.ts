@@ -49,6 +49,9 @@ export interface UserRow {
   recovery_codes_json: string;
   last_login_at: string | null;
   created_at: string;
+  sso_subject: string | null;
+  is_guest: number;
+  invited_by: string | null;
 }
 
 function avatarUrl(r: UserRow): string | null {
@@ -57,7 +60,8 @@ function avatarUrl(r: UserRow): string | null {
   return `/api/users/${r.id}/avatar?v=${v}`;
 }
 
-export function toUser(r: UserRow): User {
+/** opts.sso: Sitzung stammt aus einer SSO-Anmeldung – der Anbieter ist für den zweiten Faktor zuständig */
+export function toUser(r: UserRow, opts: { sso?: boolean } = {}): User {
   return {
     id: r.id,
     email: r.email,
@@ -65,8 +69,10 @@ export function toUser(r: UserRow): User {
     isAdmin: !!r.is_admin,
     twoFactorEnabled: !!r.totp_enabled,
     avatarUrl: avatarUrl(r),
-    mustSetup2fa: policies.get().require2fa && !r.totp_enabled,
-    mustChangePassword: !!r.must_change_password,
+    mustSetup2fa: !opts.sso && policies.get().require2fa && !r.totp_enabled,
+    mustChangePassword: !opts.sso && !!r.must_change_password,
+    ssoLinked: !!r.sso_subject,
+    isGuest: !!r.is_guest || undefined,
   };
 }
 
@@ -91,7 +97,7 @@ export const users = {
   },
 
   list(): User[] {
-    return (getDb().prepare('SELECT * FROM users ORDER BY created_at').all() as UserRow[]).map(toUser);
+    return (getDb().prepare('SELECT * FROM users ORDER BY created_at').all() as UserRow[]).map((r) => toUser(r));
   },
 
   adminList(): AdminUser[] {
@@ -103,8 +109,14 @@ export const users = {
          FROM users u ORDER BY u.created_at`,
       )
       .all() as (UserRow & { account_count: number; session_count: number })[];
+    const groups = new Map<string, string[]>();
+    for (const g of getDb().prepare('SELECT group_id, user_id FROM user_group_members').all() as { group_id: string; user_id: string }[]) {
+      groups.set(g.user_id, [...(groups.get(g.user_id) ?? []), g.group_id]);
+    }
     return rows.map((r) => ({
       ...toUser(r),
+      invitedBy: r.invited_by,
+      groupIds: groups.get(r.id) ?? [],
       disabled: !!r.disabled,
       createdAt: r.created_at,
       lastLoginAt: r.last_login_at,
@@ -118,16 +130,61 @@ export const users = {
     return (getDb().prepare('SELECT COUNT(*) AS n FROM users WHERE is_admin = 1 AND disabled = 0').get() as { n: number }).n;
   },
 
-  async create(input: { email: string; name: string; password: string; isAdmin?: boolean; mustChangePassword?: boolean }): Promise<User> {
+  async create(input: {
+    email: string;
+    name: string;
+    password: string;
+    isAdmin?: boolean;
+    mustChangePassword?: boolean;
+    /** Gast (nur Chat/Anrufe) – nie zugleich Admin */
+    isGuest?: boolean;
+    invitedBy?: string | null;
+  }): Promise<User> {
     if (!input.email || !input.password) throw new BadRequestError('E-Mail und Passwort erforderlich');
     if (input.password.length < 8) throw new BadRequestError('Das Passwort muss mindestens 8 Zeichen haben');
     const exists = getDb().prepare('SELECT 1 FROM users WHERE email = ?').get(input.email.trim());
     if (exists) throw new AppError(409, 'exists', 'Ein Benutzer mit dieser E-Mail existiert bereits');
     const id = uuid();
     getDb()
-      .prepare('INSERT INTO users (id, email, name, password_hash, is_admin, must_change_password) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, input.email.trim(), input.name?.trim() || input.email, await hashPassword(input.password), input.isAdmin ? 1 : 0, input.mustChangePassword ? 1 : 0);
+      .prepare('INSERT INTO users (id, email, name, password_hash, is_admin, must_change_password, is_guest, invited_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(
+        id,
+        input.email.trim(),
+        input.name?.trim() || input.email,
+        await hashPassword(input.password),
+        input.isAdmin && !input.isGuest ? 1 : 0,
+        input.mustChangePassword ? 1 : 0,
+        input.isGuest ? 1 : 0,
+        input.isGuest ? (input.invitedBy ?? null) : null,
+      );
     return this.get(id)!;
+  },
+
+  /* ───────────── SSO (OIDC) ───────────── */
+
+  /** Benutzer zur SSO-Kennung (Issuer + sub) */
+  bySsoSubject(subject: string): UserRow | undefined {
+    return getDb().prepare('SELECT * FROM users WHERE sso_subject = ?').get(subject) as UserRow | undefined;
+  },
+
+  /** Benutzer zur E-Mail-Adresse (ohne Beachtung der Groß-/Kleinschreibung) */
+  byEmail(email: string): UserRow | undefined {
+    return getDb().prepare('SELECT * FROM users WHERE lower(email) = lower(?)').get(email.trim()) as UserRow | undefined;
+  },
+
+  linkSso(id: string, subject: string | null) {
+    getDb().prepare('UPDATE users SET sso_subject = ? WHERE id = ?').run(subject, id);
+  },
+
+  /** Legt einen Benutzer für eine SSO-Anmeldung an – mit zufälligem, unbekanntem Passwort */
+  async createSso(input: { email: string; name: string; subject: string; isAdmin: boolean }): Promise<UserRow> {
+    const user = await this.create({ email: input.email, name: input.name, password: randomId(32), isAdmin: input.isAdmin });
+    this.linkSso(user.id, input.subject);
+    return this.require(user.id);
+  },
+
+  setAdmin(id: string, isAdmin: boolean) {
+    getDb().prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(isAdmin ? 1 : 0, id);
   },
 
   /** Prüft E-Mail + Passwort. Deaktivierte Benutzer werden mit Fehler abgewiesen. */
@@ -156,21 +213,27 @@ export const users = {
     getDb().prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(id, opts.keepSessionRawId ?? '');
   },
 
-  update(id: string, patch: { name?: string; email?: string; isAdmin?: boolean; disabled?: boolean }) {
+  update(id: string, patch: { name?: string; email?: string; isAdmin?: boolean; disabled?: boolean; isGuest?: boolean }) {
     const r = this.require(id);
     if (patch.email && patch.email.trim().toLowerCase() !== r.email.toLowerCase()) {
       const exists = getDb().prepare('SELECT 1 FROM users WHERE email = ? AND id != ?').get(patch.email.trim(), id);
       if (exists) throw new AppError(409, 'exists', 'Diese E-Mail wird bereits verwendet');
     }
+    // Gast und Admin schließen sich aus: wer zum Gast wird, verliert Adminrechte und umgekehrt
+    const guest = patch.isGuest === undefined ? (patch.isAdmin ? 0 : r.is_guest) : patch.isGuest ? 1 : 0;
+    const admin = guest ? 0 : patch.isAdmin === undefined ? r.is_admin : patch.isAdmin ? 1 : 0;
     getDb()
-      .prepare('UPDATE users SET name = ?, email = ?, is_admin = ?, disabled = ? WHERE id = ?')
+      .prepare('UPDATE users SET name = ?, email = ?, is_admin = ?, disabled = ?, is_guest = ? WHERE id = ?')
       .run(
         patch.name?.trim() || r.name,
         patch.email?.trim() || r.email,
-        patch.isAdmin === undefined ? r.is_admin : patch.isAdmin ? 1 : 0,
+        admin,
         patch.disabled === undefined ? r.disabled : patch.disabled ? 1 : 0,
+        guest,
         id,
       );
+    // Rechte ändern sich → neu anmelden lassen, damit die Oberfläche passt
+    if (guest !== r.is_guest) getDb().prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
     if (patch.disabled) getDb().prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
     return this.get(id)!;
   },
@@ -279,19 +342,29 @@ interface SessionRow {
   ip: string | null;
   last_seen: string | null;
   two_factor: number;
+  sso: number;
 }
 
 const publicSessionId = (raw: string) => crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
 const lastTouch = new Map<string, number>();
 
 export const sessions = {
-  create(reply: FastifyReply, req: FastifyRequest, userId: string, opts: { twoFactor?: boolean } = {}) {
+  create(reply: FastifyReply, req: FastifyRequest, userId: string, opts: { twoFactor?: boolean; sso?: boolean } = {}) {
     const id = randomId(32);
     const days = policies.get().sessionDays || config.sessionDays;
     const expires = new Date(Date.now() + days * 86_400_000);
     getDb()
-      .prepare('INSERT INTO sessions (id, user_id, expires_at, user_agent, ip, last_seen, two_factor) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(id, userId, expires.toISOString(), req.headers['user-agent'] ?? null, req.ip ?? null, new Date().toISOString(), opts.twoFactor ? 1 : 0);
+      .prepare('INSERT INTO sessions (id, user_id, expires_at, user_agent, ip, last_seen, two_factor, sso) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(
+        id,
+        userId,
+        expires.toISOString(),
+        req.headers['user-agent'] ?? null,
+        req.ip ?? null,
+        new Date().toISOString(),
+        opts.twoFactor ? 1 : 0,
+        opts.sso ? 1 : 0,
+      );
     users.touchLogin(userId);
     reply.setCookie(SESSION_COOKIE, id, {
       path: '/',
@@ -312,22 +385,22 @@ export const sessions = {
   },
 
   /** Benutzer + Sitzungs-ID aus dem Cookie (aktualisiert "zuletzt gesehen" höchstens alle 5 Min.) */
-  resolveWithId(req: FastifyRequest): { user: User; sessionId: string } | undefined {
+  resolveWithId(req: FastifyRequest): { user: User; sessionId: string; sso: boolean } | undefined {
     const id = this.rawId(req);
     if (!id) return undefined;
     const r = getDb()
       .prepare(
-        `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+        `SELECT u.*, s.sso AS session_sso FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.id = ? AND s.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND u.disabled = 0`,
       )
-      .get(id) as UserRow | undefined;
+      .get(id) as (UserRow & { session_sso: number }) | undefined;
     if (!r) return undefined;
     const now = Date.now();
     if ((lastTouch.get(id) ?? 0) < now - 300_000) {
       lastTouch.set(id, now);
       getDb().prepare('UPDATE sessions SET last_seen = ?, ip = ? WHERE id = ?').run(new Date(now).toISOString(), req.ip ?? null, id);
     }
-    return { user: toUser(r), sessionId: id };
+    return { user: toUser(r, { sso: !!r.session_sso }), sessionId: id, sso: !!r.session_sso };
   },
 
   resolve(req: FastifyRequest): User | undefined {
@@ -356,6 +429,11 @@ export const sessions = {
     if (!match) return false;
     getDb().prepare('DELETE FROM sessions WHERE id = ?').run(match.id);
     return true;
+  },
+
+  /** Beendet alle per SSO entstandenen Sitzungen eines Benutzers */
+  revokeSso(userId: string) {
+    getDb().prepare('DELETE FROM sessions WHERE user_id = ? AND sso = 1').run(userId);
   },
 
   revokeAll(userId: string, exceptRawId?: string) {

@@ -224,6 +224,9 @@ gelesen und beantwortet. Kuvert spricht dabei im Namen des Benutzers mit dem Die
   Benutzerzustimmung: *Admin → Dienste & Anmeldung → Microsoft „Automatisch einrichten“* erneut ausführen (die
   automatisch eingerichtete App enthält `Chat.ReadWrite` inkl. Administratorzustimmung) bzw. bei manueller
   App-Registrierung `Chat.ReadWrite` ergänzen und zustimmen. Nur Geschäfts-/Schulkonten, keine privaten Microsoft-Konten.
+  Für den **Online-Status** der Teams-Kontakte zusätzlich `Presence.Read.All` (wird bei „Bei Microsoft zustimmen“
+  mit angefragt und ist in der automatisch eingerichteten App enthalten). Bestehende Teams-Verbindungen zeigen den
+  Status, sobald die Berechtigung erteilt ist – Kuvert prüft das selbst alle 30 Minuten.
 
 Zugangsdaten werden verschlüsselt gespeichert und nie an den Browser zurückgegeben.
 
@@ -236,7 +239,7 @@ Zugangsdaten werden verschlüsselt gespeichert und nie an den Browser zurückgeg
 | Bearbeiten / Löschen eigener Nachrichten | ✓ | ✓ (ab Nextcloud 28 bzw. je nach Talk-Version) | ✓ |
 | Dateien senden und öffnen | ✓ | ✓ (Ablage im Talk-Ordner, Freigabe in die Unterhaltung) | nur öffnen (Anhänge, eingebettete Bilder) |
 | Echtzeit | WebSocket | Abfrage alle 10 s (Browser offen) bzw. 60 s, geöffnete Unterhaltung per Long-Polling sofort | Abfrage alle 15 s (Browser offen) bzw. 60 s, geöffnete Unterhaltung alle 4 s |
-| „schreibt …“ / Online-Status | ✓ / ✓ | – / Direktnachrichten | – / – |
+| „schreibt …“ / Online-Status | ✓ / ✓ (jede Minute abgefragt) | – / Direktnachrichten | – / ✓ (jede Minute abgefragt, braucht `Presence.Read.All`) |
 | Lesebestätigungen | – | Direktnachrichten | – (Lesestand wird an Teams gemeldet) |
 | Eingehende Anrufe (Hinweis, Desktop, Web Push) | Direktnachrichten & Gruppen (Calls-Plugin), sofort | Sobald jemand anderes in einem Raum einen Anruf startet (Raum-Einstellung „Anruf-Benachrichtigungen“ aus Talk gilt); verpasste 1:1-Anrufe | „Anruf gestartet“ in 1:1- und Gruppenchats; verpasste 1:1-Anrufe |
 | Suche | ✓ | ✓ (Nextcloud-Suche) | ✓ (Microsoft Search) |

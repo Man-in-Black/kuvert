@@ -19,6 +19,10 @@ export interface User {
   mustSetup2fa?: boolean;
   /** Admin hat ein Passwort gesetzt → Benutzer muss es beim nächsten Login ändern */
   mustChangePassword?: boolean;
+  /** Konto ist mit einem SSO-Anbieter verknüpft */
+  ssoLinked?: boolean;
+  /** Gast (per Einladung): nur Chat und Anrufe, sieht nur Personen aus gemeinsamen Chats und Gruppen */
+  isGuest?: boolean;
 }
 
 export interface ModuleInfo {
@@ -41,9 +45,18 @@ export interface AppInfo {
   features: Record<string, boolean>;
   vapidPublicKey?: string | null;
   publicUrl: string;
-  policies: { require2fa: boolean; usersCanCreateApiTokens: boolean };
+  policies: { require2fa: boolean; usersCanCreateApiTokens: boolean; usersCanInviteGuests: boolean };
   /** Interaktive API-Dokumentation (OpenAPI/Swagger) */
   apiDocsUrl: string;
+  /** Anmeldung über einen OIDC-Anbieter (Authentik, Keycloak, …) – null = aus */
+  sso: SsoInfo | null;
+}
+
+export interface SsoInfo {
+  /** Beschriftung des Anmeldeknopfs */
+  label: string;
+  /** Anmeldung mit Passwort für alle erlaubt (false = nur noch Administratoren als Notzugang) */
+  passwordLogin: boolean;
 }
 
 export interface Signature {

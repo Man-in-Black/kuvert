@@ -23,7 +23,9 @@ export function useFeature(name: string): boolean {
 }
 
 export function useAccounts() {
-  return useQuery({ queryKey: qk.accounts, queryFn: () => api<AccountInfo[]>('/accounts'), staleTime: 30_000 });
+  // Gäste haben keine Konten (Server sperrt /api/accounts für sie)
+  const guest = !!useAppInfo().data?.user?.isGuest;
+  return useQuery({ queryKey: qk.accounts, queryFn: () => api<AccountInfo[]>('/accounts'), staleTime: 30_000, enabled: !guest });
 }
 
 /** Aktive Konten mit einer bestimmten Fähigkeit */

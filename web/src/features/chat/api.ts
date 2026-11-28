@@ -11,13 +11,15 @@ import {
   type ChatConnection,
   type ChatConnectionInput,
   type ChatConversation,
+  type ChatInvite,
+  type ChatInviteCreated,
   type ChatMessage,
   type ChatMessagePage,
   type ChatSettings,
   type ChatUser,
 } from '@kuvert/shared';
 import { api, apiUrl } from '@/lib/api';
-import { useAppInfo, useSettings, useUpdateSettings } from '@/lib/queries';
+import { useAppInfo, useFeature, useSettings, useUpdateSettings } from '@/lib/queries';
 
 export const chatKeys = {
   all: ['chat'] as const,
@@ -58,6 +60,16 @@ export function useMe(): string | undefined {
   return useAppInfo().data?.user?.id;
 }
 
+/** Angemeldete Person darf Gäste einladen (Richtlinie, keine Gäste) */
+export function useCanInviteGuests(): boolean {
+  return !!useAppInfo().data?.policies.usersCanInviteGuests;
+}
+
+/** Angemeldete Person ist selbst Gast */
+export function useIsGuest(): boolean {
+  return !!useAppInfo().data?.user?.isGuest;
+}
+
 export function useChatUsers() {
   return useQuery({ queryKey: chatKeys.users, queryFn: () => api<ChatUser[]>('/chat/users'), staleTime: 5 * 60_000 });
 }
@@ -75,7 +87,9 @@ export function useUserMap(): Map<string, ChatUser> {
 }
 
 export function useConnections(enabled = true) {
-  return useQuery({ queryKey: chatKeys.connections, queryFn: () => api<ChatConnection[]>('/chat/connections'), staleTime: 60_000, enabled });
+  // Ohne Anbindung (abgeschaltet oder Gast) gibt es keine Verbindungen
+  const bridges = useFeature('chatBridges');
+  return useQuery({ queryKey: chatKeys.connections, queryFn: () => api<ChatConnection[]>('/chat/connections'), staleTime: 60_000, enabled: enabled && bridges });
 }
 
 /** Abschnitte der Seitenleiste verbundener Dienste (Mattermost) */
@@ -178,6 +192,11 @@ export const chatApi = {
   react: (messageId: string, emoji: string) => api<ChatMessage>(`/chat/messages/${messageId}/reactions`, { body: { emoji } }),
   read: (id: string, seq?: number) => api<{ ok: boolean; seq: number | null }>(`/chat/conversations/${id}/read`, { body: seq ? { seq } : {} }),
   typing: (id: string) => api(`/chat/conversations/${id}/typing`, { method: 'POST', body: {} }),
+  /* Gäste einladen */
+  createInvite: (input: { conversationId?: string | null; direct?: boolean; groupIds?: string[]; note?: string | null; days?: number }) =>
+    api<ChatInviteCreated>('/chat/invites', { body: input }),
+  invites: (all = false) => api<ChatInvite[]>('/chat/invites', { query: all ? { all: 1 } : undefined }),
+  revokeInvite: (id: string) => api(`/chat/invites/${id}`, { method: 'DELETE' }),
   /* Verbundene Dienste */
   addConnection: (input: ChatConnectionInput) => api<ChatConnection>('/chat/connections', { body: input }),
   renameConnection: (id: string, label: string) => api<ChatConnection>(`/chat/connections/${id}`, { method: 'PATCH', body: { label } }),

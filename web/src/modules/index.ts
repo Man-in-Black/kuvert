@@ -51,6 +51,14 @@ export const allModules: WebModule[] = [
   paperlessAdminModule,
 ];
 
+/** Gäste (per Einladung): nur Chat, Anrufe, Benachrichtigungen und die passenden Einstellungen */
+const GUEST_MODULES = new Set(['chat', 'meet', 'notifications', 'settings', 'profile']);
+const GUEST_SETTINGS = new Set(['general', 'info', 'profile', 'security', 'chat', 'notifications']);
+
 export function activeModules(ctx: ModuleActivationContext): WebModule[] {
-  return allModules.filter((m) => (!m.feature || ctx.app.features[m.feature]) && (!m.isActive || m.isActive(ctx)));
+  const active = allModules.filter((m) => (!m.feature || ctx.app.features[m.feature]) && (!m.isActive || m.isActive(ctx)));
+  if (!ctx.app.user?.isGuest) return active;
+  return active
+    .filter((m) => GUEST_MODULES.has(m.id))
+    .map((m) => (m.settings ? { ...m, settings: m.settings.filter((s) => GUEST_SETTINGS.has(s.id)) } : m));
 }

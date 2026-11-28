@@ -34,9 +34,17 @@ export const MS_SCOPES = [
  */
 export const MS_CHAT_SCOPES = ['Chat.ReadWrite'];
 
+/**
+ * Online-Status der Teams-Kontakte (Funktion "presence"). Eigene Funktion statt Teil von "chat":
+ * Microsoft lehnt den Token-Refresh ab, wenn darin eine nicht erteilte Berechtigung steht –
+ * bestehende Teams-Verbindungen bekommen sie erst nach erneuter Zustimmung bzw. sobald die
+ * Organisation sie erteilt hat (die Teams-Brücke prüft das selbst).
+ */
+export const MS_PRESENCE_SCOPES = ['Presence.Read.All'];
+
 /** Berechtigungen für die angefragten Zusatzfunktionen */
 export function msExtraScopes(features: readonly string[] | undefined): string[] {
-  return features?.includes('chat') ? MS_CHAT_SCOPES : [];
+  return [...(features?.includes('chat') ? MS_CHAT_SCOPES : []), ...(features?.includes('presence') ? MS_PRESENCE_SCOPES : [])];
 }
 
 /** Scopes für den Token-Refresh eines Kontos (inkl. bereits erteilter Zusatzberechtigungen) */

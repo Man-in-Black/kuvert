@@ -12,6 +12,7 @@ import {
   Search,
   ShieldOff,
   Trash2,
+  Unlink,
   UserCheck,
   UserPlus,
   Users,
@@ -62,7 +63,7 @@ export function UsersSection() {
   const { confirm, dialog } = useConfirm();
   const { data: users, isLoading } = useQuery({ queryKey: usersKey, queryFn: () => api<AdminUser[]>('/admin/users') });
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'admins' | 'disabled' | 'no2fa'>('all');
+  const [filter, setFilter] = useState<'all' | 'admins' | 'guests' | 'disabled' | 'no2fa'>('all');
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AdminUser | null>(null);
   const [pwUser, setPwUser] = useState<AdminUser | null>(null);
@@ -91,6 +92,7 @@ export function UsersSection() {
     const q = search.trim().toLowerCase();
     return (users ?? []).filter((u) => {
       if (filter === 'admins' && !u.isAdmin) return false;
+      if (filter === 'guests' && !u.isGuest) return false;
       if (filter === 'disabled' && !u.disabled) return false;
       if (filter === 'no2fa' && u.twoFactorEnabled) return false;
       return !q || u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q);
@@ -110,6 +112,23 @@ export function UsersSection() {
         onClick: async () => {
           if (await confirm(<>Zwei-Faktor-Authentifizierung für <b>{u.name}</b> zurücksetzen? Der Benutzer kann sich danach nur mit Passwort anmelden (bzw. muss 2FA neu einrichten, falls vorgeschrieben).</>, { danger: true }))
             action.mutate({ path: `/admin/users/${u.id}/reset-2fa` }, { onSuccess: () => toast.success('2FA zurückgesetzt') });
+        },
+      },
+      {
+        label: 'SSO-Verknüpfung lösen',
+        icon: <Unlink />,
+        disabled: !u.ssoLinked,
+        onClick: async () => {
+          if (
+            await confirm(
+              <>
+                Verknüpfung von <b>{u.name}</b> mit dem SSO-Anbieter lösen? SSO-Sitzungen werden beendet. Beim nächsten SSO-Login wird das Konto wieder über die
+                E-Mail-Adresse zugeordnet – so lässt es sich mit einer anderen SSO-Identität verbinden (vorher ggf. die E-Mail-Adresse anpassen).
+              </>,
+              { danger: true },
+            )
+          )
+            action.mutate({ path: `/admin/users/${u.id}/unlink-sso` }, { onSuccess: () => toast.success('SSO-Verknüpfung gelöst') });
         },
       },
       {
@@ -177,6 +196,7 @@ export function UsersSection() {
           tabs={[
             { value: 'all', label: `Alle${users ? ` (${users.length})` : ''}` },
             { value: 'admins', label: 'Admins' },
+            ...(users?.some((u) => u.isGuest) ? [{ value: 'guests' as const, label: 'Gäste' }] : []),
             { value: 'no2fa', label: 'Ohne 2FA' },
             { value: 'disabled', label: 'Deaktiviert' },
           ]}
@@ -216,11 +236,14 @@ export function UsersSection() {
                     </span>
                   </button>
                 </Td>
-                <Td className="hidden md:table-cell">{u.isAdmin ? <Badge tone="primary">Administrator</Badge> : <span className="text-muted">Benutzer</span>}</Td>
+                <Td className="hidden md:table-cell">
+                  {u.isAdmin ? <Badge tone="primary">Administrator</Badge> : u.isGuest ? <Badge tone="warning">Gast</Badge> : <span className="text-muted">Benutzer</span>}
+                </Td>
                 <Td className="hidden sm:table-cell">
                   <div className="flex flex-wrap gap-1">
                     {u.disabled ? <Badge tone="danger">Deaktiviert</Badge> : <Badge tone="success">Aktiv</Badge>}
                     {u.twoFactorEnabled ? <Badge tone="info">2FA</Badge> : <Badge tone="warning">ohne 2FA</Badge>}
+                    {u.ssoLinked && <Badge tone="info">SSO</Badge>}
                     {u.mustChangePassword && <Badge>PW-Wechsel offen</Badge>}
                   </div>
                 </Td>
@@ -321,9 +344,10 @@ function EditUserDialog({ user, isSelf, onClose, onSaved }: { user: AdminUser; i
   const [name, setName] = useState(user.name);
   const [email, setEmail] = useState(user.email);
   const [isAdmin, setIsAdmin] = useState(user.isAdmin);
+  const [isGuest, setIsGuest] = useState(!!user.isGuest);
   const [disabled, setDisabled] = useState(user.disabled);
   const m = useMutation({
-    mutationFn: () => api(`/admin/users/${user.id}`, { method: 'PATCH', body: { name, email, isAdmin, disabled } }),
+    mutationFn: () => api(`/admin/users/${user.id}`, { method: 'PATCH', body: { name, email, isAdmin, isGuest, disabled } }),
     onSuccess: () => {
       toast.success('Gespeichert');
       onSaved();
@@ -355,8 +379,26 @@ function EditUserDialog({ user, isSelf, onClose, onSaved }: { user: AdminUser; i
           </Field>
         </div>
         <div className="space-y-3 rounded-xl border border-border p-3">
-          <Switch checked={isAdmin} onChange={setIsAdmin} disabled={isSelf} label="Administrator" />
+          <Switch
+            checked={isAdmin}
+            onChange={(v) => {
+              setIsAdmin(v);
+              if (v) setIsGuest(false);
+            }}
+            disabled={isSelf}
+            label="Administrator"
+          />
+          <Switch
+            checked={isGuest}
+            onChange={(v) => {
+              setIsGuest(v);
+              if (v) setIsAdmin(false);
+            }}
+            disabled={isSelf}
+            label="Gast (nur Chat und Anrufe, sieht nur gemeinsame Kontakte)"
+          />
           <Switch checked={disabled} onChange={setDisabled} disabled={isSelf} label="Deaktiviert (keine Anmeldung möglich)" />
+          {isGuest !== !!user.isGuest && <p className="text-xs text-muted">Die Person wird dabei abgemeldet und sieht beim nächsten Login die passende Oberfläche.</p>}
           {isSelf && <p className="text-xs text-muted">Rolle und Status des eigenen Kontos können nicht geändert werden.</p>}
         </div>
       </div>
@@ -431,8 +473,10 @@ function UserDrawer({ user, onClose }: { user: AdminUser | null; onClose: () => 
           <Avatar name={user.name} email={user.email} src={user.avatarUrl} size={56} />
           <div className="flex flex-wrap gap-1.5">
             {user.isAdmin && <Badge tone="primary">Administrator</Badge>}
+            {user.isGuest && <Badge tone="warning">Gast</Badge>}
             {user.disabled ? <Badge tone="danger">Deaktiviert</Badge> : <Badge tone="success">Aktiv</Badge>}
             {user.twoFactorEnabled ? <Badge tone="info">2FA aktiv</Badge> : <Badge tone="warning">ohne 2FA</Badge>}
+            {user.ssoLinked && <Badge tone="info">mit SSO verknüpft</Badge>}
           </div>
         </div>
         <dl className="grid grid-cols-2 gap-3 text-sm">

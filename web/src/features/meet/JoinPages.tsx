@@ -11,6 +11,7 @@ import { toast, Toaster } from 'sonner';
 import { Clock, Video } from 'lucide-react';
 import type { MeetKnockResult, MeetLinkInfo, MeetLobbyStatus } from '@kuvert/shared';
 import { api, ApiError, errorMessage } from '@/lib/api';
+import { useAppInfo } from '@/lib/queries';
 import { Button, Checkbox, Field, Input, Spinner } from '@/components/ui';
 import { BrandMark } from '@/pages/AuthLayout';
 import { LoginPage } from '@/pages/Login';
@@ -84,6 +85,7 @@ type GuestPhase =
 export default function GuestJoinPage({ token }: { token: string }) {
   const { data: info, error, isLoading } = useLinkInfo(token);
   const [showLogin, setShowLogin] = useState(false);
+  const { data: appInfo } = useAppInfo();
   const [name, setName] = useState(() => {
     try {
       return localStorage.getItem(NAME_KEY) ?? '';
@@ -149,7 +151,7 @@ export default function GuestJoinPage({ token }: { token: string }) {
     };
   }, [phase, video]);
 
-  if (showLogin) return <LoginPage setup={false} allowRegistration={false} />;
+  if (showLogin) return <LoginPage setup={false} allowRegistration={false} sso={appInfo?.sso ?? null} />;
 
   const toaster = <Toaster richColors closeButton position="bottom-right" toastOptions={{ className: 'rounded-xl! shadow-pop! font-sans!' }} />;
 
