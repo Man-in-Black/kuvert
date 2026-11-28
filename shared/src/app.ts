@@ -2,7 +2,7 @@ import type { AccountTypeInfo } from './accounts';
 import type { EmailAddress } from './common';
 import type { CalendarEvent } from './pim';
 import type { MessageSummary } from './mail';
-import type { ChatCall, ChatMessage, ChatRing } from './chat';
+import type { ChatCall, ChatMessage, ChatPresence, ChatRing } from './chat';
 import type { TriageInfo } from './triage';
 import type { ThreeCxIncomingCall } from './telephony';
 import type { MeetCallState } from './meet';
@@ -170,7 +170,7 @@ export type ServerEvent =
   | { type: 'chat.conversation'; conversationId: string; removed?: boolean }
   | { type: 'chat.read'; conversationId: string; userId: string; seq: number }
   | { type: 'chat.typing'; conversationId: string; userId: string }
-  | { type: 'chat.presence'; userId: string; online: boolean }
+  | { type: 'chat.presence'; userId: string; online: boolean; presence?: ChatPresence }
   /** Status einer Verbindung zu Mattermost/Talk geändert (Liste neu laden) */
   | { type: 'chat.connection'; connectionId: string; status: 'connecting' | 'ok' | 'error'; error?: string | null }
   /** Abschnitte/Favoriten eines verbundenen Dienstes geändert (neu laden) */

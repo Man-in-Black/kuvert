@@ -15,6 +15,7 @@ import {
   type ChatMember,
   type ChatMessage,
   type ChatMessagePage,
+  type ChatPresence,
   type ChatReaction,
   type ChatRing,
   type ChatUser,
@@ -172,8 +173,10 @@ const STATUS_POLL = 60_000;
 /** Höchstzahl abgefragter Personen je Durchlauf (Mattermost erlaubt 200 je Anfrage) */
 const STATUS_MAX = 1000;
 
-/** Angemeldet = alles außer "offline" (auch abwesend und "nicht stören") */
-const mmOnline = (status: string | undefined) => !!status && status !== 'offline';
+/** Mattermost-Status → Anwesenheit (unbekannt = offline) */
+function mmPresence(status: string | undefined): ChatPresence {
+  return status === 'online' || status === 'away' || status === 'dnd' ? status : 'offline';
+}
 
 /** Mattermost-Markdown der Anhänge → Chat-Markdown (Emoji-Kürzel, Überschriften als Fettschrift) */
 function mmText(s: string): string {
@@ -375,15 +378,19 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
       }
       ids.delete(this.conn.remoteUserId);
       const list = [...ids].slice(0, STATUS_MAX);
-      const before = new Map(list.map((id) => [id, mmOnline(this.statuses.get(id))]));
+      const before = new Map(list.map((id) => [id, mmPresence(this.statuses.get(id))]));
       for (let i = 0; i < list.length; i += 200) await this.loadStatuses(list.slice(i, i + 200));
       for (const id of list) {
-        const online = mmOnline(this.statuses.get(id));
-        if (online !== before.get(id)) this.host.publish({ type: 'chat.presence', userId: this.uid(id)!, online });
+        const presence = mmPresence(this.statuses.get(id));
+        if (presence !== before.get(id)) this.publishPresence(id, presence);
       }
     } finally {
       this.statusPolling = false;
     }
+  }
+
+  private publishPresence(remoteId: string, presence: ChatPresence) {
+    this.host.publish({ type: 'chat.presence', userId: this.uid(remoteId)!, online: presence !== 'offline', presence });
   }
 
   private async getTeams(): Promise<MmTeam[]> {
@@ -507,7 +514,8 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
       name: mmDisplayName(u),
       email: u.email ?? '',
       avatarUrl: this.avatarUrl(u.id),
-      online: mmOnline(this.statuses.get(u.id)),
+      online: mmPresence(this.statuses.get(u.id)) !== 'offline',
+      presence: mmPresence(this.statuses.get(u.id)),
       jobTitle: u.position || undefined,
       disabled: (u.delete_at ?? 0) > 0 || undefined,
       mention: u.username || undefined,
@@ -1145,7 +1153,7 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
       case 'status_change': {
         if (!data.user_id) return;
         this.statuses.set(data.user_id, data.status);
-        this.host.publish({ type: 'chat.presence', userId: this.uid(data.user_id)!, online: mmOnline(data.status) });
+        this.publishPresence(data.user_id, mmPresence(data.status));
         return;
       }
       case 'user_removed': {

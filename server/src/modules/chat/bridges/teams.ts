@@ -15,7 +15,7 @@
  * Online-Status: Graph-Präsenz (Presence.Read.All, Zusatzfunktion "presence") jede Minute bei geöffnetem
  * Browser. Fehlt die Berechtigung, bleibt der Status aus und wird später erneut versucht.
  */
-import type { ChatAttachment, ChatCall, ChatCapabilities, ChatConversation, ChatMember, ChatMessage, ChatMessagePage, ChatReaction, ChatRing, ChatUser } from '@kuvert/shared';
+import type { ChatAttachment, ChatCall, ChatCapabilities, ChatConversation, ChatMember, ChatMessage, ChatMessagePage, ChatPresence, ChatReaction, ChatRing, ChatUser } from '@kuvert/shared';
 import { mentionHandle } from '@kuvert/shared';
 import { AppError, AuthError, BadRequestError, HttpError, NotFoundError } from '../../../core/errors.js';
 import type { AccountService } from '../../../core/accounts.js';
@@ -124,8 +124,23 @@ const PRESENCE_POLL = 60_000;
 const PRESENCE_RETRY = 30 * 60_000;
 /** Höchstzahl Personen je Präsenz-Anfrage (Graph-Grenze) */
 const PRESENCE_MAX = 650;
-/** Als offline gelten nur diese Präsenzen (abwesend, beschäftigt usw. = angemeldet) */
-const OFFLINE_PRESENCE = new Set(['Offline', 'PresenceUnknown']);
+/** Teams-Verfügbarkeit → Anwesenheit (Offline, PresenceUnknown und Unbekanntes = offline) */
+function teamsPresence(availability: string | undefined): ChatPresence {
+  switch (availability) {
+    case 'Available':
+      return 'online';
+    case 'AvailableIdle':
+    case 'Away':
+    case 'BeRightBack':
+      return 'away';
+    case 'Busy':
+    case 'BusyIdle':
+    case 'DoNotDisturb':
+      return 'dnd';
+    default:
+      return 'offline';
+  }
+}
 
 const CAPS: ChatCapabilities = { edit: true, delete: true, react: true, reply: true, files: false, typing: false, readReceipts: false, manage: false, calls: true };
 
@@ -330,8 +345,8 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
   private stopped = true;
   private initialized = false;
   private polling = false;
-  /** Online-Status je Teams-Benutzer-ID */
-  private online = new Map<string, boolean>();
+  /** Anwesenheit je Teams-Benutzer-ID */
+  private online = new Map<string, ChatPresence>();
   private presenceTimer: NodeJS.Timeout | null = null;
   private presencePolling = false;
   /** Präsenz bis zu diesem Zeitpunkt nicht abfragen (Berechtigung fehlt) */
@@ -532,8 +547,9 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
     if (this.cache.size > 3000) this.cache.delete(this.cache.keys().next().value!);
   }
 
-  private isOnline(remoteId: string | null | undefined): boolean {
-    return !!remoteId && this.online.get(remoteId) === true;
+  private presenceOf(remoteId: string | null | undefined): { online: boolean; presence: ChatPresence } {
+    const presence = (remoteId && this.online.get(remoteId)) || 'offline';
+    return { online: presence !== 'offline', presence };
   }
 
   private others(c: GChat): GMember[] {
@@ -586,7 +602,7 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
       name: m.displayName || m.email || 'Unbekannt',
       email: m.email ?? '',
       avatarUrl: this.avatarUrl(m.userId!),
-      online: this.isOnline(m.userId),
+      ...this.presenceOf(m.userId),
     }));
     const st = this.state.get(c.id);
     return {
@@ -701,7 +717,7 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
         name: m.displayName || m.email || 'Unbekannt',
         email: m.email ?? '',
         avatarUrl: this.avatarUrl(m.userId!),
-        online: this.isOnline(m.userId),
+        ...this.presenceOf(m.userId),
         mention: mentionHandle(m.email),
       }));
   }
@@ -960,7 +976,7 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
         name: u.displayName || u.mail || u.userPrincipalName || u.id,
         email: u.mail || u.userPrincipalName || '',
         avatarUrl: this.avatarUrl(u.id),
-        online: this.isOnline(u.id),
+        ...this.presenceOf(u.id),
         jobTitle: u.jobTitle ?? undefined,
         department: u.department ?? undefined,
       }));
@@ -1039,9 +1055,11 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
         g.json<{ value?: { id: string; availability?: string }[] }>('/communications/getPresencesByUserId', { method: 'POST', retries: 1, body: { ids } }),
       );
       for (const p of res.value ?? []) {
-        const online = !!p.availability && !OFFLINE_PRESENCE.has(p.availability);
-        if ((this.online.get(p.id) ?? false) !== online) this.host.publish({ type: 'chat.presence', userId: this.uid(p.id)!, online });
-        this.online.set(p.id, online);
+        const presence = teamsPresence(p.availability);
+        if ((this.online.get(p.id) ?? 'offline') !== presence) {
+          this.host.publish({ type: 'chat.presence', userId: this.uid(p.id)!, online: presence !== 'offline', presence });
+        }
+        this.online.set(p.id, presence);
       }
       this.rememberPresenceGrant();
     } catch (err) {

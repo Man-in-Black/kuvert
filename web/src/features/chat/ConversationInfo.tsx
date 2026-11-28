@@ -20,7 +20,9 @@ import {
   useParticipants,
   useUserMap,
 } from './api';
-import { ConversationAvatar, UserAvatar, UserPicker } from './components';
+import { ConversationAvatar, PRESENCE_LABEL, UserAvatar, UserPicker, presenceOf } from './components';
+
+const PRESENCE_TONE = { online: 'success', away: 'warning', dnd: 'danger', offline: 'neutral' } as const;
 import { GuestInviteDialog } from './GuestInviteDialog';
 
 export function ConversationInfo({ conversation: c, onClose }: { conversation: ChatConversation; onClose: () => void }) {
@@ -112,7 +114,7 @@ function DirectInfo({ c }: { c: ChatConversation }) {
         <div className="text-sm text-muted">{u.email}</div>
         {(u.jobTitle || u.department) && <div className="mt-1 text-sm">{[u.jobTitle, u.department].filter(Boolean).join(' · ')}</div>}
         <div className="mt-2 flex justify-center gap-1.5">
-          {u.disabled ? <Badge tone="danger">Gesperrt</Badge> : u.online ? <Badge tone="success">Online</Badge> : <Badge>Offline</Badge>}
+          {u.disabled ? <Badge tone="danger">Gesperrt</Badge> : <Badge tone={PRESENCE_TONE[presenceOf(u)]}>{PRESENCE_LABEL[presenceOf(u)]}</Badge>}
           {u.guest && <Badge tone="warning">Gast</Badge>}
         </div>
       </div>

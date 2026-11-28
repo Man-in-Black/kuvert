@@ -1,13 +1,18 @@
 /* ───────────────────────────── Team-Chat ───────────────────────────── */
 
+/** Anwesenheit im Detail (verbundene Dienste: Mattermost, Teams) */
+export type ChatPresence = 'online' | 'away' | 'dnd' | 'offline';
+
 /** Ein Kuvert-Benutzer aus Sicht des Chats (Verzeichnis, Mitglieder) */
 export interface ChatUser {
   id: string;
   name: string;
   email: string;
   avatarUrl?: string | null;
-  /** Mindestens ein Browser-Tab ist verbunden */
+  /** Mindestens ein Browser-Tab ist verbunden (verbundene Dienste: angemeldet, auch abwesend) */
   online: boolean;
+  /** Abwesend / nicht stören (nur verbundene Dienste; fehlt = aus "online" abgeleitet) */
+  presence?: ChatPresence;
   jobTitle?: string;
   department?: string;
   /** Vom Admin gesperrt – bleibt für Namen in alten Nachrichten sichtbar, ist aber nicht auswählbar */

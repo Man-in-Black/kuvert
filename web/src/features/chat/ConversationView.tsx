@@ -29,7 +29,7 @@ import {
   type MessagesData,
 } from './api';
 import { Composer, type ComposerHandle } from './Composer';
-import { ConversationAvatar } from './components';
+import { ConversationAvatar, PRESENCE_LABEL, presenceOf } from './components';
 import { ConversationInfo } from './ConversationInfo';
 import { dayLabel, sameDay, timeOf } from './format';
 import { MessageItem } from './MessageItem';
@@ -322,7 +322,7 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
   const memberCount = c.memberCount ?? c.members.length;
   const subtitle = c.source
     ? c.kind === 'direct'
-      ? [other?.online ? 'Online' : null, c.source.label].filter(Boolean).join(' · ')
+      ? [other?.online ? PRESENCE_LABEL[presenceOf(other)] : null, c.source.label].filter(Boolean).join(' · ')
       : [c.memberCount ? `${memberCount} ${memberCount === 1 ? 'Mitglied' : 'Mitglieder'}` : null, c.source.context, c.source.label].filter(Boolean).join(' · ')
     : c.kind === 'direct'
       ? other?.disabled

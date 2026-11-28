@@ -2,21 +2,31 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Search, Users } from 'lucide-react';
-import type { ChatConversation, ChatUser } from '@kuvert/shared';
+import type { ChatConversation, ChatPresence, ChatUser } from '@kuvert/shared';
 import { Avatar, Badge, Input } from '@/components/ui';
 import { cn, colorFromString } from '@/lib/utils';
 import { otherMember } from './api';
 
 /* ───────────────────────────── Avatare ───────────────────────────── */
 
-export function PresenceDot({ online, size = 10 }: { online: boolean; size?: number }) {
+export const PRESENCE_LABEL: Record<ChatPresence, string> = { online: 'Online', away: 'Abwesend', dnd: 'Nicht stören', offline: 'Offline' };
+
+const PRESENCE_COLOR: Record<ChatPresence, string> = { online: 'bg-success', away: 'bg-warning', dnd: 'bg-danger', offline: 'bg-border-strong' };
+
+/** Anwesenheit einer Person (Kuvert-Benutzer kennen nur online/offline) */
+export function presenceOf(user: Pick<ChatUser, 'online' | 'presence'> | undefined): ChatPresence {
+  if (!user) return 'offline';
+  return user.presence ?? (user.online ? 'online' : 'offline');
+}
+
+export function PresenceDot({ presence, size = 10 }: { presence: ChatPresence; size?: number }) {
   return (
     <span
-      className={cn('absolute bottom-0 right-0 block rounded-full ring-2 ring-surface', online ? 'bg-success' : 'bg-border-strong')}
+      className={cn('absolute bottom-0 right-0 block rounded-full ring-2 ring-surface', PRESENCE_COLOR[presence])}
       style={{ width: size, height: size }}
-      title={online ? 'Online' : 'Offline'}
+      title={PRESENCE_LABEL[presence]}
     >
-      <span className="sr-only">{online ? 'online' : 'offline'}</span>
+      <span className="sr-only">{PRESENCE_LABEL[presence]}</span>
     </span>
   );
 }
@@ -25,7 +35,7 @@ export function UserAvatar({ user, size = 36, presence = true }: { user?: ChatUs
   return (
     <span className="relative inline-flex shrink-0">
       <Avatar name={user?.name ?? '?'} email={user?.email} src={user?.avatarUrl} size={size} />
-      {presence && user && !user.disabled && <PresenceDot online={user.online} size={Math.max(8, Math.round(size * 0.28))} />}
+      {presence && user && !user.disabled && <PresenceDot presence={presenceOf(user)} size={Math.max(8, Math.round(size * 0.28))} />}
     </span>
   );
 }

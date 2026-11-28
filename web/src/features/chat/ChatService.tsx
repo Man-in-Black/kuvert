@@ -176,7 +176,7 @@ export function ChatService() {
     if (isExternal(e.userId)) {
       // Personen aus Mattermost/Talk stehen in den Unterhaltungen (participants)
       patchConversations(qc, (l) =>
-        l.map((c) => (c.participants?.some((p) => p.id === e.userId) ? { ...c, participants: c.participants.map((p) => (p.id === e.userId ? { ...p, online: e.online } : p)) } : c)),
+        l.map((c) => (c.participants?.some((p) => p.id === e.userId) ? { ...c, participants: c.participants.map((p) => (p.id === e.userId ? { ...p, online: e.online, presence: e.presence } : p)) } : c)),
       );
       return;
     }

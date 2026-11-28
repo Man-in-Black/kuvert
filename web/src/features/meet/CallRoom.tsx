@@ -1,10 +1,10 @@
 /**
  * Anruf-Fenster (LiveKit): Videokacheln bzw. Bildschirmfreigabe im Fokus, Whiteboard,
  * Steuerleiste (Mikrofon, Kamera, Geräte, Bildschirm, Whiteboard, Auflegen).
- * Lässt sich verkleinern – der Anruf läuft dann in einer kleinen Karte unten rechts weiter,
- * während man Kuvert normal benutzt.
+ * Lässt sich verkleinern – der Anruf läuft dann in einer kleinen Karte weiter (anfangs unten rechts,
+ * per Ziehen verschiebbar), während man Kuvert normal benutzt.
  */
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import {
   CarouselLayout,
   ConnectionStateToast,
@@ -87,6 +87,91 @@ function connectionErrorText(err: Error): { title: string; description: string }
   return { title: 'Anruf fehlgeschlagen', description: err.message || 'Unbekannter Fehler beim Verbinden' };
 }
 
+/* ───────────── Position der kleinen Karte ───────────── */
+
+/** Abstand der kleinen Karte zum rechten/unteren Fensterrand in px */
+type MiniPos = { right: number; bottom: number };
+const MINI_POS_KEY = 'kuvert.meet.miniPos';
+const MINI_DEFAULT: MiniPos = { right: 16, bottom: 16 };
+const MINI_EDGE = 8;
+/** Maße der kleinen Karte (wie in den Klassen unten: h-[210px], w-[min(360px,calc(100vw-2rem))]) */
+const miniSize = () => ({ width: Math.min(360, window.innerWidth - 32), height: 210 });
+
+function loadMiniPos(): MiniPos {
+  try {
+    const v = JSON.parse(localStorage.getItem(MINI_POS_KEY) ?? 'null') as Partial<MiniPos> | null;
+    if (v && typeof v.right === 'number' && typeof v.bottom === 'number') return { right: v.right, bottom: v.bottom };
+  } catch {
+    /* ungültig oder nicht verfügbar */
+  }
+  return MINI_DEFAULT;
+}
+
+function saveMiniPos(pos: MiniPos) {
+  try {
+    localStorage.setItem(MINI_POS_KEY, JSON.stringify(pos));
+  } catch {
+    /* egal */
+  }
+}
+
+/** Karte vollständig im Fenster halten */
+function clampMiniPos(pos: MiniPos, size = miniSize()): MiniPos {
+  const clamp = (v: number, max: number) => Math.round(Math.min(Math.max(v, MINI_EDGE), Math.max(MINI_EDGE, max)));
+  return {
+    right: clamp(pos.right, window.innerWidth - size.width - MINI_EDGE),
+    bottom: clamp(pos.bottom, window.innerHeight - size.height - MINI_EDGE),
+  };
+}
+
+/**
+ * Ziehen der kleinen Karte: erst ab ein paar Pixeln Bewegung (sonst bleibt es ein Klick zum Vergrößern bzw.
+ * auf die Knöpfe). Während des Ziehens wird nur das Element verschoben, die Position am Ende übernommen.
+ */
+function startMiniDrag(e: ReactPointerEvent<HTMLElement>, onDone: (pos: MiniPos) => void) {
+  if (e.button !== 0) return;
+  const win = e.currentTarget.closest<HTMLElement>('.kuvert-call');
+  if (!win) return;
+  const rect = win.getBoundingClientRect();
+  const size = { width: rect.width, height: rect.height };
+  const start = { x: e.clientX, y: e.clientY, right: window.innerWidth - rect.right, bottom: window.innerHeight - rect.bottom };
+  let pos: MiniPos = { right: start.right, bottom: start.bottom };
+  let moved = false;
+
+  const move = (ev: PointerEvent) => {
+    const dx = ev.clientX - start.x;
+    const dy = ev.clientY - start.y;
+    if (!moved) {
+      if (Math.hypot(dx, dy) < 5) return;
+      moved = true;
+      document.body.style.userSelect = 'none';
+      win.style.cursor = 'grabbing';
+    }
+    pos = clampMiniPos({ right: start.right - dx, bottom: start.bottom - dy }, size);
+    win.style.right = `${pos.right}px`;
+    win.style.bottom = `${pos.bottom}px`;
+  };
+  const end = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    if (!moved) return;
+    document.body.style.userSelect = '';
+    win.style.cursor = '';
+    // Den Klick, der auf das Loslassen folgt, schlucken – sonst würde die Karte vergrößert
+    const swallow = (ev: MouseEvent) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+    };
+    window.addEventListener('click', swallow, { capture: true, once: true });
+    setTimeout(() => window.removeEventListener('click', swallow, { capture: true }), 0);
+    onDone(pos);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+}
+
 export default function CallRoom({ call, title }: { call: ActiveCall; title: string }) {
   // Eigener Room je Beitritt: Optionen für Videoqualität und sparsame Übertragung
   const room = useMemo(
@@ -99,6 +184,21 @@ export default function CallRoom({ call, title }: { call: ActiveCall; title: str
       }),
     [call.token],
   );
+
+  // Position der kleinen Karte (bleibt über Anrufe hinweg erhalten); bei Größenänderung des Fensters nachziehen
+  const [miniPos, setMiniPos] = useState(loadMiniPos);
+  const [, setViewport] = useState(0);
+  useEffect(() => {
+    if (!call.minimized) return;
+    const onResize = () => setViewport((n) => n + 1);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [call.minimized]);
+  const moveMini = (pos: MiniPos) => {
+    setMiniPos(pos);
+    saveMiniPos(pos);
+  };
+  const mini = call.minimized ? clampMiniPos(miniPos) : null;
 
   // Ohne sicheren Kontext (HTTPS) gibt es keinen Zugriff auf Mikrofon und Kamera: nur zuhören und zusehen
   useEffect(() => {
@@ -155,13 +255,13 @@ export default function CallRoom({ call, title }: { call: ActiveCall; title: str
         // „!“: das LiveKit-Stylesheet setzt .lk-room-container auf position: relative, 100 % Breite/Höhe
         'kuvert-call fixed! z-[70] flex flex-col overflow-hidden text-white shadow-2xl',
         call.minimized
-          ? 'bottom-4 right-4 h-[210px]! w-[min(360px,calc(100vw-2rem))]! rounded-2xl ring-1 ring-white/10'
+          ? 'h-[210px]! w-[min(360px,calc(100vw-2rem))]! touch-none rounded-2xl ring-1 ring-white/10'
           : 'inset-0',
       )}
-      style={{ background: '#0f1115' }}
+      style={{ background: '#0f1115', ...(mini && { right: mini.right, bottom: mini.bottom }) }}
     >
       <LayoutContextProvider>
-        <CallContent call={call} title={title} />
+        <CallContent call={call} title={title} onMiniMove={moveMini} />
       </LayoutContextProvider>
       <RoomAudioRenderer />
       <ConnectionStateToast />
@@ -169,7 +269,7 @@ export default function CallRoom({ call, title }: { call: ActiveCall; title: str
   );
 }
 
-function CallContent({ call, title }: { call: ActiveCall; title: string }) {
+function CallContent({ call, title, onMiniMove }: { call: ActiveCall; title: string; onMiniMove: (pos: MiniPos) => void }) {
   const room = useRoomContext();
   const state = useConnectionState();
   const participants = useParticipants();
@@ -264,23 +364,23 @@ function CallContent({ call, title }: { call: ActiveCall; title: string }) {
   const connecting = state === ConnectionState.Connecting || state === ConnectionState.Reconnecting;
   const waiting = state === ConnectionState.Connected && others === 0;
 
-  /* ───────────── Klein (unten rechts) ───────────── */
+  /* ───────────── Klein (verschiebbar, anfangs unten rechts) ───────────── */
   if (call.minimized) {
     const remote = screens[0] ?? cameras.find((t) => t.participant.identity !== localParticipant.identity) ?? cameras[0];
     return (
-      <div className="relative flex h-full flex-col">
+      <div className="relative flex h-full flex-col" onPointerDown={(e) => startMiniDrag(e, onMiniMove)}>
         <div className="relative min-h-0 flex-1">
           {remote ? <ParticipantTile trackRef={remote} className="h-full w-full" /> : <div className="h-full w-full" />}
           <button
             type="button"
             onClick={() => callState.patch({ minimized: false })}
             className="absolute inset-0 z-10 cursor-pointer"
-            title="Anruf vergrößern"
+            title="Anruf vergrößern – zum Verschieben ziehen"
             aria-label="Anruf vergrößern"
           />
         </div>
         <div className="flex items-center gap-1.5 bg-black/60 px-2 py-1.5">
-          <span className="min-w-0 flex-1 truncate text-xs">
+          <span className="min-w-0 flex-1 cursor-grab truncate text-xs" title="Zum Verschieben ziehen">
             <span className="font-medium">{title}</span>
             <span className="text-white/60"> · {waiting ? 'Klingelt …' : elapsed}</span>
           </span>
