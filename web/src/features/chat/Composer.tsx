@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ALargeSmall, Cloud, File as FileIcon, Link2, Loader2, Paperclip, Pencil, Reply, SendHorizontal, Smile, Upload, X } from 'lucide-react';
+import { ALargeSmall, Cloud, Eye, EyeOff, File as FileIcon, Link2, Loader2, Paperclip, Pencil, Reply, SendHorizontal, Smile, Upload, X } from 'lucide-react';
 import type { ChatBridgeType, ChatCapabilities, ChatConversation, ChatMessage, ChatUser, ShareLink, UploadInfo } from '@kuvert/shared';
 import { Button, IconButton } from '@/components/ui';
 import { api, errorMessage, uploadFile } from '@/lib/api';
@@ -12,7 +12,7 @@ import { FULL_CAPS, applyNewMessage, chatApi, drafts, upsertMessage, useChatSett
 import type { Editor } from '@tiptap/react';
 import { ChatEditor, FormatBar, type ChatEditorHandle, type MentionItem } from './ChatEditor';
 import { EmojiGrid, Popover } from './components';
-import { bodyOf, previewOf } from './format';
+import { bodyOf, previewOf, renderBody } from './format';
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 const MAX_FILES = 10;
@@ -74,6 +74,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const [pending, setPending] = useState<PendingFile[]>([]);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  /** Vorschau statt Editor: zeigt die Nachricht so, wie sie gesendet aussieht */
+  const [preview, setPreview] = useState(false);
   const [showFormat, setShowFormat] = useState(() => {
     try {
       return localStorage.getItem(TOOLBAR_KEY) === '1';
@@ -111,6 +113,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
 
   // Bearbeiten: Text übernehmen, beim Beenden den vorherigen Entwurf zurückholen
   useEffect(() => {
+    setPreview(false);
     if (p.editing) {
       stash.current ??= text;
       editorRef.current?.setMarkdown(p.editing.body);
@@ -238,6 +241,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     const reply = p.replyTo;
     editorRef.current?.clear();
     setText('');
+    setPreview(false);
     setPending([]);
     p.onCancelReply();
     lastTyping.current = 0;
@@ -256,6 +260,13 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   // Aktuelle Fassung für die Tastenkürzel des Editors
   const submitRef = useRef(submit);
   submitRef.current = submit;
+
+  const showEditor = () => {
+    setPreview(false);
+    // Editor ist erst nach dem Rendern wieder sichtbar
+    requestAnimationFrame(() => editorRef.current?.focus());
+  };
+  const togglePreview = () => (preview ? showEditor() : setPreview(true));
 
   const toggleFormat = () =>
     setShowFormat((v) => {
@@ -329,7 +340,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
       )}
 
       <div className="overflow-hidden rounded-2xl border border-input-border bg-input transition-[border-color,box-shadow] focus-within:border-primary focus-within:shadow-glow">
-        {showFormat && <FormatBar editor={editor} />}
+        {showFormat && !preview && <FormatBar editor={editor} />}
         <div className="flex items-end gap-1 py-1 pl-1 pr-1">
           {!p.editing && hasCloud ? (
             <Popover
@@ -366,6 +377,15 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               </IconButton>
             )
           )}
+          <IconButton
+            label={preview ? 'Bearbeiten' : 'Vorschau'}
+            size="icon-sm"
+            className={cn('mb-0.5 h-8 w-8', preview && 'text-primary')}
+            onClick={togglePreview}
+            aria-pressed={preview}
+          >
+            {preview ? <EyeOff className="h-[18px] w-[18px]" /> : <Eye className="h-[18px] w-[18px]" />}
+          </IconButton>
           <IconButton label={showFormat ? 'Formatierung ausblenden' : 'Formatierung'} size="icon-sm" className={cn('mb-0.5 h-8 w-8', showFormat && 'text-primary')} onClick={toggleFormat}>
             <ALargeSmall className="h-[18px] w-[18px]" />
           </IconButton>
@@ -386,29 +406,53 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
               }}
             />
           </Popover>
-          <ChatEditor
-            ref={editorRef}
-            initialMarkdown={text}
-            placeholder={p.editing ? 'Nachricht bearbeiten …' : 'Nachricht schreiben …'}
-            enterToSend={settings.enterToSend}
-            onChange={onChange}
-            onSubmit={() => void submitRef.current()}
-            onEscape={() => {
-              if (p.editing) p.onCancelEdit();
-              else if (p.replyTo) p.onCancelReply();
-              else return false;
-              return true;
-            }}
-            onArrowUpEmpty={() => {
-              if (p.editing || pending.length) return false;
-              p.onEditLast();
-              return true;
-            }}
-            onFiles={addFiles}
-            onReady={setEditor}
-            mentions={mentions}
-            onMentionStart={() => setMentionOn(true)}
-          />
+          {preview && (
+            <div
+              role="button"
+              tabIndex={0}
+              title="Zum Bearbeiten klicken"
+              aria-label="Vorschau – zum Bearbeiten klicken"
+              ref={(el) => el?.focus()}
+              onClick={(e) => {
+                // Links in der Vorschau sollen sich öffnen, nicht den Editor
+                if (!(e.target as HTMLElement).closest('a')) showEditor();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' || e.key === 'Enter') {
+                  e.preventDefault();
+                  showEditor();
+                }
+              }}
+              className="max-h-[320px] min-h-[36px] min-w-0 flex-1 cursor-text overflow-y-auto whitespace-pre-wrap break-words px-1.5 py-[7px] text-[14px] leading-[1.45] outline-none"
+            >
+              {text.trim() ? renderBody(text) : <span className="text-subtle">Noch nichts geschrieben</span>}
+            </div>
+          )}
+          <div className={cn('flex min-w-0 flex-1', preview && 'hidden')}>
+            <ChatEditor
+              ref={editorRef}
+              initialMarkdown={text}
+              placeholder={p.editing ? 'Nachricht bearbeiten …' : 'Nachricht schreiben …'}
+              enterToSend={settings.enterToSend}
+              onChange={onChange}
+              onSubmit={() => void submitRef.current()}
+              onEscape={() => {
+                if (p.editing) p.onCancelEdit();
+                else if (p.replyTo) p.onCancelReply();
+                else return false;
+                return true;
+              }}
+              onArrowUpEmpty={() => {
+                if (p.editing || pending.length) return false;
+                p.onEditLast();
+                return true;
+              }}
+              onFiles={addFiles}
+              onReady={setEditor}
+              mentions={mentions}
+              onMentionStart={() => setMentionOn(true)}
+            />
+          </div>
           <Button
             variant="primary"
             size="icon"
@@ -423,10 +467,10 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
         </div>
       </div>
       <div className="mt-1 hidden justify-between gap-3 px-1 text-[11px] text-subtle sm:flex">
-        <span>{hint}</span>
+        <span>{preview ? 'Vorschau · Klicken, Enter oder Esc zum Bearbeiten' : hint}</span>
         <span>
           Markdown wird direkt umgesetzt: <span className="font-mono">**fett**</span> <span className="font-mono">_kursiv_</span> <span className="font-mono">`Code`</span>{' '}
-          <span className="font-mono">&gt; Zitat</span> <span className="font-mono">- Liste</span>
+          <span className="font-mono">&gt; Zitat</span> <span className="font-mono">- Liste</span> <span className="font-mono">| Tabelle |</span>
         </span>
       </div>
 

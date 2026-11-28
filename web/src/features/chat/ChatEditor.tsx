@@ -60,7 +60,10 @@ interface MentionQuery {
   top: number;
 }
 
-const MENTION_BEFORE = /(?:^|[\s(])@([\w.+-]*)$/;
+/** Eingefügter Text mit Markdown-Struktur (Überschrift, Liste, Zitat, Tabelle, Codeblock, fett, Link) */
+const LOOKS_LIKE_MD = /^\s{0,3}(?:#{1,6}\s|>|[-*+]\s|\d{1,9}[.)]\s|\|.*\|)|```|\*\*\S|\]\(/m;
+
+const MENTION_BEFORE =/(?:^|[\s(])@([\w.+-]*)$/;
 const MAX_MENTIONS = 8;
 
 function rankMention(it: MentionItem, q: string): number {
@@ -135,6 +138,8 @@ export const ChatEditor = forwardRef<ChatEditorHandle, Props>(function ChatEdito
           autolink: true,
           linkOnPaste: true,
           defaultProtocol: 'https',
+          // Nur echte Adressen verlinken – sonst würden Dateinamen wie host.py oder admin-core.sh zu Links
+          shouldAutoLink: (url) => /^(?:https?:\/\/|www\.)/i.test(url),
           HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' },
         },
       }),
@@ -194,12 +199,21 @@ export const ChatEditor = forwardRef<ChatEditorHandle, Props>(function ChatEdito
     shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { class: 'chat-editor-content', 'aria-label': 'Nachricht', spellcheck: 'true' },
-      handlePaste(_view, event) {
-        const files = [...(event.clipboardData?.files ?? [])];
-        if (!files.length || event.clipboardData?.types.includes('text/plain')) return false;
+      handlePaste(view, event) {
+        const data = event.clipboardData;
+        const files = [...(data?.files ?? [])];
+        if (files.length && !data?.types.includes('text/plain')) {
+          event.preventDefault();
+          cb.current.onFiles(files);
+          return true;
+        }
+        // Mehrzeiliger Markdown-Text ohne HTML (z. B. aus Claude oder einem Editor kopiert): wie beim Tippen umsetzen
+        const text = data?.getData('text/plain');
+        if (!text?.includes('\n') || data?.types.includes('text/html') || !LOOKS_LIKE_MD.test(text)) return false;
+        const { $from } = view.state.selection;
+        if ($from.parent.type.spec.code || $from.marks().some((m) => m.type.name === 'code')) return false;
         event.preventDefault();
-        cb.current.onFiles(files);
-        return true;
+        return view.pasteHTML(markdownToHtml(text.replace(/\r\n?/g, '\n')));
       },
       // Dateien übernimmt die Unterhaltungsansicht (Ablegen als Anhang)
       handleDrop: (_view, event) => !!(event as DragEvent).dataTransfer?.files.length,

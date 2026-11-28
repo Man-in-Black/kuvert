@@ -6,11 +6,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParticipants } from '@livekit/components-react';
 import { toast } from 'sonner';
-import { Copy, Link2, Link2Off, Search, UserMinus, UserPlus, X } from 'lucide-react';
+import { Copy, Link2, Link2Off, Mail, Search, UserMinus, UserPlus, X } from 'lucide-react';
 import type { MeetCallState } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { useServerEvent } from '@/lib/events';
-import { useMe, useUserMap } from '@/features/chat/api';
+import { useChatUsers, useMe, useUserMap } from '@/features/chat/api';
+import { canCompose, openCompose } from '@/features/mail/compose-api';
+import { escapeHtml } from '@/lib/utils';
 import { playBeep } from '@/features/notifications/push';
 import { callState, type ActiveCall } from './store';
 
@@ -79,6 +81,8 @@ async function answer(requestId: string, admit: boolean) {
 export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCallState | null }) {
   const participants = useParticipants();
   const users = useUserMap();
+  // Anklingeln geht nur bei Kuvert-Benutzern (nicht bei Personen aus Mattermost/Talk)
+  const { data: directory } = useChatUsers();
   const me = useMe();
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
@@ -88,13 +92,12 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
   const invited = new Set(state?.invitedIds ?? []);
   const candidates = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return [...users.values()]
+    return (directory ?? [])
       .filter((u) => u.id !== me && !u.disabled && !inCall.has(u.id) && !invited.has(u.id))
       .filter((u) => !q || u.name.toLowerCase().includes(q) || (u.email ?? '').toLowerCase().includes(q))
-      .sort((a, b) => a.name.localeCompare(b.name, 'de'))
-      .slice(0, 30);
+      .sort((a, b) => a.name.localeCompare(b.name, 'de'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [users, me, query, participants, state?.invitedIds]);
+  }, [directory, me, query, participants, state?.invitedIds]);
 
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
@@ -118,6 +121,27 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
       toast.error('Kopieren nicht möglich – bitte den Link markieren und kopieren');
     }
   };
+
+  // Mail-Entwurf mit Gast-Link öffnen (Empfänger aus den Adressvorschlägen)
+  const inviteByMail = () =>
+    run('mail', async () => {
+      // Ein neu angelegter Link gehört zum Spontananruf und endet mit ihm (Meetings haben immer schon einen Link)
+      const revocable = state?.guestLink ? state.guestLinkRevocable : true;
+      const url = state?.guestLink ?? (await api<{ url: string }>(`/meet/c/${call.callId}/guest-link`, { method: 'POST' })).url;
+      const link = escapeHtml(url);
+      openCompose({
+        subject: call.title ? `Einladung: ${call.title}` : 'Einladung zum Anruf',
+        html:
+          '<p>Guten Tag,</p>' +
+          `<p>ich lade Sie zu einem Anruf${call.title ? ` „${escapeHtml(call.title)}“` : ''} ein. Über diesen Link nehmen Sie ohne Konto im Browser teil:</p>` +
+          `<p><a href="${link}">${link}</a></p>` +
+          '<p>Nach dem Öffnen klopfen Sie an und werden hereingelassen.' +
+          (revocable ? ' Der Link gilt, solange der Anruf läuft.' : '') +
+          '</p>',
+      });
+      // Das Anruf-Fenster liegt über dem Verfassen-Fenster
+      callState.patch({ minimized: true });
+    });
 
   return (
     <aside className="flex h-full w-full flex-col overflow-hidden rounded-xl bg-[#181b21] text-sm ring-1 ring-white/10 xl:w-80">
@@ -278,6 +302,17 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
               >
                 <Link2 className="h-4 w-4" />
                 Gast-Link erstellen
+              </button>
+            )}
+            {canCompose() && (
+              <button
+                type="button"
+                disabled={busy === 'mail'}
+                onClick={() => void inviteByMail()}
+                className="mt-2 flex items-center gap-1.5 rounded-lg bg-white/10 px-3 py-1.5 hover:bg-white/20 disabled:opacity-50"
+              >
+                <Mail className="h-4 w-4" />
+                Per Mail einladen
               </button>
             )}
             <p className="mt-2 text-xs text-white/50">

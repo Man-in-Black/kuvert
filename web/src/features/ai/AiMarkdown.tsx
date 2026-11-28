@@ -4,6 +4,7 @@
  */
 import { Fragment, type ReactNode } from 'react';
 import { CodeBlock } from '@/features/chat/CodeBlock';
+import { MdTable } from '@/features/chat/format';
 import { parseMarkdown, type Inline, type Line } from '@/features/chat/markdown';
 
 /** Was Modelle gern ausgeben, der Chat-Parser aber nicht kennt, vereinfachen */
@@ -64,6 +65,8 @@ function renderInline(nodes: Inline[], key: string, cite?: (n: number) => ReactN
         return <em key={k}>{renderInline(n.c, k, cite)}</em>;
       case 'strike':
         return <s key={k}>{renderInline(n.c, k, cite)}</s>;
+      case 'ref':
+        return <Fragment key={k}>{renderInline(n.c, k, cite)}</Fragment>;
       case 'link':
         return (
           <a key={k} href={n.href} target="_blank" rel="noopener noreferrer" className="break-all text-primary underline decoration-current/40 underline-offset-2 hover:decoration-current">
@@ -116,6 +119,16 @@ export function AiMarkdown({ text, cite }: { text: string; cite?: (n: number) =>
                 ))}
               </ol>
             );
+          case 'h':
+            return (
+              <p key={k} className="font-semibold">
+                {renderInline(b.line, k, cite)}
+              </p>
+            );
+          case 'hr':
+            return <hr key={k} className="border-border" />;
+          case 'table':
+            return <MdTable key={k} b={b} cell={(c, ck) => renderInline(c, `${k}-${ck}`, cite)} />;
         }
       })}
     </div>

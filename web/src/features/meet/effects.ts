@@ -8,11 +8,16 @@
  */
 import { Track, type LocalVideoTrack, type Room } from 'livekit-client';
 import type { BackgroundProcessorWrapper } from '@livekit/track-processors';
+import type { Enhancements } from './segmentation';
+
+export type { Enhancements };
 
 export type EffectId = 'none' | 'blur-light' | 'blur' | `bg:${string}` | 'custom';
 
 const EFFECT_KEY = 'kuvert.meet.effect';
 const QUALITY_KEY = 'kuvert.meet.effectQuality';
+const SINGLE_KEY = 'kuvert.meet.singlePerson';
+const ENHANCE_KEY = 'kuvert.meet.enhance';
 const CUSTOM_KEY = 'kuvert.meet.customBackground';
 
 const W = 1280;
@@ -46,6 +51,38 @@ export function savedQuality(): EffectQuality {
 function saveQuality(q: EffectQuality) {
   try {
     localStorage.setItem(QUALITY_KEY, q);
+  } catch {
+    /* privates Fenster o. Ä. */
+  }
+}
+
+/** Nur eine Person ausschneiden (Standard: an) */
+export function savedSinglePerson(): boolean {
+  try {
+    return localStorage.getItem(SINGLE_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
+/** Bildverbesserungen (Standard: aus) */
+export function savedEnhancements(): Enhancements {
+  try {
+    const v = JSON.parse(localStorage.getItem(ENHANCE_KEY) ?? '{}') as Partial<Enhancements>;
+    return { light: v.light === true, smooth: v.smooth === true, vivid: v.vivid === true };
+  } catch {
+    return { light: false, smooth: false, vivid: false };
+  }
+}
+
+const hasEnhancement = (e: Enhancements) => e.light || e.smooth || e.vivid;
+
+/** Läuft überhaupt etwas auf der Kamera (Hintergrund oder Bildverbesserung)? */
+export const effectsActive = () => savedEffect() !== 'none' || hasEnhancement(savedEnhancements());
+
+function store(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
   } catch {
     /* privates Fenster o. Ä. */
   }
@@ -417,11 +454,29 @@ export async function selectQuality(room: Room, quality: EffectQuality): Promise
   await ensureEffect(room);
 }
 
+type SmoothTransformer = { quality?: EffectQuality; singlePerson?: boolean; enhancements?: Enhancements };
+
+/** „Nur eine Person“ umschalten (wird gespeichert, wirkt sofort) */
+export function selectSinglePerson(room: Room, on: boolean) {
+  store(SINGLE_KEY, on ? 'on' : 'off');
+  const t = cameraTrack(room)?.getProcessor() as BackgroundProcessorWrapper | undefined;
+  if (t) (t.transformer as SmoothTransformer).singlePerson = on;
+}
+
+/** Bildverbesserungen setzen (werden gespeichert); braucht ggf. einen Prozessor auch ohne Hintergrund-Effekt */
+export async function selectEnhancements(room: Room, e: Enhancements): Promise<void> {
+  store(ENHANCE_KEY, JSON.stringify(e));
+  await ensureEffect(room);
+}
+
 /** Gespeicherten bzw. angegebenen Effekt auf die laufende Kamera anwenden */
 export async function ensureEffect(room: Room, id: EffectId = savedEffect()): Promise<void> {
   const track = cameraTrack(room);
   if (!track) return;
-  const opts = options(id);
+  const enhancements = savedEnhancements();
+  const singlePerson = savedSinglePerson();
+  // Ohne Hintergrund, aber mit Bildverbesserung: Prozessor ohne Hintergrund-Effekt
+  const opts = options(id) ?? (hasEnhancement(enhancements) ? { mode: 'disabled' as const } : null);
   let current = track.getProcessor() as BackgroundProcessorWrapper | undefined;
   if (!opts) {
     if (current) await track.stopProcessor();
@@ -437,11 +492,18 @@ export async function ensureEffect(room: Room, id: EffectId = savedEffect()): Pr
     current = undefined;
   }
   if (current && typeof current.switchTo === 'function') {
+    const t = current.transformer as SmoothTransformer;
+    t.singlePerson = singlePerson;
+    t.enhancements = enhancements;
     await current.switchTo(opts);
     return;
   }
-  const { mode: _mode, ...rest } = opts;
-  await track.setProcessor(
-    mod.SmoothBackgroundProcessor({ ...rest, assetPaths: { tasksVisionFileSet: WASM, modelAssetPath: MODELS[quality] } }, quality),
-  );
+  const assetPaths = { tasksVisionFileSet: WASM, modelAssetPath: MODELS[quality] };
+  const base =
+    opts.mode === 'background-blur'
+      ? { blurRadius: opts.blurRadius }
+      : opts.mode === 'virtual-background'
+        ? { imagePath: opts.imagePath }
+        : { backgroundDisabled: true };
+  await track.setProcessor(mod.SmoothBackgroundProcessor({ ...base, assetPaths }, quality, { singlePerson, enhancements }));
 }

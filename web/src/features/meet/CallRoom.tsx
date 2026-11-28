@@ -30,7 +30,7 @@ import { Maximize2, MessageSquare, Mic, MicOff, Minimize2, MonitorUp, MonitorX, 
 import { cn } from '@/lib/utils';
 import { callState, endCallForAll, leaveCall, type ActiveCall } from './store';
 import { BackgroundMenu } from './BackgroundMenu';
-import { ensureEffect, savedEffect } from './effects';
+import { effectsActive, ensureEffect } from './effects';
 import { WhiteboardSync } from './whiteboard-sync';
 import { ChatSync } from './chat-sync';
 import { CallChatPanel } from './CallChat';
@@ -240,7 +240,7 @@ function CallContent({ call, title }: { call: ActiveCall; title: string }) {
   // Gespeicherten Kamera-Effekt anwenden, sobald die Kamera läuft (auch nach Aus-/Einschalten)
   useEffect(() => {
     const apply = (source?: Track.Source) => {
-      if (source !== Track.Source.Camera || savedEffect() === 'none') return;
+      if (source !== Track.Source.Camera || !effectsActive()) return;
       const track = room.localParticipant.getTrackPublication(Track.Source.Camera)?.track;
       if (!track || track.getProcessor()) return;
       ensureEffect(room).catch((err: unknown) =>
