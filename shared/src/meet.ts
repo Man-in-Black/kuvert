@@ -95,6 +95,7 @@ export interface MeetMeeting {
 
 /** Datenkanal-Themen im Anruf */
 export const MEET_TOPIC_WHITEBOARD = 'kuvert.whiteboard';
+export const MEET_TOPIC_CHAT = 'kuvert.chat';
 
 /** Einstellungen der LiveKit-Anbindung im Admin-Bereich */
 export interface MeetAdminConfig {

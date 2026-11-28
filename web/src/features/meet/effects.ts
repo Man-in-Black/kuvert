@@ -12,6 +12,7 @@ import type { BackgroundProcessorWrapper } from '@livekit/track-processors';
 export type EffectId = 'none' | 'blur-light' | 'blur' | `bg:${string}` | 'custom';
 
 const EFFECT_KEY = 'kuvert.meet.effect';
+const QUALITY_KEY = 'kuvert.meet.effectQuality';
 const CUSTOM_KEY = 'kuvert.meet.customBackground';
 
 const W = 1280;
@@ -28,6 +29,25 @@ export function savedEffect(): EffectId {
     return v;
   } catch {
     return 'none';
+  }
+}
+
+export type EffectQuality = 'standard' | 'high';
+
+/** Segmentierung: kleines Selfie-Modell (Standard) oder genaueres Mehrklassen-Modell */
+export function savedQuality(): EffectQuality {
+  try {
+    return localStorage.getItem(QUALITY_KEY) === 'high' ? 'high' : 'standard';
+  } catch {
+    return 'standard';
+  }
+}
+
+function saveQuality(q: EffectQuality) {
+  try {
+    localStorage.setItem(QUALITY_KEY, q);
+  } catch {
+    /* privates Fenster o. Ä. */
   }
 }
 
@@ -357,7 +377,11 @@ export function backgroundUrl(id: string): string {
 
 /* ───────────── Anwenden ───────────── */
 
-const ASSETS = { tasksVisionFileSet: '/mediapipe/wasm', modelAssetPath: '/mediapipe/selfie_segmenter.tflite' };
+const WASM = '/mediapipe/wasm';
+const MODELS: Record<EffectQuality, string> = {
+  standard: '/mediapipe/selfie_segmenter.tflite',
+  high: '/mediapipe/selfie_multiclass_256x256.tflite',
+};
 
 type ProcessorModule = typeof import('./segmentation');
 let modulePromise: Promise<ProcessorModule> | null = null;
@@ -387,22 +411,37 @@ export async function selectEffect(room: Room, id: EffectId): Promise<void> {
   await ensureEffect(room, id);
 }
 
+/** Qualität wählen (wird gespeichert); das Modell wechselt nur mit neuem Prozessor */
+export async function selectQuality(room: Room, quality: EffectQuality): Promise<void> {
+  saveQuality(quality);
+  await ensureEffect(room);
+}
+
 /** Gespeicherten bzw. angegebenen Effekt auf die laufende Kamera anwenden */
 export async function ensureEffect(room: Room, id: EffectId = savedEffect()): Promise<void> {
   const track = cameraTrack(room);
   if (!track) return;
   const opts = options(id);
-  const current = track.getProcessor() as BackgroundProcessorWrapper | undefined;
+  let current = track.getProcessor() as BackgroundProcessorWrapper | undefined;
   if (!opts) {
     if (current) await track.stopProcessor();
     return;
   }
   const mod = await loadModule();
   if (!mod.supportsBackgroundProcessors()) throw new Error('Dieser Browser unterstützt keine Hintergrund-Effekte');
+  const quality = savedQuality();
+  // Anderes Modell: Prozessor neu aufbauen (das Modell lässt sich nicht im laufenden Betrieb tauschen)
+  const transformer = current?.transformer as { quality?: EffectQuality } | undefined;
+  if (current && (transformer?.quality ?? 'standard') !== quality) {
+    await track.stopProcessor();
+    current = undefined;
+  }
   if (current && typeof current.switchTo === 'function') {
     await current.switchTo(opts);
     return;
   }
   const { mode: _mode, ...rest } = opts;
-  await track.setProcessor(mod.SmoothBackgroundProcessor({ ...rest, assetPaths: ASSETS }));
+  await track.setProcessor(
+    mod.SmoothBackgroundProcessor({ ...rest, assetPaths: { tasksVisionFileSet: WASM, modelAssetPath: MODELS[quality] } }, quality),
+  );
 }

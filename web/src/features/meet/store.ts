@@ -17,6 +17,8 @@ export interface ActiveCall extends MeetJoinResult {
   whiteboard: boolean;
   /** Einladen-Bereich (Personen, Gäste, Wartebereich) geöffnet */
   people: boolean;
+  /** Chat-Bereich geöffnet */
+  chat: boolean;
   /** Jemand anderes war schon im Anruf (sonst endet er mit „Keine Antwort“) */
   othersJoined: boolean;
   joinedAt: number;
@@ -50,7 +52,7 @@ export const callState = {
 
 /** Zugang übernehmen und Anruf-Fenster öffnen */
 export function startCall(r: MeetJoinResult, opts: { video?: boolean } = {}) {
-  set({ ...r, video: !!opts.video, minimized: false, whiteboard: false, people: false, othersJoined: false, joinedAt: Date.now() });
+  set({ ...r, video: !!opts.video, minimized: false, whiteboard: false, people: false, chat: false, othersJoined: false, joinedAt: Date.now() });
 }
 
 async function join(path: string, opts: { video?: boolean }, sameCall: (c: ActiveCall) => boolean): Promise<boolean> {

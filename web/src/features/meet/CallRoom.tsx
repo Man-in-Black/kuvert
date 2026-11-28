@@ -26,12 +26,14 @@ import {
 import { ConnectionState, DisconnectReason, MediaDeviceFailure, Room, RoomEvent, Track, VideoPresets } from 'livekit-client';
 import '@livekit/components-styles';
 import { toast } from 'sonner';
-import { Maximize2, Mic, MicOff, Minimize2, MonitorUp, MonitorX, PenLine, PhoneOff, UserPlus, Users, Video, VideoOff } from 'lucide-react';
+import { Maximize2, MessageSquare, Mic, MicOff, Minimize2, MonitorUp, MonitorX, PenLine, PhoneOff, UserPlus, Users, Video, VideoOff } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { callState, endCallForAll, leaveCall, type ActiveCall } from './store';
 import { BackgroundMenu } from './BackgroundMenu';
 import { ensureEffect, savedEffect } from './effects';
 import { WhiteboardSync } from './whiteboard-sync';
+import { ChatSync } from './chat-sync';
+import { CallChatPanel } from './CallChat';
 import { lobbyWaiting, PeoplePanel, useMeetCallState } from './People';
 
 const Whiteboard = lazy(() => import('./Whiteboard'));
@@ -194,6 +196,33 @@ function CallContent({ call, title }: { call: ActiveCall; title: string }) {
   useEffect(() => {
     if (state === ConnectionState.Connected) sync.requestState();
   }, [state, sync]);
+
+  // Chat im Anruf: in Meetings ohne Team-Unterhaltung, für Gäste und sobald Gäste dabei sind
+  // (sonst schreibt man im Team-Chat der Unterhaltung)
+  const chat = useMemo(() => new ChatSync(room), [room]);
+  useEffect(() => () => chat.dispose(), [chat]);
+  useEffect(() => {
+    if (state === ConnectionState.Connected) chat.requestHistory();
+  }, [state, chat]);
+  const chatAvailable = !call.conversationId || call.guest || participants.some((p) => p.identity.startsWith('guest:'));
+  const [unread, setUnread] = useState(0);
+  useEffect(() => {
+    if (call.chat) setUnread(0);
+  }, [call.chat]);
+  useEffect(
+    () =>
+      chat.onIncoming((m) => {
+        const c = callState.get();
+        if (c?.chat && !c.minimized) return;
+        setUnread((n) => n + 1);
+        toast(m.name, {
+          id: 'meet-chat',
+          description: m.text.length > 140 ? `${m.text.slice(0, 140)} …` : m.text,
+          action: { label: 'Antworten', onClick: () => callState.patch({ chat: true, people: false, minimized: false }) },
+        });
+      }),
+    [chat],
+  );
   useEffect(
     () =>
       sync.onOpen((name) => {
@@ -338,6 +367,11 @@ function CallContent({ call, title }: { call: ActiveCall; title: string }) {
             <PeoplePanel call={call} state={meetState} />
           </div>
         )}
+        {call.chat && chatAvailable && !(call.people && call.canInvite) && (
+          <div className="absolute inset-0 z-20 px-2 sm:px-3 md:static md:w-80 md:shrink-0 md:px-0">
+            <CallChatPanel chat={chat} />
+          </div>
+        )}
       </div>
 
       {/* Steuerleiste */}
@@ -386,12 +420,22 @@ function CallContent({ call, title }: { call: ActiveCall; title: string }) {
             <PenLine className="h-5 w-5" />
           </RoundButton>
         )}
+        {chatAvailable && (
+          <RoundButton
+            label={call.chat ? 'Chat schließen' : 'Chat'}
+            active={call.chat}
+            dot={!call.chat && unread > 0}
+            onClick={() => callState.patch({ chat: !call.chat, people: false })}
+          >
+            <MessageSquare className="h-5 w-5" />
+          </RoundButton>
+        )}
         {call.canInvite && (
           <RoundButton
             label={call.people ? 'Personen ausblenden' : 'Personen und Gäste einladen'}
             active={call.people}
             dot={!call.people && lobbyWaiting(meetState)}
-            onClick={() => callState.patch({ people: !call.people })}
+            onClick={() => callState.patch({ people: !call.people, chat: false })}
           >
             <UserPlus className="h-5 w-5" />
           </RoundButton>

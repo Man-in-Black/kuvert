@@ -8,7 +8,18 @@ import { useLocalParticipant, useRoomContext } from '@livekit/components-react';
 import { toast } from 'sonner';
 import { Ban, ImagePlus, Loader2, WandSparkles } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { BACKGROUNDS, backgroundUrl, customBackground, savedEffect, selectEffect, setCustomBackground, type EffectId } from './effects';
+import {
+  BACKGROUNDS,
+  backgroundUrl,
+  customBackground,
+  savedEffect,
+  savedQuality,
+  selectEffect,
+  selectQuality,
+  setCustomBackground,
+  type EffectId,
+  type EffectQuality,
+} from './effects';
 
 export function BackgroundMenu() {
   const room = useRoomContext();
@@ -17,6 +28,8 @@ export function BackgroundMenu() {
   const [effect, setEffect] = useState<EffectId>(savedEffect);
   const [busy, setBusy] = useState<EffectId | null>(null);
   const [custom, setCustom] = useState<string | null>(customBackground);
+  const [quality, setQuality] = useState<EffectQuality>(savedQuality);
+  const [qualityBusy, setQualityBusy] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -48,6 +61,20 @@ export function BackgroundMenu() {
       toast.error('Hintergrund lässt sich nicht anwenden', { description: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(null);
+    }
+  };
+
+  const toggleQuality = async () => {
+    if (qualityBusy) return;
+    const next: EffectQuality = quality === 'high' ? 'standard' : 'high';
+    setQualityBusy(true);
+    try {
+      await selectQuality(room, next);
+      setQuality(next);
+    } catch (err) {
+      toast.error('Qualität lässt sich nicht umstellen', { description: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setQualityBusy(false);
     }
   };
 
@@ -145,6 +172,24 @@ export function BackgroundMenu() {
               e.target.value = '';
             }}
           />
+          <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-lg bg-white/5 px-2.5 py-2">
+            <input
+              type="checkbox"
+              checked={quality === 'high'}
+              disabled={qualityBusy}
+              onChange={() => void toggleQuality()}
+              className="mt-0.5 accent-primary"
+            />
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-1.5 font-medium">
+                Hohe Qualität
+                {qualityBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              </span>
+              <span className="block text-xs text-white/50">
+                Genaueres Modell für Haare und Kanten. Braucht mehr Rechenleistung und lädt beim ersten Mal rund 16 MB.
+              </span>
+            </span>
+          </label>
           <p className="mt-2 text-xs text-white/50">Die Erkennung läuft nur in deinem Browser – es wird kein Bild hochgeladen.</p>
         </div>
       )}
