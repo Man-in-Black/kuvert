@@ -38,7 +38,7 @@ function stored(): StoredConfig {
 
 /** http(s)/ws(s)-Adresse ohne abschließenden Schrägstrich */
 export function normalizeUrl(raw: string): string {
-  const v = raw.trim().replace(/\/+$/, '');
+  const v = raw.trim().replace(/(?<!\/)\/+$/, '');
   if (!v) return '';
   if (!/^(https?|wss?):\/\/[^\s/]+/i.test(v)) throw new AppError(400, 'invalid_url', 'Bitte eine Adresse mit http(s):// bzw. ws(s):// angeben');
   return v;
@@ -64,6 +64,17 @@ export const meetConfig = {
 
   set(input: MeetAdminConfigInput) {
     const prev = stored();
+    // Gespeichertes API-Geheimnis nicht stillschweigend für einen anderen LiveKit-Server weiterverwenden
+    const origin = (u?: string | null) => {
+      try {
+        return u ? new URL(toHttp(normalizeUrl(u))).origin : '';
+      } catch {
+        return u ?? '';
+      }
+    };
+    if (!input.apiSecret && prev.secretEnc && prev.url && origin(input.url) !== origin(prev.url)) {
+      throw new AppError(400, 'secret_required', 'Die LiveKit-Adresse wurde geändert – bitte das API-Secret erneut eingeben');
+    }
     kv.set('meet', 'admin', {
       enabled: input.enabled,
       url: input.url,
@@ -92,11 +103,18 @@ export const meetConfig = {
     return c.enabled && !!c.url && !!c.apiKey && c.secretConfigured;
   },
 
-  /** Zugangsdaten für Token und Server-API – wirft, wenn nicht eingerichtet */
+  /**
+   * Zugangsdaten für Token und Server-API – wirft, wenn nicht eingerichtet.
+   * Das gespeicherte Geheimnis geht nur an die gespeicherte Adresse: Wer eine andere Adresse
+   * prüfen will, muss das Geheimnis mitschicken (sonst ließe es sich an einen fremden Server lenken).
+   */
   credentials(override?: { url?: string; apiKey?: string; apiSecret?: string }): { url: string; apiKey: string; apiSecret: string } {
     const c = this.get();
     const url = override?.url || c.url;
     const apiKey = override?.apiKey || c.apiKey;
+    if (override?.url && !override.apiSecret && toHttp(override.url) !== toHttp(c.url)) {
+      throw new AppError(400, 'secret_required', 'Für eine andere Adresse bitte auch das API-Geheimnis angeben – das gespeicherte wird nur an die gespeicherte Adresse geschickt');
+    }
     const apiSecret = override?.apiSecret || this.secret();
     if (!url || !apiKey || !apiSecret) throw new AppError(409, 'meet_not_configured', 'Die LiveKit-Anbindung ist nicht vollständig eingerichtet');
     return { url: toHttp(url), apiKey, apiSecret };

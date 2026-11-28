@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, ExternalLink, Smartphone } from 'lucide-react';
 import type { TwoFactorSetup } from '@kuvert/shared';
-import { api, errorMessage } from '@/lib/api';
-import { Button, Checkbox, CodeBox, CopyButton, Skeleton } from '@/components/ui';
+import { api, ApiError, errorMessage } from '@/lib/api';
+import { Button, Checkbox, CodeBox, CopyButton, Field, Input, Skeleton } from '@/components/ui';
 import { ErrorBox } from './AuthLayout';
 import { CodeInput } from './CodeInput';
 
 /**
  * Einrichtung der Zwei-Faktor-Authentifizierung (TOTP):
- * QR-Code scannen → Code bestätigen → Wiederherstellungscodes sichern.
+ * (Passwort bestätigen →) QR-Code scannen → Code bestätigen → Wiederherstellungscodes sichern.
  * Wird sowohl beim erzwungenen Einrichten als auch im Profil verwendet.
+ * Der Server verlangt das aktuelle Passwort (außer in SSO-Sitzungen) – der erste Versuch läuft ohne;
+ * meldet der Server „password_required“, fragt der Assistent es ab und schickt es bei Einrichten und Aktivieren mit.
  */
 export function TwoFactorWizard({ onDone, onCancel }: { onDone: () => void; onCancel?: () => void }) {
   const [setup, setSetup] = useState<TwoFactorSetup | null>(null);
@@ -18,14 +20,20 @@ export function TwoFactorWizard({ onDone, onCancel }: { onDone: () => void; onCa
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** null = (noch) nicht nötig; sonst Eingabe des aktuellen Passworts */
+  const [password, setPassword] = useState<string | null>(null);
   const started = useRef(false);
 
-  const start = async () => {
+  const start = async (pw: string | null = password) => {
     setError(null);
+    setBusy(true);
     try {
-      setSetup(await api<TwoFactorSetup>('/auth/2fa/setup', { method: 'POST', body: {} }));
+      setSetup(await api<TwoFactorSetup>('/auth/2fa/setup', { method: 'POST', body: pw !== null ? { password: pw } : {} }));
     } catch (err) {
-      setError(errorMessage(err));
+      if (err instanceof ApiError && err.code === 'password_required') setPassword('');
+      else setError(errorMessage(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -40,7 +48,10 @@ export function TwoFactorWizard({ onDone, onCancel }: { onDone: () => void; onCa
     setBusy(true);
     setError(null);
     try {
-      const res = await api<{ recoveryCodes: string[] }>('/auth/2fa/enable', { method: 'POST', body: { code: value } });
+      const res = await api<{ recoveryCodes: string[] }>('/auth/2fa/enable', {
+        method: 'POST',
+        body: password !== null ? { code: value, password } : { code: value },
+      });
       setCodes(res.recoveryCodes);
     } catch (err) {
       setError(errorMessage(err));
@@ -69,6 +80,35 @@ export function TwoFactorWizard({ onDone, onCancel }: { onDone: () => void; onCa
           </Button>
         </div>
       </div>
+    );
+  }
+
+  if (!setup && password !== null) {
+    return (
+      <form
+        className="space-y-5"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (password) void start(password);
+        }}
+      >
+        <Steps step={1} />
+        <p className="text-sm leading-relaxed text-muted">Bitte bestätige die Einrichtung mit deinem aktuellen Passwort.</p>
+        <Field label="Aktuelles Passwort">
+          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoFocus autoComplete="current-password" />
+        </Field>
+        {error && <ErrorBox>{error}</ErrorBox>}
+        <div className="flex justify-end gap-2">
+          {onCancel && (
+            <Button type="button" onClick={onCancel}>
+              Abbrechen
+            </Button>
+          )}
+          <Button type="submit" variant="primary" loading={busy} disabled={!password}>
+            Weiter
+          </Button>
+        </div>
+      </form>
     );
   }
 

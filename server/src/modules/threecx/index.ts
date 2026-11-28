@@ -48,6 +48,7 @@ const PROFILES = ['Available', 'Away', 'Out of office', 'Custom 1', 'Custom 2'] 
 /** Anbindung aktiv und Nebenstelle zugeordnet – sonst verständlicher Fehler */
 function mine(req: FastifyRequest) {
   if (!adminConfig.ready()) throw new AppError(403, 'threecx_disabled', 'Die 3CX-Anbindung ist nicht aktiv');
+  if (req.user.isGuest) throw new AppError(403, 'guest_forbidden', 'Für Gäste nicht verfügbar');
   const row = extensions.get(req.user.id);
   if (!row) throw new AppError(409, 'threecx_no_extension', 'Dir ist noch keine 3CX-Nebenstelle zugeordnet – bitte an den Administrator wenden');
   const cfg = adminConfig.get();
@@ -186,7 +187,7 @@ export default defineModule({
       return { ok: true };
     });
 
-    /** Nebenstellen über die E-Mail-Adresse zuordnen (nur Benutzer ohne Zuordnung) */
+    /** Nebenstellen über die E-Mail-Adresse zuordnen (nur Benutzer ohne Zuordnung, keine Gäste) */
     app.post('/admin/auto-assign', async (req): Promise<ThreeCxAutoAssignResult> => {
       requireAdmin(req);
       let pbxUsers: { number: string; email: string }[];
@@ -203,7 +204,8 @@ export default defineModule({
       let count = 0;
       let unmatched = 0;
       for (const u of users.list()) {
-        if (assigned.has(u.id)) continue;
+        // Gastkonten bekommen nie automatisch eine Nebenstelle (E-Mail-Adresse frei wählbar beim Einladen)
+        if (assigned.has(u.id) || u.isGuest) continue;
         const number = byEmail.get(u.email.trim().toLowerCase());
         if (number && /^\d{1,10}$/.test(number)) {
           extensions.set(u.id, number);

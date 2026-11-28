@@ -4,7 +4,7 @@
  */
 import type { MessageStructureObject } from 'imapflow';
 import type { EmailAddress, FolderRole, SmimeKind } from '@kuvert/shared';
-import { headerLines, smimeFromContentType, splitHeaderBody } from '../../core/mime.js';
+import { headerLines, removeTagBlocks, smimeFromContentType, splitHeaderBody } from '../../core/mime.js';
 
 /* ───────────────────────────── Ordnerrollen ───────────────────────────── */
 
@@ -58,8 +58,11 @@ export function parseAliasList(input: unknown): EmailAddress[] {
   for (const part of input.split(/[,;\n]+/)) {
     const s = part.trim();
     if (!s) continue;
-    const m = s.match(/^(.*)<([^>]+)>$/);
-    if (m) out.push({ name: m[1]!.trim().replace(/^"|"$/g, '') || undefined, address: m[2]!.trim() });
+    if (s.length > 1000) continue;
+    // indexOf statt /^(.*)<([^>]+)>$/ (quadratisch bei vielen „<“)
+    const lt = s.endsWith('>') ? s.lastIndexOf('<') : -1;
+    const addr = lt >= 0 ? s.slice(lt + 1, -1) : '';
+    if (lt >= 0 && addr && !addr.includes('>')) out.push({ name: s.slice(0, lt).trim().replace(/^"|"$/g, '') || undefined, address: addr.trim() });
     else if (s.includes('@')) out.push({ address: s });
   }
   return out;
@@ -146,17 +149,19 @@ export function findTextPart(root?: MessageStructureObject): TextPart | undefine
 
 function decodeQuotedPrintable(s: string): Buffer {
   const cleaned = s.replace(/=\r?\n/g, '');
-  const bytes: number[] = [];
+  // Vorab angelegter Puffer statt number[] je Byte (Speicher)
+  const out = Buffer.allocUnsafe(cleaned.length);
+  let n = 0;
   for (let i = 0; i < cleaned.length; i++) {
     const ch = cleaned[i]!;
     if (ch === '=' && /^[0-9a-fA-F]{2}$/.test(cleaned.slice(i + 1, i + 3))) {
-      bytes.push(parseInt(cleaned.slice(i + 1, i + 3), 16));
+      out[n++] = parseInt(cleaned.slice(i + 1, i + 3), 16);
       i += 2;
     } else {
-      bytes.push(cleaned.charCodeAt(i) & 0xff);
+      out[n++] = cleaned.charCodeAt(i) & 0xff;
     }
   }
-  return Buffer.from(bytes);
+  return out.subarray(0, n);
 }
 
 /** Dekodiert einen (ggf. abgeschnittenen) Teil zu einem kurzen Vorschautext. */
@@ -177,8 +182,7 @@ export function previewFromPart(data: Buffer, part: TextPart): string {
     text = bytes.toString('utf8');
   }
   if (part.type === 'text/html') {
-    text = text
-      .replace(/<(style|script|head)[\s\S]*?<\/\1>/gi, ' ')
+    text = removeTagBlocks(text, ['style', 'script', 'head'])
       .replace(/<[^>]*>?/g, ' ')
       .replace(/&nbsp;/gi, ' ')
       .replace(/&amp;/gi, '&')

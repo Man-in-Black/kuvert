@@ -8,20 +8,29 @@ import { uuid } from '../core/crypto.js';
 import { BadRequestError, NotFoundError } from '../core/errors.js';
 import type { ModuleContext } from '../core/module.js';
 import { uploads } from '../core/uploads.js';
-import { users } from '../core/users.js';
+import { SETTINGS_MAX_BYTES, users } from '../core/users.js';
 import { parse, sendFile } from './util.js';
 
 const signatureSchema = z.object({
   name: z.string().min(1).max(200),
   mode: z.enum(['html', 'raw']),
   content: z.string().max(500_000),
-  accountId: z.string().nullable().optional(),
-  identityAddress: z.string().nullable().optional(),
+  accountId: z.string().max(200).nullable().optional(),
+  identityAddress: z.string().max(254).nullable().optional(),
   defaultNew: z.boolean().default(false),
   defaultReply: z.boolean().default(false),
 });
 
-const templateSchema = z.object({ name: z.string().min(1).max(200), subject: z.string().optional(), html: z.string().max(500_000) });
+const templateSchema = z.object({ name: z.string().min(1).max(200), subject: z.string().max(1000).optional(), html: z.string().max(500_000) });
+
+/** Höchstzahl gespeicherter Signaturen bzw. Vorlagen je Benutzer (je bis zu 500 KB – sonst ließe sich die Datenbank füllen) */
+const MAX_PER_USER = 200;
+
+/** Vor dem Anlegen: Anzahl vorhandener Einträge prüfen (Tabellenname fest im Code, nie aus der Anfrage) */
+function assertBelowLimit(table: 'signatures' | 'templates', userId: string, label: string) {
+  const { n } = getDb().prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`).get(userId) as { n: number };
+  if (n >= MAX_PER_USER) throw new BadRequestError(`Höchstens ${MAX_PER_USER} ${label} je Benutzer`);
+}
 
 interface SignatureRow {
   id: string;
@@ -50,8 +59,9 @@ export async function settingsRoutes(app: FastifyInstance, _ctx: ModuleContext) 
 
   app.get('/api/settings', async (req) => users.getSettings(req.user.id));
 
-  app.put('/api/settings', async (req) => {
+  app.put('/api/settings', { bodyLimit: SETTINGS_MAX_BYTES }, async (req) => {
     const patch = parse(z.record(z.string(), z.unknown()), req.body) as Partial<UserSettings>;
+    // Größenprüfung (413) in saveSettings auf dem tief zusammengeführten, wirklich gespeicherten Objekt
     return users.saveSettings(req.user.id, patch);
   });
 
@@ -72,6 +82,7 @@ export async function settingsRoutes(app: FastifyInstance, _ctx: ModuleContext) 
 
   app.post('/api/signatures', async (req) => {
     const s = parse(signatureSchema, req.body);
+    assertBelowLimit('signatures', req.user.id, 'Signaturen');
     const id = uuid();
     getDb()
       .prepare(
@@ -80,7 +91,7 @@ export async function settingsRoutes(app: FastifyInstance, _ctx: ModuleContext) 
       )
       .run(id, req.user.id, s.name, s.mode, s.content, s.accountId ?? null, s.identityAddress ?? null, s.defaultNew ? 1 : 0, s.defaultReply ? 1 : 0);
     clearDefaults(req.user.id, s, id);
-    return toSignature(getDb().prepare('SELECT * FROM signatures WHERE id = ?').get(id) as SignatureRow);
+    return toSignature(getDb().prepare('SELECT * FROM signatures WHERE id = ? AND user_id = ?').get(id, req.user.id) as SignatureRow);
   });
 
   app.put<{ Params: { id: string } }>('/api/signatures/:id', async (req) => {
@@ -91,9 +102,12 @@ export async function settingsRoutes(app: FastifyInstance, _ctx: ModuleContext) 
          WHERE id = ? AND user_id = ?`,
       )
       .run(s.name, s.mode, s.content, s.accountId ?? null, s.identityAddress ?? null, s.defaultNew ? 1 : 0, s.defaultReply ? 1 : 0, req.params.id, req.user.id);
-    if (!r.changes) throw new NotFoundError('Signatur');
+    if (r.changes === 0) throw new NotFoundError('Signatur');
     clearDefaults(req.user.id, s, req.params.id);
-    return toSignature(getDb().prepare('SELECT * FROM signatures WHERE id = ?').get(req.params.id) as SignatureRow);
+    // Antwort nur aus eigenen Signaturen (IDs anderer Benutzer liefern 404, nie deren Inhalt)
+    const row = getDb().prepare('SELECT * FROM signatures WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id) as SignatureRow | undefined;
+    if (!row) throw new NotFoundError('Signatur');
+    return toSignature(row);
   });
 
   app.delete<{ Params: { id: string } }>('/api/signatures/:id', async (req) => {
@@ -109,6 +123,7 @@ export async function settingsRoutes(app: FastifyInstance, _ctx: ModuleContext) 
 
   app.post('/api/templates', async (req) => {
     const t = parse(templateSchema, req.body);
+    assertBelowLimit('templates', req.user.id, 'Vorlagen');
     const id = uuid();
     getDb().prepare('INSERT INTO templates (id, user_id, name, subject, html) VALUES (?, ?, ?, ?, ?)').run(id, req.user.id, t.name, t.subject ?? null, t.html);
     return { id, ...t } satisfies Template;
@@ -130,7 +145,10 @@ export async function settingsRoutes(app: FastifyInstance, _ctx: ModuleContext) 
 
   /* ───────────── Uploads (Anhänge, Bilder im Editor) ───────────── */
 
-  app.post('/api/uploads', async (req) => {
+  // Limit je IP; zusätzlich begrenzt uploads.save die Summe offener Uploads je Benutzer (Kontingent, 413)
+  app.post('/api/uploads', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req) => {
+    // Schon vor dem Einlesen ablehnen, wenn das Kontingent erschöpft ist (spart das Puffern der Datei)
+    uploads.assertQuota(req.user.id, 1);
     const file = await req.file({ limits: { fileSize: config.uploadMaxMb * 1024 * 1024 } });
     if (!file) throw new BadRequestError('Keine Datei übermittelt');
     const data = await file.toBuffer();

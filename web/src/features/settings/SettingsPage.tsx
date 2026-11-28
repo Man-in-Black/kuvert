@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Settings as SettingsIcon } from 'lucide-react';
+import { consumeOAuthStart, startOAuthRedirect } from '@/lib/oauth-flow';
 import { qk } from '@/lib/queries';
 import { useExtensions } from '@/modules/context';
 import { SectionLayout } from '@/layout/SectionLayout';
@@ -33,12 +34,16 @@ function useOAuthResult() {
     const key = `${connected ?? ''}|${error ?? ''}`;
     if ((!connected && !error) || handled.current === key) return;
     handled.current = key;
+    // Freitext aus der URL nur zeigen, wenn dieser Tab den Vorgang selbst gestartet hat –
+    // sonst könnte ein präparierter Link beliebige Meldungen oder Aktionen unterschieben
+    const ownFlow = consumeOAuthStart();
     if (connected) {
-      toast.success('Konto erfolgreich verbunden');
+      if (ownFlow) toast.success('Konto erfolgreich verbunden');
       qc.invalidateQueries({ queryKey: qk.accounts });
       qc.invalidateQueries({ queryKey: ['mail'] });
     }
-    if (error && consentType && consentState) {
+    if (error && !ownFlow) toast.error('Verbindung fehlgeschlagen', { duration: 10_000 });
+    else if (error && consentType && consentState) {
       // Die Organisation des Kontos hat Kuvert noch nicht freigegeben → Administratorzustimmung anbieten
       toast.error('Diese Organisation hat Kuvert noch nicht freigegeben', {
         description: `Ein Administrator der Organisation muss Kuvert einmal zustimmen – entweder direkt hier anmelden oder den Link an ihn weitergeben. (${error})`,
@@ -46,7 +51,7 @@ function useOAuthResult() {
         action: {
           label: 'Als Admin zustimmen',
           onClick: () => {
-            window.location.href = `/api/accounts/oauth/${encodeURIComponent(consentType)}/consent?resume=${encodeURIComponent(consentState)}`;
+            startOAuthRedirect(`/api/accounts/oauth/${encodeURIComponent(consentType)}/consent?resume=${encodeURIComponent(consentState)}`);
           },
         },
         cancel: {

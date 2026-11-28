@@ -10,7 +10,7 @@ import type { AccountInfo, FolderListResult } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk } from '@/lib/queries';
 import { Button, Checkbox, ColorDot, Modal } from '@/components/ui';
-import { mailKeys } from '../api';
+import { mailKeys, pathId } from '../api';
 
 interface Selection {
   primary: boolean;
@@ -56,7 +56,7 @@ export function UnifiedInboxDialog({
     try {
       await Promise.all(
         changed.map((a) =>
-          api(`/accounts/${a.id}`, {
+          api(`/accounts/${pathId(a.id)}`, {
             method: 'PATCH',
             body: { settings: { includeInUnifiedInbox: sel[a.id]!.primary, unifiedSharedMailboxes: sel[a.id]!.shared } },
           }),

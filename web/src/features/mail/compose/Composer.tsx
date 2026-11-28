@@ -16,6 +16,7 @@ import {
   ExternalLink,
   FileSignature,
   FileText,
+  ImageOff,
   Link2,
   Lock,
   Maximize2,
@@ -39,15 +40,18 @@ import { cn, escapeHtml, formatSize, isValidEmail, textToHtml } from '@/lib/util
 import { useIsMobile } from '@/lib/useIsMobile';
 import { AddressInput } from '@/components/AddressInput';
 import { RichEditor } from '@/components/editor/RichEditor';
-import { Badge, Button, Dropdown, IconButton, Select, useConfirm, type MenuItem } from '@/components/ui';
+import { releaseBlockedImages } from '@/components/editor/extensions';
+import { TrustedImages, hasBlockedImages, remoteImageUrls, restoreBlockedImages } from '@/components/editor/remote-content';
+import { Badge, Button, Dropdown, IconButton, Modal, Select, useConfirm, type MenuItem } from '@/components/ui';
 import { useExtensions } from '@/modules/context';
 import { StoragePickerDialog, type StoragePickResult } from '@/features/files/StorageBrowser';
 import type { ComposerExtensionProps, ComposeDraft } from '../extension-types';
-import { attachmentUrl, mailKeys } from '../api';
+import { attachmentUrl, mailKeys, pathId } from '../api';
 import { useAllIdentities } from '../hooks';
 import { MailFrame } from '../components/MailFrame';
+import { isEncryptedMessage, mayLoadRemote } from '../components/MessageBody';
 import { AttachmentPreview, type PreviewFile } from '../components/AttachmentPreview';
-import { buildMailSrcDoc, htmlToPlain } from '../sanitize';
+import { buildMailSrcDoc, htmlToPlain, stripRemoteContent } from '../sanitize';
 import {
   ATTACHMENT_KEYWORDS,
   applyHtmlSignature,
@@ -63,6 +67,7 @@ import { sendMessage } from './send';
 import { closeComposer, setComposerMinimized, setComposerTitle, type ComposerAttachment, type ComposerEntry, type ComposerInit } from './store';
 import { useFloatingFrame } from './useFloatingFrame';
 import { notifyMailChanged, openComposeWindow } from './window';
+import { safeDecodeURIComponent } from '../mailto';
 
 let keyCounter = 0;
 const akey = () => `a${Date.now()}-${keyCounter++}`;
@@ -86,6 +91,24 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
   const optionExt = useExtensions('composerOptions');
   const attachSources = useExtensions('composerAttachSources');
   const { confirm, dialog: confirmDialog } = useConfirm();
+
+  /* ───────────── Freigegebene externe Bilder ───────────── */
+  // Der Editor zeigt externe Bilder nur, wenn sie freigegeben sind (App-DOM, keine CSP) – sonst als
+  // Platzhalter. Freigaben gelten nur für diesen Composer. Sie müssen vor dem ersten Einlesen durch
+  // den Editor feststehen – daher synchron beim Rendern, nicht im Effekt.
+  const [trusted] = useState(() => {
+    const t = new TrustedImages();
+    t.add(init.trustedImages);
+    return t;
+  });
+  // Eigene Signaturen (Logos) sind immer freigegeben
+  const trustedSigs = useRef<unknown>(null);
+  if (trustedSigs.current !== signatures) {
+    trustedSigs.current = signatures;
+    for (const s of signatures) if (s.mode === 'html') trusted.add(s.content);
+  }
+  /** Freigeben blockierter Bilder ändert die Nachricht nicht (s. restoreBlockedImages) – kein „ungespeichert“ */
+  const quietUpdate = useRef(false);
 
   /* ───────────── Zustand ───────────── */
   const [fromKey, setFromKey] = useState<string | null>(null);
@@ -126,6 +149,14 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
   const [preview, setPreview] = useState<PreviewFile | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
   const version = useRef(init.dirty ? 1 : 0);
+  /** Inhalt stammt aus einer verschlüsselten Nachricht (Antwort, Weiterleitung, als Entwurf bearbeitet) */
+  const sourceEncrypted = isEncryptedMessage(init.original) || !!init.encryptedSource;
+  /**
+   * Kein Entwurf im Postfach: Entwürfe liegen dort unverschlüsselt (IMAP/Graph/Gmail). Gilt für
+   * Inhalte verschlüsselter Herkunft und solange „Verschlüsseln“ aktiv ist.
+   */
+  const noPlainDraft = sourceEncrypted || smime.encrypt;
+  const [closeAsk, setCloseAsk] = useState(false);
   const savedVersion = useRef(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const frame = useFloatingFrame(rootRef, !inWindow && !maximized && !isMobile);
@@ -188,14 +219,14 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
       const key = akey();
       const visible = !a.inline || init.mode === 'forward';
       if (visible) setAttachments((prev) => [...prev, { key, filename: a.filename, contentType: a.contentType, size: a.size, progress: 0 }]);
-      api<UploadInfo>(`/mail/accounts/${ref.accountId}/attachment-to-upload`, {
+      api<UploadInfo>(`/mail/accounts/${pathId(ref.accountId)}/attachment-to-upload`, {
         method: 'POST',
         body: { folderId: ref.folderId, id: ref.id, attachmentId: a.id },
       })
         .then((u) => {
           if (isEdit && a.inline && a.contentId) {
             // Entwurf: Inline-Bild wieder als Upload-Bild in den Editor
-            const src = `/api/uploads/${u.id}?inline=1`;
+            const src = `/api/uploads/${pathId(u.id)}?inline=1`;
             setHtml((h) => h.split(`cid:${a.contentId}`).join(src));
             setAttachments((prev) => prev.filter((x) => x.key !== key));
             return;
@@ -245,9 +276,11 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
       reference: init.message?.reference,
       smime: smimeEnabled && (smime.sign || smime.encrypt) ? smime : undefined,
       sendAt,
+      // Verschlüsselte Herkunft mitführen: übersteht „Rückgängig“ bzw. das Zurückholen eines geplanten Versands (restoreInit)
+      encryptedSource: sourceEncrypted || undefined,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [current?.key, to, cc, bcc, subject, html, importance, readReceipt, smime, sendAt, smimeEnabled],
+    [current?.key, to, cc, bcc, subject, html, importance, readReceipt, smime, sendAt, smimeEnabled, sourceEncrypted],
   );
 
   const buildOutgoing = useCallback((): OutgoingMessage => {
@@ -268,7 +301,8 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
         );
       outText = parts.filter(Boolean).join('\n\n');
     } else {
-      const prepared = prepareInlineImages(html);
+      // Blockierte externe Bilder (Platzhalter) mit ihrer ursprünglichen Adresse ausgeben
+      const prepared = prepareInlineImages(restoreBlockedImages(html));
       atts.push(...prepared.attachments);
       outHtml = wrapBody(prepared.html) + (rawSig ? rawSignatureHtml(rawSig) : '') + (quoteHtml ?? '');
     }
@@ -284,11 +318,18 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
   const saveDraft = useCallback(
     async (silent = true) => {
       if (!accountId || !draftsSupported) return;
+      if (noPlainDraft) {
+        if (!silent)
+          toast.error('Verschlüsselte Nachrichten werden nicht als Entwurf gespeichert', {
+            description: 'Entwürfe lägen unverschlüsselt im Postfach. Bitte senden oder weiter bearbeiten.',
+          });
+        return;
+      }
       const v = version.current;
       setSaving(true);
       try {
         const msg = { ...buildRef.current(), sendAt: undefined };
-        const res = await api<{ folderId: string; messageId: string }>(`/mail/accounts/${accountId}/drafts`, {
+        const res = await api<{ folderId: string; messageId: string }>(`/mail/accounts/${pathId(accountId)}/drafts`, {
           method: 'POST',
           body: { message: msg, existing: draftRef },
         });
@@ -298,13 +339,15 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
         void qc.invalidateQueries({ queryKey: mailKeys.lists });
         notifyMailChanged();
       } catch (err) {
-        if ((err as { status?: number }).status === 400 || (err as { status?: number }).status === 501) setDraftsSupported(false);
+        const status = (err as { status?: number }).status;
+        // Nur „nicht unterstützt“ schaltet das Speichern ab – nicht z. B. eine abgelehnte Absenderadresse
+        if (status === 501 || (status === 400 && /unterstützt|Entwürfe-Ordner/i.test(errorMessage(err)))) setDraftsSupported(false);
         if (!silent) toast.error(`Entwurf konnte nicht gespeichert werden: ${errorMessage(err)}`);
       } finally {
         setSaving(false);
       }
     },
-    [accountId, draftRef, draftsSupported, qc],
+    [accountId, draftRef, draftsSupported, noPlainDraft, qc],
   );
 
   const saveRef = useRef(saveDraft);
@@ -316,12 +359,29 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
     return () => clearInterval(t);
   }, [sending]);
 
+  // Verschlüsselung aktiviert: einen von diesem Composer automatisch gespeicherten Klartext-Entwurf
+  // wieder entfernen (der Inhalt ist hier ja noch offen). Ein beim Öffnen übernommener Entwurf bleibt.
+  useEffect(() => {
+    if (!noPlainDraft || !draftRef || draftRef === init.draftRef || !accountId) return;
+    const old = draftRef;
+    setDraftRef(undefined);
+    setSavedAt(null);
+    savedVersion.current = -1; // Inhalt ist nirgends mehr gespeichert
+    void api(`/mail/accounts/${pathId(accountId)}/delete`, { method: 'POST', body: { folderId: old.folderId, ids: [old.messageId], permanent: true } })
+      .then(() => {
+        void qc.invalidateQueries({ queryKey: mailKeys.lists });
+        notifyMailChanged();
+      })
+      .catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [noPlainDraft, draftRef]);
+
   // Konto gewechselt → alter Entwurf gehört zum anderen Konto
   const draftAccount = useRef(accountId);
   useEffect(() => {
     if (draftAccount.current && draftAccount.current !== accountId && draftRef) {
       const old = { acc: draftAccount.current, ref: draftRef };
-      void api(`/mail/accounts/${old.acc}/delete`, { method: 'POST', body: { folderId: old.ref.folderId, ids: [old.ref.messageId], permanent: true } }).catch(() => undefined);
+      void api(`/mail/accounts/${pathId(old.acc)}/delete`, { method: 'POST', body: { folderId: old.ref.folderId, ids: [old.ref.messageId], permanent: true } }).catch(() => undefined);
       setDraftRef(undefined);
     }
     draftAccount.current = accountId;
@@ -380,11 +440,11 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
     for (const p of picked) {
       if (mode === 'attach') {
         await attachExternal({ filename: p.item.name, size: p.item.size, contentType: p.item.contentType }, () =>
-          api<UploadInfo>(`/storage/accounts/${p.accountId}/attach`, { method: 'POST', body: { itemId: p.item.id } }),
+          api<UploadInfo>(`/storage/accounts/${pathId(p.accountId)}/attach`, { method: 'POST', body: { itemId: p.item.id } }),
         );
       } else {
         try {
-          const link = await api<ShareLink>(`/storage/accounts/${p.accountId}/share`, { method: 'POST', body: { itemId: p.item.id } });
+          const link = await api<ShareLink>(`/storage/accounts/${pathId(p.accountId)}/share`, { method: 'POST', body: { itemId: p.item.id } });
           insertFileLink(p.item.name, link.url, p.item.size);
         } catch (err) {
           toast.error(`Freigabelink fehlgeschlagen: ${errorMessage(err)}`);
@@ -409,6 +469,15 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
     staleTime: 60_000,
   });
   const missingCerts = smime.encrypt && recipientCerts ? recipientEmails.filter((e) => recipientCerts[e] === false) : [];
+  /** Ein S/MIME-Umschlag nennt alle Empfänger – Bcc-Empfänger wären für alle sichtbar (Server lehnt ab) */
+  const bccWithEncryption = smimeEnabled && smime.encrypt && bcc.length > 0;
+  // Antwort auf verschlüsselte Nachricht: Signieren vorbelegen, sobald Absender und Zertifikate feststehen
+  const signPreset = useRef(!init.presetSmimeSign);
+  useEffect(() => {
+    if (signPreset.current || !smimeEnabled || !current || !smimeCerts) return;
+    signPreset.current = true;
+    if (canSign) setSmime((s) => ({ ...s, sign: true }));
+  }, [smimeEnabled, current, smimeCerts, canSign]);
 
   /* ───────────── Senden ───────────── */
   const send = async () => {
@@ -420,6 +489,25 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
     if (attachments.some((a) => a.progress !== undefined)) return toast.error('Bitte warten, bis alle Anhänge hochgeladen sind');
     if (attachments.some((a) => a.error)) return toast.error('Fehlerhafte Anhänge bitte entfernen');
     if (missingCerts.length) return toast.error(`Verschlüsselung nicht möglich – kein Zertifikat für: ${missingCerts.join(', ')}`);
+    if (bccWithEncryption)
+      return toast.error('Verschlüsselt senden ist mit Bcc-Empfängern nicht möglich', {
+        description: 'Der S/MIME-Umschlag nennt alle Empfänger – Bcc-Empfänger wären für alle sichtbar. Bitte Bcc entfernen oder separat senden.',
+      });
+    if (
+      sourceEncrypted &&
+      !(smimeEnabled && smime.encrypt) &&
+      !(await confirm(
+        <>
+          Die ursprüngliche Nachricht war <strong>verschlüsselt</strong>. Diese Nachricht wird <strong>unverschlüsselt</strong> gesendet
+          {quoteHtml || init.mode === 'forward' || init.mode === 'edit' ? ' – mitsamt dem übernommenen Inhalt' : ''}
+          {init.mode === 'forward' ? ' und den Anhängen' : ''}. Er kann dann auf dem Übertragungsweg und auf den beteiligten Servern mitgelesen werden.
+          <br />
+          Trotzdem unverschlüsselt senden?
+        </>,
+        { danger: true },
+      ))
+    )
+      return;
     if (!subject.trim() && !(await confirm('Die Nachricht hat keinen Betreff. Trotzdem senden?'))) return;
     const bodyText = plainText ? text : htmlToPlain(stripSignature(html));
     const hasRealAttachment = attachments.some((a) => !a.inline);
@@ -440,10 +528,25 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
     }
   };
 
+  /**
+   * Verschlüsselte Herkunft: Die übernommenen Anhänge/Bilder liegen entschlüsselt als Uploads auf dem Server.
+   * Beim Verwerfen bzw. Entfernen sofort löschen statt sie bis zum Ablauf (2 h) liegen zu lassen. Nach dem Senden
+   * löscht der Server sie selbst.
+   */
+  const dropUploads = (ids: Iterable<string | undefined>) => {
+    if (!sourceEncrypted) return;
+    for (const id of new Set(ids)) if (id) void api(`/uploads/${pathId(id)}`, { method: 'DELETE' }).catch(() => undefined);
+  };
+  const dropAllUploads = () => {
+    const inHtml = [...html.matchAll(/\/api\/uploads\/([^/?#"'\s]+)/g)].map((m) => safeDecodeURIComponent(m[1]!));
+    dropUploads([...attachments.map((a) => a.uploadId), ...inHtml]);
+  };
+
   const discard = async () => {
     if (hasContent() && !(await confirm('Diesen Entwurf verwerfen?', { danger: true }))) return;
+    dropAllUploads();
     if (draftRef) {
-      void api(`/mail/accounts/${accountId}/delete`, { method: 'POST', body: { folderId: draftRef.folderId, ids: [draftRef.messageId], permanent: true } })
+      void api(`/mail/accounts/${pathId(accountId)}/delete`, { method: 'POST', body: { folderId: draftRef.folderId, ids: [draftRef.messageId], permanent: true } })
         .then(() => {
           void qc.invalidateQueries({ queryKey: mailKeys.lists });
           notifyMailChanged();
@@ -454,12 +557,33 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
   };
 
   const close = async () => {
-    if (version.current !== savedVersion.current && hasContent() && draftsSupported) {
-      await saveDraft(false);
-      toast.info('Als Entwurf gespeichert');
+    if (version.current !== savedVersion.current && hasContent()) {
+      // Verschlüsselt: nicht still als Klartext-Entwurf ablegen, sondern nachfragen
+      if (noPlainDraft) return setCloseAsk(true);
+      if (draftsSupported) {
+        await saveDraft(false);
+        toast.info('Als Entwurf gespeichert');
+      }
     }
     closeComposer(entry.key);
   };
+
+  /* ───────────── Blockierte externe Bilder ───────────── */
+  const blockedImages = !plainText && hasBlockedImages(html);
+  const releaseImages = (only?: (href: string) => boolean) => {
+    if (!editor || editor.isDestroyed) return 0;
+    quietUpdate.current = true;
+    try {
+      return releaseBlockedImages(editor, trusted, only);
+    } finally {
+      quietUpdate.current = false;
+    }
+  };
+  // Eigene Signatur-Logos, die beim Einlesen noch nicht bekannt waren, nachträglich freigeben
+  useEffect(() => {
+    if (editor) releaseImages((href) => trusted.has(href));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor, signatures]);
 
   /* ───────────── Eigenes Fenster ───────────── */
   const popOut = () => {
@@ -477,6 +601,9 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
       signature: { id: sigId, raw: rawSig, manual: sigManual },
       plainText,
       dirty: version.current !== savedVersion.current,
+      // Nur, was der Editor tatsächlich anzeigt (bereits freigegeben) – nicht den ungeprüften html-Zustand
+      trustedImages: remoteImageUrls(editor && !editor.isDestroyed ? editor.getHTML() : ''),
+      encryptedSource: sourceEncrypted || undefined,
     };
     if (!openComposeWindow(snapshot)) return toast.error('Eigenes Fenster wurde vom Browser blockiert', { description: 'Bitte Popups für Kuvert erlauben.' });
     closeComposer(entry.key);
@@ -590,14 +717,19 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
   /* ───────────── Darstellung ───────────── */
   const openPreview = (a: ComposerAttachment) => {
     if (!a.uploadId) return;
-    const base = `/api/uploads/${a.uploadId}`;
+    const base = `/api/uploads/${pathId(a.uploadId)}`;
     setPreview({
       filename: a.filename,
       contentType: a.contentType ?? 'application/octet-stream',
       size: a.size,
       url: base,
       inlineUrl: `${base}?inline=1`,
-      message: { api: `/uploads/${a.uploadId}/message`, partUrl: (id, inline) => `${base}/message/attachments/${encodeURIComponent(id)}${inline ? '?inline=1' : ''}` },
+      message: {
+        api: `/uploads/${pathId(a.uploadId)}/message`,
+        partUrl: (id, inline) => `${base}/message/attachments/${encodeURIComponent(id)}${inline ? '?inline=1' : ''}`,
+        // Anhang aus verschlüsselter Herkunft (Weiterleitung, Entwurf, Rückgängig): externe Inhalte nie laden
+        encrypted: sourceEncrypted || smime.encrypt,
+      },
     });
   };
   const visibleAttachments = attachments.filter((a) => !a.inline || init.mode === 'forward' || !a.contentId);
@@ -647,7 +779,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
     { label: 'Vorlage einfügen …', icon: <FileText />, onClick: () => setTemplatesOpen(true) },
     { label: plainText ? 'In HTML-Modus wechseln' : 'Nur-Text-Modus', icon: <Type />, onClick: togglePlain },
     { divider: true, label: '' },
-    { label: 'Entwurf jetzt speichern', onClick: () => void saveDraft(false), disabled: !draftsSupported },
+    { label: 'Entwurf jetzt speichern', onClick: () => void saveDraft(false), disabled: !draftsSupported || noPlainDraft },
   ];
 
   const toolbarExtras = toolbarExt.length ? (
@@ -705,7 +837,14 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
       >
         <PenLine className="h-4 w-4 text-muted" />
         <div className="min-w-0 flex-1 truncate text-sm font-medium">{subject || 'Neue Nachricht'}</div>
-        {saving ? (
+        {noPlainDraft ? (
+          <span
+            className="inline-flex items-center gap-1 text-xs text-muted"
+            title="Verschlüsselte Inhalte werden nicht als Entwurf im Postfach gespeichert (dort lägen sie unverschlüsselt)."
+          >
+            <Lock className="h-3 w-3" /> Kein Entwurf
+          </span>
+        ) : saving ? (
           <span className="text-xs text-muted">Speichert …</span>
         ) : savedAt ? (
           <span className="text-xs text-muted">Entwurf gespeichert {format(savedAt, 'HH:mm')}</span>
@@ -725,7 +864,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
             </IconButton>
           </>
         )}
-        <IconButton label="Schließen (als Entwurf speichern)" size="icon-sm" onClick={() => void close()}>
+        <IconButton label={noPlainDraft ? 'Schließen' : 'Schließen (als Entwurf speichern)'} size="icon-sm" onClick={() => void close()}>
           <X className="h-4 w-4" />
         </IconButton>
       </div>
@@ -836,9 +975,11 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
             value={html}
             onChange={(h) => {
               setHtml(h);
-              touch();
+              if (!quietUpdate.current) touch();
             }}
             onEditorReady={setEditor}
+            allowRemoteImages={false}
+            trustedImages={trusted}
             toolbarExtras={toolbarExtras}
             onFilesDropped={addFiles}
             autoFocus={init.mode !== 'new'}
@@ -872,8 +1013,20 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
                   className="hover:text-fg"
                   title="Zitat in den Editor übernehmen, um es zu bearbeiten"
                   onClick={() => {
-                    if (editor && !editor.isDestroyed) editor.chain().focus('end').insertContent(quoteHtml).run();
-                    else setHtml((h) => h + quoteHtml);
+                    // Im Editor (App-DOM) greift die CSP des Zitat-iframes nicht → externe Bilder würden sofort geladen
+                    let content = quoteHtml;
+                    if (sourceEncrypted) {
+                      // Verschlüsselte Originale (EFAIL): immer entfernen, auch bei vertrauenswürdigem Absender
+                      const stripped = stripRemoteContent(quoteHtml);
+                      content = stripped.html;
+                      if (stripped.removed)
+                        toast.info('Externe Bilder wurden aus dem Zitat entfernt', {
+                          description: 'In verschlüsselten Nachrichten werden externe Inhalte grundsätzlich nicht geladen (EFAIL-Schutz).',
+                        });
+                    } else if (mayLoadRemote(init.original, settings)) trusted.add(content); // Externe Inhalte dieser Nachricht sind erlaubt
+                    // Sonst zeigt der Editor die Bilder als Platzhalter („Externe Bilder laden“)
+                    if (editor && !editor.isDestroyed) editor.chain().focus('end').insertContent(content).run();
+                    else setHtml((h) => h + content);
                     setQuoteHtml(undefined);
                     touch();
                   }}
@@ -928,6 +1081,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
                   className="relative rounded p-0.5 text-muted hover:bg-hover hover:text-fg"
                   onClick={() => {
                     setAttachments((prev) => prev.filter((x) => x.key !== a.key));
+                    dropUploads([a.uploadId]);
                     touch();
                   }}
                   aria-label="Anhang entfernen"
@@ -946,7 +1100,38 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
         )}
       </div>
 
+      {/* Blockierte externe Bilder */}
+      {blockedImages && (
+        <div className="flex items-center gap-2 border-t border-border bg-surface-2 px-3 py-1.5 text-xs text-muted">
+          <ImageOff className="h-3.5 w-3.5 shrink-0" />
+          {sourceEncrypted ? (
+            <span>Externe Bilder werden nicht angezeigt – Inhalt aus einer verschlüsselten Nachricht (EFAIL-Schutz).</span>
+          ) : (
+            <>
+              <span>Externe Bilder werden nicht angezeigt. Beim Senden bleiben sie enthalten.</span>
+              <button type="button" className="ml-auto shrink-0 underline hover:text-fg" onClick={() => releaseImages()}>
+                Externe Bilder laden
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Kein Entwurf bei Verschlüsselung */}
+      {noPlainDraft && (
+        <div className="flex items-center gap-2 border-t border-border bg-surface-2 px-3 py-1.5 text-xs text-muted">
+          <Lock className="h-3.5 w-3.5 shrink-0" />
+          {sourceEncrypted ? 'Inhalt aus einer verschlüsselten Nachricht' : 'Verschlüsselte Nachricht'} – wird nicht als Entwurf gespeichert
+          (Entwürfe lägen unverschlüsselt im Postfach).
+        </div>
+      )}
+
       {/* S/MIME-Hinweis */}
+      {bccWithEncryption && (
+        <div className="flex items-center gap-2 border-t border-border bg-warning/10 px-3 py-1.5 text-xs text-warning">
+          <AlertTriangle className="h-3.5 w-3.5" /> Verschlüsselt senden ist mit Bcc-Empfängern nicht möglich (alle Empfänger wären sichtbar).
+        </div>
+      )}
       {smime.encrypt && missingCerts.length > 0 && (
         <div className="flex items-center gap-2 border-t border-border bg-warning/10 px-3 py-1.5 text-xs text-warning">
           <AlertTriangle className="h-3.5 w-3.5" /> Kein Zertifikat für: {missingCerts.join(', ')}
@@ -1099,11 +1284,41 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
         onClose={() => setTemplatesOpen(false)}
         onPick={(t) => {
           if (t.subject && !subject.trim()) setSubject(t.subject);
+          trusted.add(t.html); // eigene Vorlage
           extProps.insertHtml(t.html);
         }}
       />
       <AttachmentPreview file={preview} onClose={() => setPreview(null)} />
       {confirmDialog}
+      <Modal
+        open={closeAsk}
+        size="sm"
+        title="Nachricht verwerfen?"
+        onClose={() => setCloseAsk(false)}
+        footer={
+          <>
+            <Button variant="primary" onClick={() => setCloseAsk(false)} autoFocus>
+              Weiter bearbeiten
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setCloseAsk(false);
+                dropAllUploads();
+                closeComposer(entry.key);
+              }}
+            >
+              Verwerfen
+            </Button>
+          </>
+        }
+      >
+        <div className="text-sm leading-relaxed text-fg/90">
+          {sourceEncrypted ? 'Diese Nachricht enthält Inhalt aus einer verschlüsselten Nachricht' : 'Diese Nachricht soll verschlüsselt werden'}. Sie
+          wird deshalb <strong>nicht als Entwurf gespeichert</strong> – Entwürfe lägen unverschlüsselt im Postfach. Beim Schließen gehen die
+          ungesendeten Änderungen verloren.
+        </div>
+      </Modal>
     </div>
   );
 }

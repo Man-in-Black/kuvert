@@ -13,13 +13,18 @@ import { defineModule } from '../../core/module.js';
 import { parse } from '../../routes/util.js';
 import { KimaiClient, importStatus, kimaiConn, startKimaiImport } from './kimai.js';
 import { cleanTagList, entries, masterData, migrations, ROUND_START_OPTIONS, ROUND_UP_OPTIONS, roundDownStart, toIso, ttAdmin, ttSettings } from './store.js';
-import { requireAdmin } from '../../routes/admin.js';
+import { isAdminReq, requireAdmin } from '../../routes/admin.js';
 
 type IdParams = { Params: { id: string } };
 
+/** Darf der Benutzer Stammdaten ändern? */
+function canEditMaster(req: FastifyRequest): boolean {
+  return !ttAdmin.get().masterDataAdminOnly || isAdminReq(req);
+}
+
 /** Stammdaten ändern – ggf. nur Administratoren (zentrale Vorgabe) */
 function requireMasterEdit(req: FastifyRequest) {
-  if (ttAdmin.get().masterDataAdminOnly && !req.user.isAdmin) {
+  if (!canEditMaster(req)) {
     throw new AppError(403, 'tt_master_admin_only', 'Kunden, Projekte und Tätigkeiten dürfen nur Administratoren ändern');
   }
 }
@@ -251,7 +256,7 @@ export default defineModule({
 
     /* ═════════════════════════════ Einstellungen ═════════════════════════════ */
 
-    app.get('/settings', async (req): Promise<TtSettings> => ttSettings.get(req.user.id, req.user.isAdmin));
+    app.get('/settings', async (req): Promise<TtSettings> => ttSettings.get(req.user.id, isAdminReq(req)));
 
     app.put('/settings', async (req): Promise<TtSettings> => {
       const b = parse(
@@ -270,7 +275,7 @@ export default defineModule({
       if ((b.roundUp !== undefined || b.roundStart !== undefined) && admin.roundUpLocked) throw new AppError(403, 'tt_locked', 'Die Rundung hat der Administrator für alle festgelegt');
       if (b.quickTags !== undefined && admin.quickTagsLocked) throw new AppError(403, 'tt_locked', 'Die Status-Schlagworte hat der Administrator für alle festgelegt');
       ttSettings.set(req.user.id, { roundUp: b.roundUp, roundStart: b.roundStart, quickTags: b.quickTags });
-      return ttSettings.get(req.user.id, req.user.isAdmin);
+      return ttSettings.get(req.user.id, isAdminReq(req));
     });
 
     /* ═════════════════════════════ Admin: zentrale Vorgaben ═════════════════════════════ */
@@ -501,18 +506,21 @@ export default defineModule({
 
     app.get('/kimai', async (req) => ({ connection: kimaiConn.get(req.user.id), status: importStatus(req.user.id) }));
 
-    app.post('/kimai/test', async (req): Promise<TtKimaiTestResult> => {
+    app.post('/kimai/test', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req): Promise<TtKimaiTestResult> => {
       const auth = kimaiConn.resolve(req.user.id, parse(kimaiSchema, req.body));
       return new KimaiClient(auth).test();
     });
 
-    app.post('/kimai/import', async (req) => {
+    app.post('/kimai/import', { config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }, async (req) => {
       const auth = kimaiConn.resolve(req.user.id, parse(kimaiSchema, req.body));
       await new KimaiClient(auth).test();
       kimaiConn.save(req.user.id, auth);
-      audit.log('timetrack.kimai_import', { req, details: { baseUrl: auth.baseUrl } });
+      // Ohne Stammdaten-Recht nur eigene Zeiteinträge zu bereits vorhandenen Kunden/Projekten/Tätigkeiten
+      const masterData = canEditMaster(req);
+      audit.log('timetrack.kimai_import', { req, details: { baseUrl: auth.baseUrl, masterData } });
       const userId = req.user.id;
       const status = startKimaiImport(userId, auth, {
+        masterData,
         log: ctx.log,
         notify: (scope) => (scope === 'masterdata' ? masterChanged() : ctx.bus.publish(userId, { type: 'timetrack.changed', scope })),
       });

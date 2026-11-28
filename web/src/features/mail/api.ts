@@ -31,6 +31,20 @@ export interface MessageRef {
   id: string;
 }
 
+/**
+ * Eine ID als einzelnes Pfadsegment (Konto-, Upload-, Job-IDs …). encodeURIComponent allein genügt
+ * nicht: „.“ und „..“ (auch %2e) löst der Browser als Pfadsegment auf – `/mail/accounts/../x`
+ * träfe einen anderen Endpunkt. Solche IDs gibt es nicht; sie stammen dann aus manipulierten Links.
+ */
+export function pathId(id: string | number): string {
+  const s = String(id);
+  if (!s || /^(?:\.|%2e){1,2}$/i.test(s)) throw new Error('Ungültige ID');
+  return encodeURIComponent(s);
+}
+
+/** API-Pfad eines Mailkontos */
+const acc = (accountId: string) => `/mail/accounts/${pathId(accountId)}`;
+
 export const refKey = (r: MessageRef) => `${r.accountId}|${r.folderId}|${r.id}`;
 export const toRef = (m: Pick<MessageSummary, 'accountId' | 'folderId' | 'id'>): MessageRef => ({ accountId: m.accountId, folderId: m.folderId, id: m.id });
 
@@ -79,7 +93,7 @@ export async function fetchListPage(view: ListView, cursor?: string): Promise<Li
       meta: { total: r.total ?? r.items.length, processingTimeMs: r.processingTimeMs ?? 0, indexed: !!r.indexed, liveAccounts: r.liveAccounts ?? [] },
     };
   }
-  const page = await api<Paged<MessageSummary>>(`/mail/accounts/${view.accountId}/messages`, {
+  const page = await api<Paged<MessageSummary>>(`${acc(view.accountId)}/messages`, {
     query: {
       folderId: view.folderId,
       cursor,
@@ -96,29 +110,29 @@ export async function fetchListPage(view: ListView, cursor?: string): Promise<Li
   };
 }
 
-export const fetchFolders = (accountId: string) => api<FolderListResult>(`/mail/accounts/${accountId}/folders`);
+export const fetchFolders = (accountId: string) => api<FolderListResult>(`${acc(accountId)}/folders`);
 export const fetchMessage = (r: MessageRef) =>
-  api<MessageDetail>(`/mail/accounts/${r.accountId}/message`, { query: { folderId: r.folderId, id: r.id } }).then((m) => ({
+  api<MessageDetail>(`${acc(r.accountId)}/message`, { query: { folderId: r.folderId, id: r.id } }).then((m) => ({
     ...m,
     accountId: m.accountId || r.accountId,
     folderId: m.folderId || r.folderId,
     id: m.id || r.id,
   }));
 /** Unterhaltung ordnerübergreifend (Gesendet, Archiv, Papierkorb …) */
-export const fetchThread = (accountId: string, q: ThreadQuery) => api<ThreadResult>(`/mail/accounts/${accountId}/thread`, { method: 'POST', body: q });
+export const fetchThread = (accountId: string, q: ThreadQuery) => api<ThreadResult>(`${acc(accountId)}/thread`, { method: 'POST', body: q });
 
-export const fetchIdentities = (accountId: string) => api<MailIdentity[]>(`/mail/accounts/${accountId}/identities`);
+export const fetchIdentities = (accountId: string) => api<MailIdentity[]>(`${acc(accountId)}/identities`);
 export const fetchScheduled = () => api<ScheduledSend[]>('/mail/scheduled');
 
 export function attachmentUrl(r: MessageRef, attachmentId: string, inline = false) {
   const q = new URLSearchParams({ folderId: r.folderId, id: r.id, attachmentId });
   if (inline) q.set('inline', '1');
-  return `/api/mail/accounts/${r.accountId}/attachment?${q.toString()}`;
+  return `/api${acc(r.accountId)}/attachment?${q.toString()}`;
 }
 
 export function rawUrl(r: MessageRef) {
   const q = new URLSearchParams({ folderId: r.folderId, id: r.id });
-  return `/api/mail/accounts/${r.accountId}/raw?${q.toString()}`;
+  return `/api${acc(r.accountId)}/raw?${q.toString()}`;
 }
 
 /* ───────────────────────────── Gruppierung ───────────────────────────── */
@@ -213,7 +227,7 @@ export async function setFlags(qc: QueryClient, refs: MessageRef[], flags: { see
     for (const m of prev) if (m.seen !== flags.seen) adjustUnread(qc, m.accountId, m.folderId, flags.seen ? -1 : 1);
   }
   try {
-    await Promise.all(groupRefs(refs).map((g) => api(`/mail/accounts/${g.accountId}/flags`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, ...flags } })));
+    await Promise.all(groupRefs(refs).map((g) => api(`${acc(g.accountId)}/flags`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, ...flags } })));
   } finally {
     void qc.invalidateQueries({ queryKey: ['mail', 'folders'] });
     notifyOtherWindows(mailKeys.all);
@@ -224,7 +238,7 @@ export async function moveMessages(qc: QueryClient, refs: MessageRef[], targetFo
   removeMessages(qc, refs);
   try {
     await Promise.all(
-      groupRefs(refs).map((g) => api(`/mail/accounts/${g.accountId}/move`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, targetFolderId } })),
+      groupRefs(refs).map((g) => api(`${acc(g.accountId)}/move`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, targetFolderId } })),
     );
   } finally {
     void qc.invalidateQueries({ queryKey: mailKeys.all });
@@ -236,7 +250,7 @@ export async function moveToRole(qc: QueryClient, refs: MessageRef[], role: 'inb
   removeMessages(qc, refs);
   try {
     await Promise.all(
-      groupRefs(refs).map((g) => api(`/mail/accounts/${g.accountId}/move-to-role`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, role } })),
+      groupRefs(refs).map((g) => api(`${acc(g.accountId)}/move-to-role`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, role } })),
     );
   } finally {
     void qc.invalidateQueries({ queryKey: mailKeys.all });
@@ -248,7 +262,7 @@ export async function deleteMessages(qc: QueryClient, refs: MessageRef[], perman
   removeMessages(qc, refs);
   try {
     await Promise.all(
-      groupRefs(refs).map((g) => api(`/mail/accounts/${g.accountId}/delete`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, permanent } })),
+      groupRefs(refs).map((g) => api(`${acc(g.accountId)}/delete`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, permanent } })),
     );
   } finally {
     void qc.invalidateQueries({ queryKey: mailKeys.all });
@@ -331,9 +345,9 @@ export function fromB64url(s: string): string {
 }
 
 export function folderPath(accountId: string, folderId: string) {
-  return `/mail/f/${accountId}/${b64url(folderId)}`;
+  return `/mail/f/${encodeURIComponent(accountId)}/${b64url(folderId)}`;
 }
 
 /** Einladung aus der Mail beantworten (zusagen, mit Vorbehalt, absagen) */
 export const respondToInvite = (r: MessageRef, response: 'accept' | 'tentative' | 'decline', comment?: string) =>
-  api<{ ok: true }>(`/mail/accounts/${r.accountId}/invite/respond`, { method: 'POST', body: { folderId: r.folderId, id: r.id, response, comment } });
+  api<{ ok: true }>(`${acc(r.accountId)}/invite/respond`, { method: 'POST', body: { folderId: r.folderId, id: r.id, response, comment } });

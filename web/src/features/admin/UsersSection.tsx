@@ -5,7 +5,9 @@ import { toast } from 'sonner';
 import {
   Eye,
   KeyRound,
+  LockOpen,
   LogOut,
+  MailCheck,
   MoreHorizontal,
   Pencil,
   RefreshCw,
@@ -63,7 +65,7 @@ export function UsersSection() {
   const { confirm, dialog } = useConfirm();
   const { data: users, isLoading } = useQuery({ queryKey: usersKey, queryFn: () => api<AdminUser[]>('/admin/users') });
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'admins' | 'guests' | 'disabled' | 'no2fa'>('all');
+  const [filter, setFilter] = useState<'all' | 'admins' | 'guests' | 'disabled' | 'no2fa' | 'nosso'>('all');
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AdminUser | null>(null);
   const [pwUser, setPwUser] = useState<AdminUser | null>(null);
@@ -95,6 +97,8 @@ export function UsersSection() {
       if (filter === 'guests' && !u.isGuest) return false;
       if (filter === 'disabled' && !u.disabled) return false;
       if (filter === 'no2fa' && u.twoFactorEnabled) return false;
+      // Nach Updates prüfen: Konten ohne SSO-Verknüpfung, deren Adresse beim nächsten SSO-Login per E-Mail verknüpft würde
+      if (filter === 'nosso' && (u.ssoLinked || u.isGuest)) return false;
       return !q || u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q);
     });
   }, [users, search, filter]);
@@ -122,13 +126,29 @@ export function UsersSection() {
           if (
             await confirm(
               <>
-                Verknüpfung von <b>{u.name}</b> mit dem SSO-Anbieter lösen? SSO-Sitzungen werden beendet. Beim nächsten SSO-Login wird das Konto wieder über die
+                Verknüpfung von <b>{u.name}</b> mit dem SSO-Anbieter lösen? Alle Sitzungen und API-Tokens werden widerrufen, Webhooks abgeschaltet. Beim nächsten SSO-Login wird das Konto wieder über die
                 E-Mail-Adresse zugeordnet – so lässt es sich mit einer anderen SSO-Identität verbinden (vorher ggf. die E-Mail-Adresse anpassen).
               </>,
               { danger: true },
             )
           )
             action.mutate({ path: `/admin/users/${u.id}/unlink-sso` }, { onSuccess: () => toast.success('SSO-Verknüpfung gelöst') });
+        },
+      },
+      {
+        label: 'Anmeldesperre aufheben',
+        icon: <LockOpen />,
+        onClick: async () => {
+          if (
+            await confirm(
+              <>
+                Anmeldesperre für <b>{u.name}</b> aufheben? Fehlversuche (Konto, E-Mail-Adresse, Geräte und Passwortprüfungen in der Sitzung) werden
+                zurückgesetzt.
+                {!u.loginLockedUntil && <> Derzeit ist keine Kontosperre aktiv.</>}
+              </>,
+            )
+          )
+            action.mutate({ path: `/admin/users/${u.id}/unlock-login` }, { onSuccess: () => toast.success('Anmeldesperre aufgehoben') });
         },
       },
       {
@@ -198,6 +218,7 @@ export function UsersSection() {
             { value: 'admins', label: 'Admins' },
             ...(users?.some((u) => u.isGuest) ? [{ value: 'guests' as const, label: 'Gäste' }] : []),
             { value: 'no2fa', label: 'Ohne 2FA' },
+            ...(users?.some((u) => u.ssoLinked) ? [{ value: 'nosso' as const, label: 'SSO noch nicht verknüpft' }] : []),
             { value: 'disabled', label: 'Deaktiviert' },
           ]}
         />
@@ -245,6 +266,7 @@ export function UsersSection() {
                     {u.twoFactorEnabled ? <Badge tone="info">2FA</Badge> : <Badge tone="warning">ohne 2FA</Badge>}
                     {u.ssoLinked && <Badge tone="info">SSO</Badge>}
                     {u.mustChangePassword && <Badge>PW-Wechsel offen</Badge>}
+                    {u.loginLockedUntil && <Badge tone="danger">Anmeldung gesperrt</Badge>}
                   </div>
                 </Td>
                 <Td className="hidden tabular-nums lg:table-cell">{u.accountCount}</Td>
@@ -341,6 +363,17 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
 }
 
 function EditUserDialog({ user, isSelf, onClose, onSaved }: { user: AdminUser; isSelf: boolean; onClose: () => void; onSaved: () => void }) {
+  const { confirm, dialog } = useConfirm();
+  const [emailSelfSet, setEmailSelfSet] = useState(!!user.emailSelfSet);
+  const confirmEmail = useMutation({
+    mutationFn: () => api(`/admin/users/${user.id}/confirm-email`, { method: 'POST' }),
+    onSuccess: () => {
+      setEmailSelfSet(false);
+      toast.success('E-Mail-Adresse bestätigt');
+      onSaved();
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  });
   const [name, setName] = useState(user.name);
   const [email, setEmail] = useState(user.email);
   const [isAdmin, setIsAdmin] = useState(user.isAdmin);
@@ -378,6 +411,33 @@ function EditUserDialog({ user, isSelf, onClose, onSaved }: { user: AdminUser; i
             <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
           </Field>
         </div>
+        {emailSelfSet && !user.ssoLinked && email.trim().toLowerCase() === user.email.toLowerCase() && (
+          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-warning/40 bg-warning/10 p-3 text-sm">
+            <MailCheck className="h-4 w-4 shrink-0 text-warning" />
+            <p className="min-w-0 flex-1">
+              E-Mail vom Benutzer selbst gewählt – SSO-Verknüpfung gesperrt. Eine SSO-Anmeldung mit dieser Adresse wird nicht automatisch diesem
+              Konto zugeordnet.
+            </p>
+            <Button
+              size="sm"
+              loading={confirmEmail.isPending}
+              onClick={async () => {
+                if (
+                  await confirm(
+                    <>
+                      Adresse <b>{user.email}</b> als bestätigt markieren? Danach darf sich jede Person, die sich beim SSO-Anbieter mit dieser Adresse
+                      anmeldet, mit diesem Konto verbinden. Nur bestätigen, wenn die Adresse nachweislich der Person gehört.
+                    </>,
+                    { danger: true },
+                  )
+                )
+                  confirmEmail.mutate();
+              }}
+            >
+              Adresse bestätigen
+            </Button>
+          </div>
+        )}
         <div className="space-y-3 rounded-xl border border-border p-3">
           <Switch
             checked={isAdmin}
@@ -402,6 +462,7 @@ function EditUserDialog({ user, isSelf, onClose, onSaved }: { user: AdminUser; i
           {isSelf && <p className="text-xs text-muted">Rolle und Status des eigenen Kontos können nicht geändert werden.</p>}
         </div>
       </div>
+      {dialog}
     </Modal>
   );
 }

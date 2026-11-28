@@ -6,6 +6,7 @@ import type { AccountInfo, AccountTypeInfo } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk, useAccounts } from '@/lib/queries';
 import { cn } from '@/lib/utils';
+import { startOAuthRedirect } from '@/lib/oauth-flow';
 import { Badge, Button, EmptyState, IconButton, Spinner, useConfirm } from '@/components/ui';
 import { HelpBox, SectionHeader } from '../ui';
 import { AddAccountDialog } from './AddAccountDialog';
@@ -77,7 +78,7 @@ export function AccountsSection() {
   const reconnect = (acc: AccountInfo) => {
     const t = typeMap.get(acc.type);
     if (t?.auth === 'oauth') {
-      window.location.href = `/api/accounts/oauth/${encodeURIComponent(acc.type)}/start?accountId=${encodeURIComponent(acc.id)}`;
+      startOAuthRedirect(`/api/accounts/oauth/${encodeURIComponent(acc.type)}/start?accountId=${encodeURIComponent(acc.id)}`);
     } else setEditing(acc);
   };
 

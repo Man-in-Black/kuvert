@@ -4,10 +4,12 @@
  * Element-ID = Pfad relativ zum Benutzer-Stammordner, z. B. "/Dokumente/Angebot.pdf".
  */
 import path from 'node:path/posix';
-import { createClient, type FileStat, type WebDAVClient } from 'webdav';
+import { createClient, getPatcher, type FileStat, type WebDAVClient } from 'webdav';
 import type { ShareLink, StorageItem } from '@kuvert/shared';
 import { AppError, AuthError, BadRequestError, HttpError, NotFoundError } from '../../core/errors.js';
+import { config } from '../../config.js';
 import { apiJson } from '../../core/http.js';
+import { safeFetch, safeHttpAgent, safeHttpsAgent } from '../../core/safe-fetch.js';
 import type { AccountContext } from '../../core/module.js';
 import type { BinaryContent, StorageProvider } from '../../core/providers.js';
 
@@ -60,6 +62,75 @@ function normPath(p: string | null | undefined): string {
   return n.length > 1 ? n.replace(/\/$/, '') : '/';
 }
 
+/**
+ * Gesperrtes internes Ziel aus einem (ggf. verpackten) Fehler: fetch legt den BlockedTargetError in `cause`,
+ * node-fetch (webdav) übernimmt nur Code und Meldung („request to … failed, reason: …“).
+ */
+export function blockedTarget(err: unknown): AppError | undefined {
+  for (let e: unknown = err, i = 0; e && i < 4; e = (e as { cause?: unknown }).cause, i++) {
+    if (e instanceof AppError && e.code === 'internal_target_blocked') return e;
+    if ((e as { code?: unknown }).code === 'internal_target_blocked') {
+      const msg = String((e as Error).message ?? '').replace(/^.*?reason: /, '');
+      return new AppError(400, 'internal_target_blocked', msg);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Die webdav-Bibliothek nutzt intern node-fetch – ohne Größen- und Zeitlimit und mit automatischem Entpacken
+ * (gzip-Bombe → Speicherabsturz). Alle WebDAV-Ziele in Kuvert trägt der Benutzer ein, deshalb läuft ihr fetch
+ * global über safeFetch: geprüfte Ziele, Größenlimit, Gesamtfrist, kein Entpacken.
+ */
+const WEBDAV_MAX_BYTES = Math.max(100, config.uploadMaxMb * 2) * 1024 * 1024;
+/**
+ * Verzeichnislisten, Eigenschaften und Suchergebnisse (XML, wird komplett geparst) – deutlich kleiner als Downloads.
+ * 16 MB wie die CalDAV-/CardDAV-Antworten (session.ts): reicht für Ordner mit mehreren zehntausend Einträgen.
+ */
+export const DAV_XML_MAX_BYTES = 16 * 1024 * 1024;
+/** Antwortgrenze je Methode: nur GET liefert Dateiinhalte (Downloads), alles andere ist XML bzw. leer */
+function webdavMaxBytes(method: string | undefined): number {
+  const m = (method ?? 'GET').toUpperCase();
+  return m === 'GET' ? WEBDAV_MAX_BYTES : DAV_XML_MAX_BYTES;
+}
+/** Frist je Methode: 5 min nur für GET (Downloads, mit Mindestrate in safeFetch), sonst 60 s */
+function webdavDeadlineMs(method: string | undefined): number {
+  return (method ?? 'GET').toUpperCase() === 'GET' ? 5 * 60_000 : 60_000;
+}
+getPatcher().patch('fetch', async (...args: unknown[]) => {
+  const url = String(args[0]);
+  const opts = (args[1] ?? {}) as { method?: string; headers?: Record<string, string>; body?: unknown; signal?: AbortSignal };
+  const headers = Object.fromEntries(Object.entries(opts.headers ?? {}).filter(([k]) => k.toLowerCase() !== 'accept-encoding'));
+  const res = await safeFetch(url, {
+    method: opts.method,
+    headers,
+    body: opts.body as RequestInit['body'],
+    signal: opts.signal,
+    maxBytes: webdavMaxBytes(opts.method),
+    deadlineMs: webdavDeadlineMs(opts.method),
+  });
+  const method = (opts.method ?? 'GET').toUpperCase();
+  // Bei diesen Methoden liest die Bibliothek den Rumpf (Inhalt bzw. XML) – alle anderen (PUT, MKCOL, MOVE, COPY,
+  // DELETE …) werten nur Status/Header aus: Rumpf sofort verwerfen, sonst bliebe ein Leseplatz bis zur Frist belegt
+  const bodyNeeded = ['GET', 'PROPFIND', 'REPORT', 'SEARCH', 'PROPPATCH'].includes(method);
+  if (res.status < 400 && bodyNeeded) return res;
+  /*
+   * Fehlerantworten: Die Bibliothek liest deren Rumpf nie (u. a. die 401 in requestAuto/requestDigest vor dem
+   * zweiten Versuch, handleResponseCode wirft nur mit Status) – ungelesen bliebe der Leseplatz von safeFetch bis
+   * zum Leerlauf- bzw. Fristende belegt. Deshalb Rumpf sofort verwerfen; Status und Header (WWW-Authenticate für
+   * Digest) bleiben erhalten.
+   */
+  await res.body?.cancel().catch(() => undefined);
+  const out = new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers });
+  Object.defineProperty(out, 'url', { value: res.url });
+  return out;
+});
+
+/** webdav-Client, dessen Verbindungen (inkl. Weiterleitungen) nur zu erlaubten Zielen gehen (SSRF-Schutz) */
+export function safeWebdavClient(url: string, auth: { username: string; password: string }): WebDAVClient {
+  return createClient(url, { ...auth, httpAgent: safeHttpAgent, httpsAgent: safeHttpsAgent });
+}
+
 function mapWebDavError(err: unknown): Error {
   if (err instanceof AppError) return err;
   const status = (err as { status?: number; response?: { status?: number } })?.status ?? (err as { response?: { status?: number } })?.response?.status;
@@ -68,8 +139,34 @@ function mapWebDavError(err: unknown): Error {
   if (status === 404) return new NotFoundError('Datei oder Ordner');
   if (status === 403) return new AppError(403, 'webdav_forbidden', 'WebDAV: Zugriff verweigert');
   if (status === 507) return new AppError(507, 'webdav_quota', 'Speicherplatz erschöpft');
+  const blocked = blockedTarget(err);
+  if (blocked) return blocked;
   if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|fetch failed/i.test(msg)) return new AppError(502, 'webdav_unreachable', `WebDAV-Server nicht erreichbar: ${msg}`);
+  if (status) return new AppError(502, 'webdav_error', `WebDAV-Fehler (HTTP ${status})`);
   return new AppError(502, 'webdav_error', `WebDAV-Fehler: ${msg}`);
+}
+
+/** Suche liefert höchstens 100 Treffer (nresults) – dafür reichen 2 MB XML locker */
+const SEARCH_MAX_BYTES = 2 * 1024 * 1024;
+const SEARCH_MAX_ITEMS = 500;
+const RESPONSE_CLOSE = /<\/(?:\w+:)?response>/;
+const RESPONSE_OPEN = /<(?:\w+:)?response>/g;
+
+/**
+ * Zerlegt eine DAV-Multistatus-Antwort in die Inhalte der <response>-Elemente – in LINEARER Zeit. Ein Regex
+ * wie /<response>([\s\S]*?)<\/response>/g braucht bei vielen öffnenden Tags ohne schließendes quadratische Zeit
+ * (ReDoS: eine präparierte 10-MB-Antwort eines eigenen Servers legte den ganzen Prozess minutenlang lahm).
+ */
+function* davResponseBlocks(xml: string): Generator<string> {
+  const parts = xml.split(RESPONSE_CLOSE);
+  // Der letzte Teil steht hinter dem letzten schließenden Tag und enthält keinen vollständigen Block
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i]!;
+    let start = -1;
+    RESPONSE_OPEN.lastIndex = 0;
+    for (let m = RESPONSE_OPEN.exec(part); m; m = RESPONSE_OPEN.exec(part)) start = m.index + m[0].length;
+    if (start >= 0) yield part.slice(start);
+  }
 }
 
 export class WebDavStorage implements StorageProvider {
@@ -79,7 +176,7 @@ export class WebDavStorage implements StorageProvider {
     private ctx: AccountContext,
     private opts: WebDavOptions,
   ) {
-    this.client = createClient(opts.rootUrl, { username: opts.username, password: opts.password });
+    this.client = safeWebdavClient(opts.rootUrl, { username: opts.username, password: opts.password });
   }
 
   private toItem(f: FileStat): StorageItem {
@@ -177,21 +274,27 @@ export class WebDavStorage implements StorageProvider {
 </d:searchrequest>`;
     let res: Response;
     try {
-      res = await fetch(`${nc.serverUrl}/remote.php/dav/`, {
+      res = await safeFetch(`${nc.serverUrl}/remote.php/dav/`, {
         method: 'SEARCH',
         headers: { Authorization: this.authHeader(), 'Content-Type': 'text/xml; charset=utf-8' },
         body,
+        maxBytes: SEARCH_MAX_BYTES,
+        deadlineMs: 60_000,
       });
     } catch (err) {
       throw mapWebDavError(err);
     }
-    if (res.status === 401) throw new AuthError('Nextcloud: Anmeldung fehlgeschlagen');
-    if (!res.ok) throw new HttpError(res.status, `Nextcloud-Suche fehlgeschlagen (${res.status})`);
+    if (!res.ok) {
+      // Fehler-Rumpf nie lesen, aber freigeben (sonst bleibt ein Leseplatz von safeFetch belegt)
+      await res.body?.cancel().catch(() => undefined);
+      if (res.status === 401) throw new AuthError('Nextcloud: Anmeldung fehlgeschlagen');
+      throw new HttpError(res.status, `Nextcloud-Suche fehlgeschlagen (${res.status})`);
+    }
     const xml = await res.text();
     const marker = `/remote.php/dav/files/${nc.userId}`;
     const items: StorageItem[] = [];
-    for (const m of xml.matchAll(/<(?:\w+:)?response>([\s\S]*?)<\/(?:\w+:)?response>/g)) {
-      const block = m[1]!;
+    for (const block of davResponseBlocks(xml)) {
+      if (items.length >= SEARCH_MAX_ITEMS) break;
       const href = block.match(/<(?:\w+:)?href>([^<]+)<\/(?:\w+:)?href>/)?.[1];
       if (!href) continue;
       let rel: string;
@@ -246,6 +349,7 @@ export class WebDavStorage implements StorageProvider {
           },
           body: form.toString(),
           retries: 1,
+          restricted: true,
         },
       );
       const url = json.ocs?.data?.url;
@@ -253,8 +357,10 @@ export class WebDavStorage implements StorageProvider {
       return { url, expires: json.ocs?.data?.expiration ?? expires };
     } catch (err) {
       if (err instanceof HttpError) {
-        const meta = (err.body as { ocs?: { meta?: { message?: string } } })?.ocs?.meta?.message;
-        throw new AppError(err.status, 'share_failed', `Freigabe fehlgeschlagen: ${meta || err.message}`);
+        // Nur die kurze OCS-Meldung übernehmen, keine Rohinhalte der Antwort
+        const meta = (err.body as { ocs?: { meta?: { message?: unknown } } })?.ocs?.meta?.message;
+        const text = typeof meta === 'string' && meta.trim() ? meta.trim().slice(0, 200) : `HTTP ${err.status}`;
+        throw new AppError(err.status, 'share_failed', `Freigabe fehlgeschlagen: ${text}`);
       }
       throw err;
     }
@@ -272,6 +378,7 @@ export async function nextcloudUserInfo(serverUrl: string, username: string, pas
       },
       retries: 1,
       timeoutMs: 20_000,
+      restricted: true,
     },
   );
   const d = json.ocs?.data;

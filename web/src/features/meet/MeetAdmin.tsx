@@ -108,6 +108,15 @@ function ConnectionCard({ data }: { data: MeetAdminConfig }) {
               />
             </Field>
           </div>
+          <p className="text-xs text-muted">
+            Empfohlen: LiveKit meldet Beitritte per Webhook an Kuvert – dann fliegen Personen ohne Berechtigung (aus der Gruppe
+            entfernt, entfernte Gäste) sofort wieder hinaus statt erst beim nächsten Abgleich. In der LiveKit-Konfiguration:{' '}
+            <code className="break-all">
+              webhook: {'{'} api_key: {apiKey || '<API-Schlüssel>'}, urls: [{typeof location !== 'undefined' ? location.origin : 'https://<kuvert>'}
+              /api/meet/livekit/webhook] {'}'}
+            </code>{' '}
+            (im selben Docker-Netz z. B. <code>http://kuvert:8080/api/meet/livekit/webhook</code>).
+          </p>
           {testResult && (
             <div
               className={`flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-sm ${testResult.ok ? 'border-success/30 bg-success/5' : 'border-danger/30 bg-danger/5 text-danger'}`}

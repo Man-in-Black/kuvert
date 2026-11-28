@@ -44,7 +44,9 @@ import { openCompose } from './compose-api';
 import { fetchMessage, mailKeys, moveMessages, rawUrl, refKey, respondToInvite, syncListSmime, toRef, wasRemoved, type MessageRef } from './api';
 import { useMailActions } from './actions';
 import { AttachmentList } from './components/Attachments';
-import { MessageBody, isTrustedSender, messageSrcDoc } from './components/MessageBody';
+import { MessageBody, isEncryptedMessage, mayLoadRemote, messageSrcDoc } from './components/MessageBody';
+import { hasRemoteContent } from './sanitize';
+import { safeDecodeURIComponent } from './mailto';
 import { MoveDialog } from './components/MoveDialog';
 import { useQueryClient } from '@tanstack/react-query';
 
@@ -170,23 +172,18 @@ export function MessageView({
   };
 
   const print = () => {
-    const trusted = !settings.blockRemoteContent || isTrustedSender(msg.from?.address, settings.trustedSenders);
-    const doc = messageSrcDoc(msg, ref, trusted);
+    // Verschlüsselte Nachrichten (EFAIL) nie mit externen Inhalten drucken – siehe mayLoadRemote
+    const doc = messageSrcDoc(msg, ref, mayLoadRemote(msg, settings));
+    if (isEncryptedMessage(msg) && msg.html && hasRemoteContent(msg.html))
+      toast.info('Externe Inhalte werden nicht mitgedruckt', { description: 'In verschlüsselten Nachrichten werden sie grundsätzlich nicht geladen (EFAIL-Schutz).' });
     const header = `<div style="font-family:Arial,sans-serif;font-size:13px;border-bottom:1px solid #ccc;padding:0 0 10px;margin:0 0 12px">
       <div style="font-size:18px;font-weight:bold;margin-bottom:6px">${escape(msg.subject)}</div>
       <div><b>Von:</b> ${escape(addr(msg.from))}</div>
       <div><b>An:</b> ${escape(msg.to.map(addr).join(', '))}</div>
       ${msg.cc?.length ? `<div><b>Cc:</b> ${escape(msg.cc.map(addr).join(', '))}</div>` : ''}
       <div><b>Datum:</b> ${escape(formatDateTime(msg.date))}</div></div>`;
-    const w = window.open('', '_blank');
-    if (!w) return;
-    w.document.open();
-    w.document.write(doc.replace(/<body([^>]*)>/i, `<body$1>${header}`));
-    w.document.close();
-    setTimeout(() => {
-      w.focus();
-      w.print();
-    }, 400);
+    // Ersetzungsfunktion statt -string: „$&“/„$'“ im Betreff dürfen nicht als Muster wirken
+    printSrcDoc(doc.replace(/<body([^>]*)>/i, (_m, attrs: string) => `<body${attrs}>${header}`));
   };
 
   const unsubscribe = parseUnsubscribe(msg.listUnsubscribe);
@@ -202,7 +199,7 @@ export function MessageView({
           </IconButton>
         )}
         {isDraft ? (
-          <Button size="sm" variant="primary" icon={<PenLine className="h-4 w-4" />} onClick={() => actions.editDraft(msg, ref)}>
+          <Button size="sm" variant="primary" icon={<PenLine className="h-4 w-4" />} onClick={() => actions.editDraft(msg, ref, true)}>
             Entwurf bearbeiten
           </Button>
         ) : (
@@ -282,7 +279,7 @@ export function MessageView({
                 a.click();
               },
             },
-            ...(isDraft ? [] : [{ label: 'Als Entwurf bearbeiten', icon: <PenLine />, onClick: () => actions.editDraft(msg, ref) }]),
+            ...(isDraft ? [] : [{ label: 'Als Entwurf bearbeiten', icon: <PenLine />, onClick: () => actions.editDraft(msg, ref, false) }]),
           ]}
         />
         {onCollapse && (
@@ -559,7 +556,8 @@ function parseUnsubscribe(header?: string): { http?: string; mailto?: { address:
     const u = mail.slice(7);
     const [address, query] = u.split('?');
     const subject = query ? new URLSearchParams(query).get('subject') ?? undefined : undefined;
-    return { mailto: { address: decodeURIComponent(address ?? ''), subject } };
+    // Header stammt vom Absender: kaputtes Percent-Encoding darf die Ansicht nicht zum Absturz bringen
+    return { mailto: { address: safeDecodeURIComponent(address ?? ''), subject } };
   }
   return null;
 }
@@ -570,4 +568,45 @@ function addr(a?: EmailAddress) {
 
 function escape(s: string) {
   return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+}
+
+/**
+ * Druckt ein srcdoc über einen versteckten, sandboxed iframe – wie die Anzeige (MailFrame) ohne Skripte.
+ * Früher: window.open + document.write in ein Fenster derselben Herkunft OHNE Sandbox – Mail-HTML lief dort
+ * mit vollen Rechten der Anwendung (z. B. über Ereignis-Attribute, die die Bereinigung übersieht).
+ * allow-same-origin: contentWindow.print() aus dem Elternfenster und Laden der Anhang-Bilder (cid → /api/…);
+ * allow-modals: der Druckdialog. Kein allow-scripts – im Dokument läuft also kein Code.
+ */
+function printSrcDoc(html: string) {
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-same-origin allow-modals');
+  frame.setAttribute('aria-hidden', 'true');
+  frame.tabIndex = -1;
+  // Nicht display:none – manche Browser drucken unsichtbare Rahmen leer
+  Object.assign(frame.style, { position: 'fixed', right: '0', bottom: '0', width: '0', height: '0', border: '0', opacity: '0', pointerEvents: 'none' });
+  let done = false;
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    frame.remove();
+  };
+  frame.addEventListener(
+    'load',
+    () => {
+      const w = frame.contentWindow;
+      if (!w) return cleanup();
+      w.addEventListener('afterprint', () => setTimeout(cleanup, 0));
+      // Fallback, falls afterprint ausbleibt (print() blockiert in den meisten Browsern bis zum Schließen des Dialogs)
+      setTimeout(cleanup, 300_000);
+      try {
+        w.focus();
+        w.print();
+      } catch {
+        cleanup();
+      }
+    },
+    { once: true },
+  );
+  frame.srcdoc = html;
+  document.body.appendChild(frame);
 }

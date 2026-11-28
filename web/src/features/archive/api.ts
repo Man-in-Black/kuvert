@@ -11,6 +11,7 @@ import type {
   ArchiverUserConfig,
 } from '@kuvert/shared';
 import { api, apiUrl } from '@/lib/api';
+import { pathId } from '@/features/mail/api';
 
 export const ak = {
   all: ['archive'] as const,
@@ -42,7 +43,7 @@ export function useArchiverAccounts(enabled: boolean) {
 export function useArchiverFolders(accountId: number | undefined) {
   return useQuery({
     queryKey: ak.folders(accountId ?? 0),
-    queryFn: () => api<ArchiverFolder[]>(`/mailarchiver/accounts/${accountId}/folders`),
+    queryFn: () => api<ArchiverFolder[]>(`/mailarchiver/accounts/${pathId(accountId!)}/folders`),
     enabled: !!accountId,
     staleTime: 5 * 60_000,
   });
@@ -61,16 +62,16 @@ export function useArchiverSearch(q: ArchiverSearchQuery, enabled: boolean) {
 export function useArchiverEmail(id: number | undefined) {
   return useQuery({
     queryKey: ak.email(id ?? 0),
-    queryFn: () => api<ArchiverEmailDetail>(`/mailarchiver/emails/${id}`),
+    queryFn: () => api<ArchiverEmailDetail>(`/mailarchiver/emails/${pathId(id!)}`),
     enabled: !!id,
     staleTime: 5 * 60_000,
   });
 }
 
 export const attachmentUrl = (emailId: number, attachmentId: number, inline = false) =>
-  apiUrl(`/mailarchiver/emails/${emailId}/attachments/${attachmentId}`, inline ? { inline: 1 } : undefined);
+  apiUrl(`/mailarchiver/emails/${pathId(emailId)}/attachments/${pathId(attachmentId)}`, inline ? { inline: 1 } : undefined);
 
-export const emlUrl = (emailId: number) => apiUrl(`/mailarchiver/emails/${emailId}/eml`);
+export const emlUrl = (emailId: number) => apiUrl(`/mailarchiver/emails/${pathId(emailId)}/eml`);
 
 export function formatArchiveDate(iso: string, long = false): string {
   const d = new Date(iso);

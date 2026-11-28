@@ -4,7 +4,7 @@
 import type { ShareLink, StorageItem } from '@kuvert/shared';
 import { HttpError } from '../../core/errors.js';
 import type { BinaryContent, StorageProvider } from '../../core/providers.js';
-import { gurl, multipartRelated, type GoogleClient } from './client.js';
+import { assertDownloadSize, gurl, multipartRelated, type GoogleClient } from './client.js';
 
 const BASE = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -85,8 +85,11 @@ export class GoogleDriveProvider implements StorageProvider {
   }
 
   async download(itemId: string): Promise<BinaryContent> {
-    const meta = await this.g.json<GFile>(gurl(`${BASE}/files/${encodeURIComponent(itemId)}`, { fields: 'id,name,mimeType', supportsAllDrives: true }));
+    const meta = await this.g.json<GFile>(gurl(`${BASE}/files/${encodeURIComponent(itemId)}`, { fields: 'id,name,mimeType,size', supportsAllDrives: true }));
     if (meta.mimeType === FOLDER_MIME) throw new HttpError(400, 'Ordner können nicht heruntergeladen werden');
+    // Größe vorab prüfen (native Google-Dokumente haben keine) – die Datei wird komplett gepuffert, beim Lesen wird
+    // zusätzlich begrenzt
+    assertDownloadSize(meta.size);
     if (meta.mimeType.startsWith('application/vnd.google-apps.')) {
       const exp = EXPORTS[meta.mimeType] ?? { mime: 'application/pdf', ext: 'pdf' };
       const { data } = await this.g.buffer(gurl(`${BASE}/files/${encodeURIComponent(itemId)}/export`, { mimeType: exp.mime }), { timeoutMs: 300_000 });

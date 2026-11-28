@@ -9,6 +9,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { mentionsHandle, type ChatConversation, type ChatUser } from '@kuvert/shared';
 import { useServerEvent } from '@/lib/events';
+import { openExternal, safeHttpUrl } from '@/lib/utils';
 import { playBeep, pushActiveHere, showSystemNotification } from '@/features/notifications/push';
 import { bumpUnseen } from '@/features/notifications/unseen';
 import {
@@ -16,6 +17,7 @@ import {
   applyNewMessage,
   applyRead,
   chatKeys,
+  chatPath,
   conversationTitle,
   isExternal,
   patchConversations,
@@ -57,7 +59,7 @@ export function ChatService() {
   };
 
   const notify = (conversationId: string, title: string, body: string) => {
-    const url = `/chat/${conversationId}`;
+    const url = chatPath(conversationId);
     // Zählt im Fenstertitel mit – in der Desktop-App der rote Punkt im Infobereich
     bumpUnseen('chat');
     if (systemAlert(title, body, `chat-${conversationId}`, url)) {
@@ -85,7 +87,9 @@ export function ChatService() {
     if (conv?.muted && !mentioned) return;
     // Gruppen/Kanäle aus Mattermost/Talk/Teams: nur bei Erwähnung (sonst würde jeder Kanal-Beitrag melden)
     if (conv?.source && conv.kind === 'group' && !mentioned) return;
-    const sender = users.get(m.senderId)?.name ?? m.senderName ?? 'Neue Nachricht';
+    const from = users.get(m.senderId);
+    // Gäste wählen ihren Namen selbst → in Benachrichtigungen (nur Text) als „Gast: …“ kennzeichnen
+    const sender = from ? (from.guest ? `Gast: ${from.name}` : from.name) : (m.senderName ?? 'Neue Nachricht');
     const title = conv?.kind === 'group' ? `${sender} in ${conversationTitle(conv, me, users)}` : sender;
     notify(e.conversationId, title, previewOf(bodyOf(m), m.attachments.length) || 'Neue Nachricht');
   });
@@ -112,11 +116,12 @@ export function ChatService() {
     if (!e.ring || !settings.notify) return;
     const conv = qc.getQueryData<ChatConversation[]>(chatKeys.conversations)?.find((c) => c.id === e.conversationId);
     if (conv?.muted) return;
-    const url = `/chat/${e.conversationId}`;
+    const url = chatPath(e.conversationId);
     const service = conv?.source?.label ?? 'dem Dienst';
 
     if (e.ring.missed) {
-      const callUrl = conv?.source?.callUrl ?? conv?.source?.webUrl ?? null;
+      // Adressen vom fremden Dienst: nur http(s)
+      const callUrl = safeHttpUrl(conv?.source?.callUrl) ?? safeHttpUrl(conv?.source?.webUrl);
       const title = `Verpasster Anruf von ${e.ring.caller}`;
       const body = e.ring.direct ? service : `In ${e.ring.title}`;
       bumpUnseen('chat');
@@ -126,7 +131,7 @@ export function ChatService() {
           id: `chat-missed-${e.conversationId}`,
           description: body,
           duration: 60_000,
-          action: callUrl ? { label: 'Zurückrufen', onClick: () => window.open(callUrl, '_blank', 'noopener,noreferrer') } : { label: 'Öffnen', onClick: () => navigate(url) },
+          action: callUrl ? { label: 'Zurückrufen', onClick: () => openExternal(callUrl) } : { label: 'Öffnen', onClick: () => navigate(url) },
           cancel: callUrl ? { label: 'Chat öffnen', onClick: () => navigate(url) } : undefined,
         });
       }
@@ -135,14 +140,14 @@ export function ChatService() {
     }
 
     if (!e.call) return;
-    const callUrl = e.call.joinUrl ?? conv?.source?.webUrl ?? null;
+    const callUrl = safeHttpUrl(e.call.joinUrl) ?? safeHttpUrl(conv?.source?.webUrl);
     const title = e.ring.direct ? `📞 ${e.ring.caller} ruft an` : `📞 ${e.ring.caller} startet einen Anruf in ${e.ring.title}`;
     if (systemAlert(title, 'Zum Beitreten öffnen', toastId, url)) {
       toast(title, {
         id: toastId,
         description: `Der Anruf läuft in ${service}.`,
         duration: 30_000,
-        action: callUrl ? { label: 'Beitreten', onClick: () => window.open(callUrl, '_blank', 'noopener,noreferrer') } : { label: 'Öffnen', onClick: () => navigate(url) },
+        action: callUrl ? { label: 'Beitreten', onClick: () => openExternal(callUrl) } : { label: 'Öffnen', onClick: () => navigate(url) },
         cancel: callUrl ? { label: 'Chat öffnen', onClick: () => navigate(url) } : undefined,
       });
     }

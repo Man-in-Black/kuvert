@@ -9,6 +9,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { config } from '../../config.js';
 
+/**
+ * Fehler eines openssl-Aufrufs. `message` ist für Benutzer bestimmt (nur der Grund, ohne Pfade/Quelltextstellen,
+ * siehe opensslReason); die vollständige Ausgabe steht in `stderr` (nur fürs Protokoll).
+ */
 export class OpenSslError extends Error {
   constructor(
     message: string,
@@ -17,6 +21,68 @@ export class OpenSslError extends Error {
   ) {
     super(message);
   }
+}
+
+/**
+ * Kurzer, unbedenklicher Grund aus der openssl-Fehlerausgabe. Zeilen der Form
+ * `<tid>:error:<code>:<bibliothek>:<funktion>:<grund>:<quelldatei>:<zeile>:` liefern nur <grund>; sonst die erste
+ * Zeile ohne Pfade (temporäres Arbeitsverzeichnis, Quelltextdateien) und ohne Hex-Kennungen.
+ */
+export function opensslReason(stderr: string): string {
+  const reasons = [...stderr.matchAll(/:error:[0-9A-F]+:[^:\n]*:[^:\n]*:([^:\n]+)/gi)].map((m) => m[1]!.trim()).filter(Boolean);
+  if (reasons.length) return [...new Set(reasons)].slice(0, 2).join('; ').slice(0, 200);
+  const line = stderr.split('\n').find((l) => l.trim()) ?? '';
+  const clean = line
+    .replace(/(?:[A-Za-z]:)?[\\/]?(?:[\w.~-]+[\\/])+[\w.~-]*/g, '…')
+    .replace(/\b[0-9A-F]{12,}\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean.slice(0, 200);
+}
+
+/**
+ * Höchstzahl gleichzeitig laufender openssl-Prozesse. Jede S/MIME-Nachricht in der Anzeige startet einen Prozess
+ * (Entschlüsseln, Prüfen) – ohne Grenze ließen sich mit vielen parallelen Anfragen beliebig viele Prozesse starten.
+ * Weitere Aufrufe warten in einer Warteschlange (FIFO).
+ */
+const MAX_PARALLEL = 4;
+/** Längstens so lange in der Warteschlange warten, danach Fehler (statt unbegrenzt aufzustauen) */
+const QUEUE_TIMEOUT_MS = 60_000;
+/** Ein einzelner openssl-Lauf darf höchstens so lange dauern */
+const RUN_TIMEOUT_MS = 60_000;
+let active = 0;
+const waiting: { start: () => void; timer: NodeJS.Timeout }[] = [];
+
+function acquire(): Promise<void> {
+  if (active < MAX_PARALLEL) {
+    active++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const entry = {
+      start: () => {
+        clearTimeout(entry.timer);
+        active++;
+        resolve();
+      },
+      timer: setTimeout(() => {
+        const i = waiting.indexOf(entry);
+        if (i >= 0) waiting.splice(i, 1);
+        reject(new OpenSslError('S/MIME ist gerade ausgelastet – bitte später erneut versuchen', '', null));
+      }, QUEUE_TIMEOUT_MS),
+    };
+    waiting.push(entry);
+  });
+}
+
+function release() {
+  active--;
+  waiting.shift()?.start();
+}
+
+/** Aktuelle Auslastung (für Tests/Diagnose) */
+export function opensslLoad(): { active: number; waiting: number } {
+  return { active, waiting: waiting.length };
 }
 
 export function opensslAvailable(): boolean {
@@ -33,17 +99,31 @@ export async function openssl(
   files: Record<string, Buffer | string> = {},
   opts: { env?: Record<string, string>; outputs?: string[] } = {},
 ): Promise<{ stdout: Buffer; outputs: Record<string, Buffer>; stderr: string }> {
+  await acquire();
+  try {
+    return await runOpenssl(args, files, opts);
+  } finally {
+    release();
+  }
+}
+
+async function runOpenssl(
+  args: string[],
+  files: Record<string, Buffer | string>,
+  opts: { env?: Record<string, string>; outputs?: string[] },
+): Promise<{ stdout: Buffer; outputs: Record<string, Buffer>; stderr: string }> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'kuvert-smime-'));
   try {
     for (const [name, content] of Object.entries(files)) await fs.writeFile(path.join(dir, name), content, { mode: 0o600 });
     const resolved = args.map((a) => a.replace(/\{([\w.-]+)\}/g, (_, n: string) => path.join(dir, n)));
     const { stdout, stderr, code } = await new Promise<{ stdout: Buffer; stderr: string; code: number | null }>((resolve, reject) => {
-      const p = spawn(config.smime.opensslBin, resolved, { env: { ...process.env, ...(opts.env ?? {}) } });
+      const p = spawn(config.smime.opensslBin, resolved, { env: { ...process.env, ...(opts.env ?? {}) }, timeout: RUN_TIMEOUT_MS });
       const out: Buffer[] = [];
       const err: Buffer[] = [];
       p.stdout.on('data', (d: Buffer) => out.push(d));
       p.stderr.on('data', (d: Buffer) => err.push(d));
-      p.on('error', reject);
+      // Startfehler (z. B. ENOENT) enthalten den Programmpfad – nicht an Benutzer weiterreichen
+      p.on('error', (e) => reject(new OpenSslError('OpenSSL konnte nicht ausgeführt werden', String(e?.message ?? e), null)));
       p.on('close', (c) => resolve({ stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString('utf8'), code: c }));
     });
     const outputs: Record<string, Buffer> = {};
@@ -54,7 +134,7 @@ export async function openssl(
         /* nicht erzeugt */
       }
     }
-    if (code !== 0) throw new OpenSslError(stderr.split('\n').find((l) => l.trim()) ?? `openssl Fehler (${code})`, stderr, code);
+    if (code !== 0) throw new OpenSslError(opensslReason(stderr) || `openssl Fehler (${code ?? 'abgebrochen'})`, stderr, code);
     return { stdout, outputs, stderr };
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
@@ -83,15 +163,46 @@ export function toPem(data: Buffer): string {
   return new X509Certificate(data).toString();
 }
 
+/** Plausible einzelne Adresse: kein Leerraum, keine Trenner, genau ein @ */
+const EMAIL_RE = /^[^\s@,;<>"()]+@[^\s@,;<>"()]+$/;
+
+/**
+ * rfc822Name-Einträge aus X509Certificate.subjectAltName. Node trennt Einträge mit „, “ und
+ * setzt Werte mit Sonderzeichen als JSON-String in Anführungszeichen (Komma als \u002c) –
+ * solche Werte werden dekodiert und wie alle anderen streng geprüft.
+ */
+export function sanEmails(san: string | undefined): string[] {
+  const out: string[] = [];
+  for (const part of (san ?? '').split(', ')) {
+    const m = part.match(/^email:(.+)$/i);
+    if (!m) continue;
+    let v = m[1]!;
+    if (v.startsWith('"')) {
+      try {
+        v = JSON.parse(v) as string;
+      } catch {
+        continue;
+      }
+    }
+    const addr = v.trim().toLowerCase();
+    if (EMAIL_RE.test(addr)) out.push(addr);
+  }
+  return out;
+}
+
 export function certDetails(pem: string): CertDetails {
   const x = new X509Certificate(pem);
-  const emails = new Set<string>();
-  for (const part of (x.subjectAltName ?? '').split(/,\s*/)) {
-    const m = part.match(/^email:(.+)$/i);
-    if (m) emails.add(m[1]!.trim().toLowerCase());
+  const emails = new Set<string>(sanEmails(x.subjectAltName));
+  // Nur ohne SAN-Adressen auf das Subject-Attribut emailAddress zurückgreifen – und zwar
+  // auf das echte Attribut (strukturiert gelesen), nicht auf Text wie „CN=Mallory emailAddress=…“
+  if (!emails.size) {
+    const subj = x.toLegacyObject().subject as Record<string, string | string[] | undefined> | undefined;
+    const raw = subj?.emailAddress;
+    for (const v of Array.isArray(raw) ? raw : raw ? [raw] : []) {
+      const addr = v.trim().toLowerCase();
+      if (EMAIL_RE.test(addr)) emails.add(addr);
+    }
   }
-  const subjMail = x.subject.match(/emailAddress=([^\n,]+)/i);
-  if (subjMail) emails.add(subjMail[1]!.trim().toLowerCase());
   return {
     subject: x.subject.replace(/\n/g, ', '),
     issuer: x.issuer.replace(/\n/g, ', '),
@@ -101,6 +212,18 @@ export function certDetails(pem: string): CertDetails {
     emails: [...emails],
     pem: x.toString(),
   };
+}
+
+/** Fehler beim Zertifikatsimport, dessen Text für Benutzer bestimmt ist (ohne Pfade/Interna) */
+export class CertImportError extends Error {}
+
+/** Gehört der private Schlüssel zum Zertifikat? (Vergleich der öffentlichen Schlüssel) */
+export function keyMatchesCert(certPem: string, key: crypto.KeyObject): boolean {
+  try {
+    return new X509Certificate(certPem).checkPrivateKey(key);
+  } catch {
+    return false;
+  }
 }
 
 /** Liest eine PKCS#12-Datei (.p12/.pfx) → Zertifikat, Schlüssel, Kette. */
@@ -119,16 +242,21 @@ export async function readPkcs12(p12: Buffer, password: string): Promise<{ certP
     try {
       keyPem = await run(['-nocerts', '-nodes'], true);
     } catch {
-      throw new Error(`PKCS#12 konnte nicht gelesen werden (Passwort falsch?): ${(err as Error).message}`);
+      const reason = err instanceof OpenSslError && err.message ? `: ${err.message}` : '';
+      throw new CertImportError(`PKCS#12 konnte nicht gelesen werden (Passwort falsch?)${reason}`);
     }
   }
   const certPem = splitPem(await run(['-nokeys', '-clcerts'], legacy))[0];
   const chainPem = splitPem(await run(['-nokeys', '-cacerts'], legacy)).join('\n');
   const key = keyPem.match(/-----BEGIN (?:RSA |EC )?PRIVATE KEY-----[\s\S]+?-----END (?:RSA |EC )?PRIVATE KEY-----/)?.[0];
-  if (!certPem || !key) throw new Error('Die Datei enthält kein Zertifikat mit privatem Schlüssel');
+  if (!certPem || !key) throw new CertImportError('Die Datei enthält kein Zertifikat mit privatem Schlüssel');
   // Plausibilität: Schlüssel passt zum Zertifikat
-  const pub = crypto.createPublicKey(certPem).export({ type: 'spki', format: 'der' });
-  const fromKey = crypto.createPublicKey(crypto.createPrivateKey(key)).export({ type: 'spki', format: 'der' });
-  if (!Buffer.from(pub).equals(Buffer.from(fromKey))) throw new Error('Privater Schlüssel passt nicht zum Zertifikat');
+  let keyObj: crypto.KeyObject;
+  try {
+    keyObj = crypto.createPrivateKey(key);
+  } catch {
+    throw new CertImportError('Der private Schlüssel in der Datei ist ungültig');
+  }
+  if (!keyMatchesCert(certPem, keyObj)) throw new CertImportError('Privater Schlüssel passt nicht zum Zertifikat');
   return { certPem, keyPem: key + '\n', chainPem: chainPem ? chainPem + '\n' : '' };
 }

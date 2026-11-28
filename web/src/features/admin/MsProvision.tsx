@@ -134,7 +134,7 @@ function MsProvisionDialog({
 
   const jobQuery = useQuery({
     queryKey: ['admin', 'ms-provision-job', jobId],
-    queryFn: () => api<MsProvisionStatus>(`/microsoft/provision/${jobId}`),
+    queryFn: () => api<MsProvisionStatus>(`/microsoft/provision/${encodeURIComponent(jobId ?? '')}`),
     enabled: !!jobId,
     initialData: initialJob && initialJob.id === jobId ? initialJob : undefined,
     refetchInterval: (q) => (isActive(q.state.data) ? 2000 : false),
@@ -152,7 +152,7 @@ function MsProvisionDialog({
   }, [job?.state, onDone]);
 
   const close = () => {
-    if (job?.state === 'waiting') void api(`/microsoft/provision/${job.id}`, { method: 'DELETE' }).catch(() => undefined);
+    if (job?.state === 'waiting') void api(`/microsoft/provision/${encodeURIComponent(job.id)}`, { method: 'DELETE' }).catch(() => undefined);
     onClose();
   };
   const restart = () => {

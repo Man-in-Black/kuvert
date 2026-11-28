@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Fingerprint, KeyRound, LockKeyhole, LogOut, Monitor, ShieldCheck, ShieldOff, Smartphone, Tablet, Terminal } from 'lucide-react';
@@ -6,7 +6,7 @@ import type { SessionInfo, TwoFactorStatus } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk, useAppInfo } from '@/lib/queries';
 import { cn } from '@/lib/utils';
-import { Badge, Button, Card, Field, Input, Modal, PageHeader, Skeleton, useConfirm } from '@/components/ui';
+import { Badge, Button, Card, Checkbox, Field, Input, Modal, PageHeader, Skeleton, useConfirm } from '@/components/ui';
 import { TwoFactorWizard, RecoveryCodes } from '@/pages/TwoFactorWizard';
 import { PasswordStrength } from '@/pages/PasswordStrength';
 import { CodeInput } from '@/pages/CodeInput';
@@ -50,6 +50,8 @@ function PasswordCard() {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [repeat, setRepeat] = useState('');
+  // API-Tokens mit widerrufen (Standard): wer Sitzung oder altes Passwort kannte, könnte sich per Token festgesetzt haben
+  const [revokeTokens, setRevokeTokens] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const qc = useQueryClient();
@@ -61,12 +63,17 @@ function PasswordCard() {
     if (next !== repeat) return setError('Die Passwörter stimmen nicht überein.');
     setBusy(true);
     try {
-      await api('/auth/password', { method: 'POST', body: { current, next } });
-      toast.success('Passwort geändert. Andere Sitzungen wurden abgemeldet.');
+      const res = await api<{ ok: boolean; tokensRevoked?: number }>('/auth/password', { method: 'POST', body: { current, next, revokeTokens } });
+      toast.success(
+        res.tokensRevoked
+          ? `Passwort geändert. Andere Sitzungen wurden abgemeldet, ${res.tokensRevoked === 1 ? 'ein API-Token wurde' : `${res.tokensRevoked} API-Tokens wurden`} widerrufen.`
+          : 'Passwort geändert. Andere Sitzungen wurden abgemeldet.',
+      );
       setCurrent('');
       setNext('');
       setRepeat('');
       qc.invalidateQueries({ queryKey: sessionsKey });
+      qc.invalidateQueries({ queryKey: ['profile', 'tokens'] });
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -87,6 +94,7 @@ function PasswordCard() {
         <Field label="Neues Passwort wiederholen">
           <Input type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} required autoComplete="new-password" />
         </Field>
+        <Checkbox checked={revokeTokens} onChange={setRevokeTokens} label="Auch alle API-Tokens widerrufen" />
         {error && <div className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">{error}</div>}
         <div>
           <Button type="submit" variant="primary" loading={busy}>
@@ -192,11 +200,14 @@ function TwoFactorCard() {
 
 function DisableDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
   const [password, setPassword] = useState('');
+  const [code, setCode] = useState('');
   const m = useMutation({
-    mutationFn: () => api('/auth/2fa/disable', { method: 'POST', body: { password } }),
+    // Passwort UND aktueller Code (bzw. Wiederherstellungscode) – der Server verlangt beides
+    mutationFn: () => api('/auth/2fa/disable', { method: 'POST', body: { password, code: code.trim() } }),
     onSuccess: () => {
       toast.success('Zwei-Faktor-Authentifizierung deaktiviert');
       setPassword('');
+      setCode('');
       onDone();
     },
     onError: (err) => toast.error(errorMessage(err)),
@@ -211,15 +222,28 @@ function DisableDialog({ open, onClose, onDone }: { open: boolean; onClose: () =
       footer={
         <>
           <Button onClick={onClose}>Abbrechen</Button>
-          <Button variant="danger" loading={m.isPending} disabled={!password} onClick={() => m.mutate()}>
+          <Button variant="danger" loading={m.isPending} disabled={!password || code.trim().length < 6} onClick={() => m.mutate()}>
             Deaktivieren
           </Button>
         </>
       }
     >
-      <Field label="Passwort zur Bestätigung">
-        <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus autoComplete="current-password" />
-      </Field>
+      <div className="space-y-4">
+        <Field label="Passwort zur Bestätigung">
+          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus autoComplete="current-password" />
+        </Field>
+        <Field label="Code aus der Authenticator-App" hint="Alternativ ein Wiederherstellungscode">
+          <Input
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            inputMode="text"
+            autoComplete="one-time-code"
+            className="font-mono"
+            maxLength={20}
+            placeholder="123456"
+          />
+        </Field>
+      </div>
     </Modal>
   );
 }
@@ -282,6 +306,24 @@ function DeviceIcon({ device }: { device: string }) {
   );
 }
 
+/** Inhalt des Bestätigungsdialogs „Alle anderen abmelden“ mit eigener Checkbox (der Dialog rendert die Nachricht einmalig) */
+function RevokeOthersPrompt({ count, onChange }: { count: number; onChange: (v: boolean) => void }) {
+  const [checked, setChecked] = useState(false);
+  return (
+    <div className="space-y-3">
+      <p>{count} andere Sitzung(en) abmelden?</p>
+      <Checkbox
+        checked={checked}
+        onChange={(v) => {
+          setChecked(v);
+          onChange(v);
+        }}
+        label="Auch alle API-Tokens widerrufen und Webhooks abschalten"
+      />
+    </div>
+  );
+}
+
 function SessionsCard() {
   const qc = useQueryClient();
   const { confirm, dialog } = useConfirm();
@@ -291,11 +333,25 @@ function SessionsCard() {
     onSuccess: () => qc.invalidateQueries({ queryKey: sessionsKey }),
     onError: (err) => toast.error(errorMessage(err)),
   });
+  // Option im Bestätigungsdialog: auch API-Tokens widerrufen und Webhooks abschalten (Standard aus)
+  const includeApiAccess = useRef(false);
   const revokeOthers = useMutation({
-    mutationFn: () => api('/profile/sessions/revoke-others', { method: 'POST' }),
-    onSuccess: () => {
-      toast.success('Alle anderen Sitzungen wurden abgemeldet');
+    mutationFn: (withApi: boolean) =>
+      api<{ ok: boolean; tokensRevoked?: number; webhooksDisabled?: number }>('/profile/sessions/revoke-others', {
+        method: 'POST',
+        body: { includeApiAccess: withApi },
+      }),
+    onSuccess: (r, withApi) => {
+      toast.success(
+        withApi
+          ? `Alle anderen Sitzungen wurden abgemeldet, ${r.tokensRevoked ?? 0} API-Token(s) widerrufen und ${r.webhooksDisabled ?? 0} Webhook(s) abgeschaltet`
+          : 'Alle anderen Sitzungen wurden abgemeldet',
+      );
       qc.invalidateQueries({ queryKey: sessionsKey });
+      if (withApi) {
+        qc.invalidateQueries({ queryKey: ['profile', 'tokens'] });
+        qc.invalidateQueries({ queryKey: ['profile', 'webhooks'] });
+      }
     },
     onError: (err) => toast.error(errorMessage(err)),
   });
@@ -313,7 +369,9 @@ function SessionsCard() {
             icon={<LogOut className="h-3.5 w-3.5" />}
             loading={revokeOthers.isPending}
             onClick={async () => {
-              if (await confirm(`${others} andere Sitzung(en) abmelden?`)) revokeOthers.mutate();
+              includeApiAccess.current = false;
+              const ok = await confirm(<RevokeOthersPrompt count={others} onChange={(v) => (includeApiAccess.current = v)} />);
+              if (ok) revokeOthers.mutate(includeApiAccess.current);
             }}
           >
             Alle anderen abmelden

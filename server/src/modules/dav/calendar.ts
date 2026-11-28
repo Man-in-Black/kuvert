@@ -14,6 +14,7 @@ import {
   buildNewEvent,
   buildNewTodo,
   excludeOccurrence,
+  newParseBudget,
   parseEvents,
   parseMasterEvent,
   parseTodos,
@@ -21,7 +22,7 @@ import {
   updateEventIcs,
   updateTodoIcs,
 } from './ical.js';
-import { DavSession, ensureOk, mapDavError } from './session.js';
+import { DavSession, ensureOk, fetchObjectsChunked, mapDavError, objectUrlsOf } from './session.js';
 
 const CAL_TTL = 5 * 60_000;
 const objectFilter = (u: string) => !!u && !u.endsWith('/');
@@ -34,6 +35,26 @@ const VTODO_FILTER = [
     },
   },
 ];
+
+type DavFilters = Parameters<DAVClient['calendarQuery']>[0]['filters'];
+
+/** CalDAV-Datumsformat (UTC, ohne Trennzeichen) */
+const davTime = (iso: string) => `${new Date(iso).toISOString().slice(0, 19).replace(/[-:.]/g, '')}Z`;
+
+/** Filter für Termine in einem Zeitraum (wie tsdav fetchCalendarObjects mit timeRange) */
+function eventFilter(range: { start: string; end: string }): DavFilters {
+  return [
+    {
+      'comp-filter': {
+        _attributes: { name: 'VCALENDAR' },
+        'comp-filter': {
+          _attributes: { name: 'VEVENT' },
+          'time-range': { _attributes: { start: davTime(range.start), end: davTime(range.end) } },
+        },
+      },
+    },
+  ];
+}
 
 function colorOf(c: DAVCalendar): string | undefined {
   const raw = c.calendarColor as unknown;
@@ -87,13 +108,39 @@ export class DavCalendarProvider implements CalendarProvider, TasksProvider {
     return list;
   }
 
+  /** IDs aus Anfragen sind URLs → nur Adressen dieses Kontos zulassen */
+  private col(id: string): Promise<string> {
+    return this.session.assertCollection('caldav', id);
+  }
+
+  private obj(collection: string, url: string): Promise<string> {
+    return this.session.assertObject('caldav', collection, url);
+  }
+
   private async getObject(collection: string, url: string): Promise<{ url: string; etag?: string; data: string }> {
+    await this.obj(collection, url);
     const objs = await this.call((c) =>
       c.fetchCalendarObjects({ calendar: { url: collection }, objectUrls: [url], urlFilter: () => true }),
     );
     const obj = objs.find((o) => o.data);
     if (!obj) throw new NotFoundError('Kalenderobjekt');
     return { url: obj.url, etag: obj.etag, data: String(obj.data) };
+  }
+
+  /**
+   * Objekte einer Sammlung zu einem Filter: erst nur die URLs (REPORT mit getetag, klein), dann die Inhalte in
+   * Teilen – eine einzige Sammelantwort überschritt bei großen Kalendern die Größengrenze für DAV-Antworten.
+   */
+  private queryObjects(collection: string, filters: DavFilters, what: string): Promise<{ url: string; etag?: string; data?: unknown }[]> {
+    return this.call(async (c) => {
+      const refs = await c.calendarQuery({ url: collection, props: { 'd:getetag': {} }, filters, depth: '1' });
+      const urls = objectUrlsOf(refs, collection, objectFilter);
+      return fetchObjectsChunked(
+        urls,
+        (chunk) => c.fetchCalendarObjects({ calendar: { url: collection }, objectUrls: chunk, urlFilter: () => true }),
+        what,
+      );
+    });
   }
 
   private splitId(eventId: string): { url: string; rid?: string } {
@@ -117,14 +164,15 @@ export class DavCalendarProvider implements CalendarProvider, TasksProvider {
   }
 
   async listEvents(calendarId: string, range: { start: string; end: string }): Promise<CalendarEvent[]> {
-    const objs = await this.call((c) =>
-      c.fetchCalendarObjects({ calendar: { url: calendarId }, timeRange: { start: range.start, end: range.end }, urlFilter: objectFilter }),
-    );
+    await this.col(calendarId);
+    const objs = await this.queryObjects(calendarId, eventFilter(range), 'Der Kalender');
     const r = { start: new Date(range.start), end: new Date(range.end) };
     const own = this.ownEmails();
+    // Ein Zeitbudget für alle Objekte: viele (teure) Serien blockieren den Server nur begrenzt
+    const budget = newParseBudget();
     return objs.flatMap((o) =>
       o.data
-        ? parseEvents(String(o.data), { accountId: this.accountId, calendarId, url: o.url, etag: o.etag, ownEmails: own }, r)
+        ? parseEvents(String(o.data), { accountId: this.accountId, calendarId, url: o.url, etag: o.etag, ownEmails: own, budget }, r)
         : [],
     );
   }
@@ -156,6 +204,7 @@ export class DavCalendarProvider implements CalendarProvider, TasksProvider {
   }
 
   async createEvent(calendarId: string, input: EventInput): Promise<CalendarEvent> {
+    await this.col(calendarId);
     const { uid, ics } = buildNewEvent(input, { organizerEmail: this.ownEmails()[0] });
     const filename = safeFilename(uid);
     await this.call(async (c) => ensureOk(await c.createCalendarObject({ calendar: { url: calendarId }, filename, iCalString: ics }), 'Termin anlegen'));
@@ -188,6 +237,7 @@ export class DavCalendarProvider implements CalendarProvider, TasksProvider {
       );
       return;
     }
+    await this.obj(calendarId, url);
     await this.call(async (c) => ensureOk(await c.deleteCalendarObject({ calendarObject: { url } }), 'Termin löschen'));
   }
 
@@ -207,7 +257,8 @@ export class DavCalendarProvider implements CalendarProvider, TasksProvider {
   }
 
   async listTasks(listId: string, opts: { showCompleted?: boolean }): Promise<Task[]> {
-    const objs = await this.call((c) => c.fetchCalendarObjects({ calendar: { url: listId }, filters: VTODO_FILTER, urlFilter: objectFilter }));
+    await this.col(listId);
+    const objs = await this.queryObjects(listId, VTODO_FILTER, 'Die Aufgabenliste');
     const tasks = objs.flatMap((o) => (o.data ? parseTodos(String(o.data), { accountId: this.accountId, listId, url: o.url, etag: o.etag }) : []));
     return tasks
       .filter((t) => opts.showCompleted || !t.completed)
@@ -233,6 +284,7 @@ export class DavCalendarProvider implements CalendarProvider, TasksProvider {
   }
 
   async createTask(listId: string, input: TaskInput): Promise<Task> {
+    await this.col(listId);
     const { uid, ics } = buildNewTodo(input);
     const filename = safeFilename(uid);
     await this.call(async (c) => ensureOk(await c.createCalendarObject({ calendar: { url: listId }, filename, iCalString: ics }), 'Aufgabe anlegen'));
@@ -246,7 +298,8 @@ export class DavCalendarProvider implements CalendarProvider, TasksProvider {
     return this.reloadTask(listId, obj.url, updated);
   }
 
-  async deleteTask(_listId: string, taskId: string): Promise<void> {
+  async deleteTask(listId: string, taskId: string): Promise<void> {
+    await this.obj(listId, taskId);
     await this.call(async (c) => ensureOk(await c.deleteCalendarObject({ calendarObject: { url: taskId } }), 'Aufgabe löschen'));
   }
 

@@ -183,40 +183,119 @@ function decodeEntities(s: string): string {
   });
 }
 
-const attr = (tag: string, name: string) => new RegExp(`\\s${name}\\s*=\\s*"([^"]*)"`, 'i').exec(tag)?.[1] ?? new RegExp(`\\s${name}\\s*=\\s*'([^']*)'`, 'i').exec(tag)?.[1];
+/**
+ * Attributwert aus einem Tag (erste Fundstelle, "…" oder '…'). Ohne Regex über den Wert: /"([^"]*)"/ sucht bei
+ * vielen öffnenden Anführungszeichen ohne schließendes je Fundstelle bis zum Ende (quadratisch).
+ */
+const attr = (tag: string, name: string) => {
+  const m = new RegExp(`\\s${name}\\s*=\\s*(["'])`, 'i').exec(tag);
+  if (!m) return undefined;
+  const start = m.index + m[0].length;
+  const end = tag.indexOf(m[1]!, start);
+  return end < 0 ? undefined : tag.slice(start, end);
+};
+
+/** Obergrenze für Teams-HTML (Teams selbst erlaubt ≈ 28 KB je Nachricht) */
+const TEAMS_HTML_MAX = 64 * 1024;
+
+const isWordChar = (c: number) => (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
+
+/**
+ * Ersetzt <name …>inhalt</name>-Blöcke in LINEARER Zeit – gleiche Bedeutung wie /<(name)\b([^>]*)>([\s\S]*?)<\/\1>/gi
+ * (Inhalt bis zur ersten passenden schließenden Fundstelle). Der Regex sucht bei vielen öffnenden Tags ohne
+ * schließendes je Fundstelle bis zum Ende (quadratisch, Fremddaten). Hier wird die nächste Fundstelle je Name
+ * zwischengespeichert; ein Name ohne weiteres schließendes Tag wird nicht mehr gesucht.
+ */
+function replaceBlocks(s: string, names: string[], fn: (name: string, attrs: string, inner: string) => string): string {
+  const lower = s.replace(/[A-Z]+/g, (m) => m.toLowerCase()); // gleiche Länge wie s (anders als toLowerCase)
+  const nextOpen = new Map<string, number>(names.map((n) => [n, -2])); // -2 = noch nicht gesucht, -1 = keins mehr
+  const findOpen = (name: string, from: number) => {
+    for (let i = lower.indexOf(`<${name}`, from); i >= 0; i = lower.indexOf(`<${name}`, i + 1)) {
+      if (!isWordChar(lower.charCodeAt(i + name.length + 1))) return i;
+    }
+    return -1;
+  };
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    let start = -1;
+    let name = '';
+    for (const n of names) {
+      let i = nextOpen.get(n)!;
+      if (i === -1) continue;
+      if (i < pos) {
+        i = findOpen(n, pos);
+        nextOpen.set(n, i);
+        if (i < 0) continue;
+      }
+      if (start < 0 || i < start) {
+        start = i;
+        name = n;
+      }
+    }
+    if (start < 0) break;
+    const gt = lower.indexOf('>', start);
+    if (gt < 0) break; // kein Tag-Ende mehr → auch kein weiterer Block
+    const close = lower.indexOf(`</${name}>`, gt + 1);
+    if (close < 0) {
+      // Kein schließendes Tag mehr → dieser Name kann nirgends mehr passen; Tag als Text stehen lassen
+      nextOpen.set(name, -1);
+      continue;
+    }
+    out += s.slice(pos, start) + fn(name, s.slice(start + name.length + 1, gt), s.slice(gt + 1, close));
+    pos = close + name.length + 3;
+  }
+  return out + s.slice(pos);
+}
+
+/** Leerraum am Zeilenende entfernen – linear (/[ \t\u00a0]+\n/ ist bei langen Leerzeichenfolgen quadratisch) */
+function trimLineEnds(s: string): string {
+  return s
+    .split('\n')
+    .map((l) => {
+      let e = l.length;
+      while (e > 0 && (l[e - 1] === ' ' || l[e - 1] === '\t' || l[e - 1] === '\u00a0')) e--;
+      return l.slice(0, e);
+    })
+    .join('\n');
+}
+
+/** Tags entfernen; [^<>] statt [^>], damit „<“ ohne „>“ nicht je Fundstelle bis zum Ende sucht (quadratisch) */
+const stripTags = (s: string) => s.replace(/<[^<>]+>/g, '');
 
 /** Teams-HTML → Chat-Markdown (Erwähnungen, Formatierung, Links, Emojis) */
 export function teamsHtmlToMarkdown(html: string): string {
-  let s = html
-    .replace(/\r/g, '')
-    .replace(/<attachment[^>]*>[\s\S]*?<\/attachment>/gi, '')
-    .replace(/<(emoji|img)\b[^>]*>(?:<\/emoji>)?/gi, (tag) => {
-      const alt = attr(tag, 'alt');
-      return /emoji/i.test(tag) && alt ? alt : '';
-    })
-    .replace(/<at\b[^>]*>([\s\S]*?)<\/at>/gi, (_, name: string) => `@${name.replace(/<[^>]+>/g, '')}`)
-    .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_, code: string) => `\n\`\`\`\n${code.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')}\n\`\`\`\n`)
-    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, code: string) => `\`${code.replace(/<[^>]+>/g, '')}\``)
-    .replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_, attrs: string, text: string) => {
-      const href = attr(` ${attrs}`, 'href');
-      const label = text.replace(/<[^>]+>/g, '').trim();
-      if (!href || !/^https?:/i.test(decodeEntities(href))) return label;
-      const url = decodeEntities(href);
-      return !label || decodeEntities(label) === url ? url : `[${label}](${url})`;
-    })
-    .replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, __, t: string) => (t.trim() ? `**${t}**` : t))
-    .replace(/<(em|i)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, __, t: string) => (t.trim() ? `_${t}_` : t))
-    .replace(/<(s|strike|del)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, __, t: string) => (t.trim() ? `~~${t}~~` : t))
-    .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, t: string) => {
-      const inner = t.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div)>/gi, '\n').replace(/<[^>]+>/g, '').trim();
-      return `\n${inner.split('\n').map((l) => `> ${l}`).join('\n')}\n`;
-    })
-    .replace(/<li\b[^>]*>/gi, '\n- ')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|ul|ol|h\d|tr)>/gi, '\n')
-    .replace(/<[^>]+>/g, '');
-  s = decodeEntities(s)
-    .replace(/[ \t ]+\n/g, '\n')
+  // Alle Schritte laufen linear; die Obergrenze sichert zusätzlich gegen übergroße Fremddaten ab
+  let s = (html.length > TEAMS_HTML_MAX ? html.slice(0, TEAMS_HTML_MAX) : html).replace(/\r/g, '');
+  s = replaceBlocks(s, ['attachment'], () => '');
+  s = s.replace(/<(emoji|img)\b[^<>]*>(?:<\/emoji>)?/gi, (tag) => {
+    const alt = attr(tag, 'alt');
+    return /emoji/i.test(tag) && alt ? alt : '';
+  });
+  s = replaceBlocks(s, ['at'], (_, __, name) => `@${stripTags(name)}`);
+  s = replaceBlocks(s, ['pre'], (_, __, code) => `\n\`\`\`\n${stripTags(code.replace(/<br\s*\/?>/gi, '\n'))}\n\`\`\`\n`);
+  s = replaceBlocks(s, ['code'], (_, __, code) => `\`${stripTags(code)}\``);
+  s = replaceBlocks(s, ['a'], (_, attrs, text) => {
+    const href = attr(` ${attrs}`, 'href');
+    const label = stripTags(text).trim();
+    if (!href || !/^https?:/i.test(decodeEntities(href))) return label;
+    const url = decodeEntities(href);
+    return !label || decodeEntities(label) === url ? url : `[${label}](${url})`;
+  });
+  s = replaceBlocks(s, ['strong', 'b'], (_, __, t) => (t.trim() ? `**${t}**` : t));
+  s = replaceBlocks(s, ['em', 'i'], (_, __, t) => (t.trim() ? `_${t}_` : t));
+  s = replaceBlocks(s, ['s', 'strike', 'del'], (_, __, t) => (t.trim() ? `~~${t}~~` : t));
+  s = replaceBlocks(s, ['blockquote'], (_, __, t) => {
+    const inner = stripTags(t.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div)>/gi, '\n')).trim();
+    return `\n${inner.split('\n').map((l) => `> ${l}`).join('\n')}\n`;
+  });
+  s = stripTags(
+    s
+      .replace(/<li\b[^<>]*>/gi, '\n- ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|ul|ol|h\d|tr)>/gi, '\n'),
+  );
+  s = trimLineEnds(decodeEntities(s))
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return s;
@@ -462,7 +541,7 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
     let extra = '';
     if (!deleted && !system) {
       // Eingebettete Bilder (hostedContents) und GIFs aus der Teams-GIF-Auswahl (Giphy)
-      for (const tag of html.match(/<img\b[^>]*>/gi) ?? []) {
+      for (const tag of html.match(/<img\b[^<>]*>/gi) ?? []) {
         const src = decodeEntities(attr(tag, 'src') ?? '');
         if (/^https:\/\/graph\.microsoft\.com\/[^\s]*hostedContents\//i.test(src)) {
           const n = attachments.length + 1;

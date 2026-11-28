@@ -3,14 +3,16 @@
  * lokales LLM (Ollama) oder eine OpenAI-kompatible API. Alles bleibt auf eigener
  * Infrastruktur – es werden keine Mails an Dritte geschickt.
  */
-import type { FastifyBaseLogger } from 'fastify';
+import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AiChatEvent, AiChatRequest, AiRequest, AiStatus } from '@kuvert/shared';
 import { config } from '../../config.js';
+import { byNet } from '../../core/ip.js';
 import { defineModule } from '../../core/module.js';
 import { users } from '../../core/users.js';
 import { parse } from '../../routes/util.js';
-import { AppError, NotFoundError } from '../../core/errors.js';
+import { isAdminReq } from '../../routes/admin.js';
+import { AppError, NotFoundError, publicErrorMessage } from '../../core/errors.js';
 import { getBackend } from './backends.js';
 import { buildMessages, createFenceFilter } from './prompts.js';
 import { buildChatSystem, formatSources, planSearch, searchMailbox, trimHistory } from './chat.js';
@@ -76,6 +78,14 @@ const storedChatSchema = z.object({
 
 const CHAT_ID = /^[A-Za-z0-9_-]{8,64}$/;
 
+/**
+ * KI-Aufrufe binden das (gemeinsame) Modell für Sekunden bis Minuten: höchstens 30 je Minute und Benutzer.
+ * Je Benutzer statt je Netz – die Authentifizierung (globaler onRequest-Hook) läuft vor dem Rate-Limit-Hook der Route.
+ */
+const aiRateLimit = (name: string) => ({
+  rateLimit: { max: 30, timeWindow: '1 minute', keyGenerator: (req: FastifyRequest) => (req.user?.id ? `ai-${name}:${req.user.id}` : byNet(req)) },
+});
+
 /** Gespeicherte Chats nach der Aufbewahrungsfrist des jeweiligen Benutzers löschen */
 function pruneChats(log: FastifyBaseLogger) {
   try {
@@ -114,18 +124,22 @@ export default defineModule({
   },
 
   routes(app, ctx) {
-    app.get('/status', async (): Promise<AiStatus> => {
-      if (!config.ai.enabled) return { enabled: false, reachable: false, baseUrl: config.ai.baseUrl, model: config.ai.model, models: [] };
+    app.get('/status', async (req): Promise<AiStatus> => {
+      // Interne Adresse des KI-Servers und rohe Fehlermeldungen (Hostnamen, IPs, Ports) nur für Admins
+      const admin = isAdminReq(req);
+      const baseUrl = admin ? config.ai.baseUrl : undefined;
+      if (!config.ai.enabled) return { enabled: false, reachable: false, baseUrl, model: config.ai.model, models: [] };
       try {
         const details = await getBackend().listModels();
-        return { enabled: true, reachable: true, baseUrl: config.ai.baseUrl, model: config.ai.model, models: details.map((m) => m.name), modelDetails: details };
+        return { enabled: true, reachable: true, baseUrl, model: config.ai.model, models: details.map((m) => m.name), modelDetails: details };
       } catch (err) {
-        return { enabled: true, reachable: false, baseUrl: config.ai.baseUrl, model: config.ai.model, models: [], error: (err as Error).message };
+        const error = admin ? (err as Error).message : 'Der KI-Server ist derzeit nicht erreichbar';
+        return { enabled: true, reachable: false, baseUrl, model: config.ai.model, models: [], error };
       }
     });
 
     /** Führt eine KI-Aktion aus und streamt das Ergebnis als text/plain */
-    app.post('/run', async (req, reply) => {
+    app.post('/run', { config: aiRateLimit('run') }, async (req, reply) => {
       requireEnabled();
       const body = parse(requestSchema, req.body) as AiRequest;
       const settings = users.getSettings(req.user.id);
@@ -208,7 +222,7 @@ export default defineModule({
      * KI-Chat: freie Fragen (global, zu einer Mail oder zu einem Verlauf), optional mit
      * Postfach-Suche. Antwort als NDJSON-Stream (AiChatEvent je Zeile).
      */
-    app.post('/chat', async (req, reply) => {
+    app.post('/chat', { config: aiRateLimit('chat') }, async (req, reply) => {
       requireEnabled();
       const body = parse(chatSchema, req.body) as AiChatRequest;
       const settings = users.getSettings(req.user.id);
@@ -265,7 +279,7 @@ export default defineModule({
       } catch (err) {
         if (!controller.signal.aborted) {
           req.log.warn({ err }, 'KI-Chat fehlgeschlagen');
-          send({ t: 'error', message: (err as Error).message });
+          send({ t: 'error', message: publicErrorMessage((err as Error).message) });
         }
       } finally {
         res.end();

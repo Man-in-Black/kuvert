@@ -4,6 +4,7 @@ import { Search } from 'lucide-react';
 import type { SettingsSection } from '@/modules/types';
 import { cn } from '@/lib/utils';
 import { EmptyState } from '@/components/ui';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 
 /**
  * Zweispaltiges Layout für Einstellungen und Admin-Bereich:
@@ -82,7 +83,15 @@ export function SectionLayout({
           <Routes>
             <Route index element={<Navigate to={sorted[0]?.id ?? '.'} replace />} />
             {sorted.map((s) => (
-              <Route key={s.id} path={`${s.id}/*`} element={<s.component />} />
+              <Route
+                key={s.id}
+                path={`${s.id}/*`}
+                element={
+                  <ErrorBoundary key={s.id} label={s.label}>
+                    <s.component />
+                  </ErrorBoundary>
+                }
+              />
             ))}
             <Route path="*" element={<EmptyState title="Abschnitt nicht gefunden" />} />
           </Routes>

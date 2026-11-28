@@ -4,20 +4,40 @@
  * Lässt sich verkleinern – der Anruf läuft dann in einer kleinen Karte weiter (anfangs unten rechts,
  * per Ziehen verschiebbar), während man Kuvert normal benutzt.
  */
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
+import {
+  AudioTrack,
   CarouselLayout,
+  ConnectionQualityIndicator,
   ConnectionStateToast,
+  FocusToggle,
   GridLayout,
   LayoutContextProvider,
   LiveKitRoom,
+  LockLockedIcon,
   MediaDeviceMenu,
+  ParticipantPlaceholder,
   ParticipantTile,
   RoomAudioRenderer,
+  ScreenShareIcon,
   StartAudio,
+  TrackMutedIndicator,
   TrackToggle,
+  VideoTrack,
   isTrackReference,
   useConnectionState,
+  useEnsureTrackRef,
+  useIsEncrypted,
   useLocalParticipant,
   useParticipants,
   useRoomContext,
@@ -35,10 +55,14 @@ import { WhiteboardSync } from './whiteboard-sync';
 import { ChatSync } from './chat-sync';
 import { CallChatPanel } from './CallChat';
 import { lobbyWaiting, PeoplePanel, useMeetCallState } from './People';
+import { GUEST_PREFIX, ParticipantLabel } from './names';
 
 const Whiteboard = lazy(() => import('./Whiteboard'));
 
 /** Zugriff auf Mikrofon/Kamera möglich? (nur in sicheren Kontexten: HTTPS bzw. localhost) */
+/** Auf einer HTTPS-Seite immer wss (ws:// blockiert der Browser als Mixed Content) */
+const signalUrl = (url: string) => (typeof location !== 'undefined' && location.protocol === 'https:' ? url.replace(/^ws:\/\//i, 'wss://') : url);
+
 const canCapture = () => typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
 
 /** Fehler beim Starten von Mikrofon/Kamera (getUserMedia) – kein Grund, den Anruf zu verlassen */
@@ -214,7 +238,7 @@ export default function CallRoom({ call, title }: { call: ActiveCall; title: str
   return (
     <LiveKitRoom
       room={room}
-      serverUrl={call.url}
+      serverUrl={signalUrl(call.url)}
       token={call.token}
       connect
       audio={canCapture()}
@@ -304,7 +328,7 @@ function CallContent({ call, title, onMiniMove }: { call: ActiveCall; title: str
   useEffect(() => {
     if (state === ConnectionState.Connected) chat.requestHistory();
   }, [state, chat]);
-  const chatAvailable = !call.conversationId || call.guest || participants.some((p) => p.identity.startsWith('guest:'));
+  const chatAvailable = !call.conversationId || call.guest || participants.some((p) => p.identity.startsWith(GUEST_PREFIX));
   const [unread, setUnread] = useState(0);
   useEffect(() => {
     if (call.chat) setUnread(0);
@@ -370,7 +394,7 @@ function CallContent({ call, title, onMiniMove }: { call: ActiveCall; title: str
     return (
       <div className="relative flex h-full flex-col" onPointerDown={(e) => startMiniDrag(e, onMiniMove)}>
         <div className="relative min-h-0 flex-1">
-          {remote ? <ParticipantTile trackRef={remote} className="h-full w-full" /> : <div className="h-full w-full" />}
+          {remote ? <Tile trackRef={remote} className="h-full w-full" /> : <div className="h-full w-full" />}
           <button
             type="button"
             onClick={() => callState.patch({ minimized: false })}
@@ -410,7 +434,7 @@ function CallContent({ call, title, onMiniMove }: { call: ActiveCall; title: str
         </div>
         <div className="h-28 shrink-0 xl:h-auto xl:w-56">
           <CarouselLayout tracks={strip} className="lk-carousel h-full">
-            <ParticipantTile />
+            <Tile />
           </CarouselLayout>
         </div>
       </div>
@@ -419,12 +443,12 @@ function CallContent({ call, title, onMiniMove }: { call: ActiveCall; title: str
     stage = (
       <div className="flex h-full min-h-0 flex-col gap-2 md:flex-row">
         <div className="min-h-0 min-w-0 flex-1">
-          <ParticipantTile trackRef={screens[0]} className="h-full w-full" />
+          <Tile trackRef={screens[0]} className="h-full w-full" />
         </div>
         {strip.length > 0 && (
           <div className="h-28 shrink-0 md:h-auto md:w-56">
             <CarouselLayout tracks={strip} className="lk-carousel h-full">
-              <ParticipantTile />
+              <Tile />
             </CarouselLayout>
           </div>
         )}
@@ -433,7 +457,7 @@ function CallContent({ call, title, onMiniMove }: { call: ActiveCall; title: str
   } else {
     stage = (
       <GridLayout tracks={cameras} className="h-full">
-        <ParticipantTile />
+        <Tile />
       </GridLayout>
     );
   }
@@ -548,6 +572,55 @@ function CallContent({ call, title, onMiniMove }: { call: ActiveCall; title: str
 }
 
 /* ───────────────────────────── Bausteine ───────────────────────────── */
+
+/**
+ * Kachel wie LiveKits ParticipantTile (gleicher Aufbau und dieselben CSS-Klassen), aber mit eigenem
+ * Namensfeld: Gäste und Gastkonten tragen das Abzeichen „Gast“ vor dem Namen (siehe names.tsx).
+ */
+function Tile(props: Omit<ComponentProps<typeof ParticipantTile>, 'children'>) {
+  return (
+    <ParticipantTile {...props}>
+      <TileBody />
+    </ParticipantTile>
+  );
+}
+
+function TileBody() {
+  const trackRef = useEnsureTrackRef();
+  const encrypted = useIsEncrypted(trackRef.participant);
+  const camera = trackRef.source === Track.Source.Camera;
+  return (
+    <>
+      {isTrackReference(trackRef) &&
+        (trackRef.publication.kind === 'video' || camera || trackRef.source === Track.Source.ScreenShare ? (
+          <VideoTrack trackRef={trackRef} />
+        ) : (
+          <AudioTrack trackRef={trackRef} />
+        ))}
+      <div className="lk-participant-placeholder">
+        <ParticipantPlaceholder />
+      </div>
+      <div className="lk-participant-metadata">
+        <div className="lk-participant-metadata-item min-w-0">
+          {camera ? (
+            <>
+              {encrypted && <LockLockedIcon style={{ marginRight: '0.25rem' }} />}
+              <TrackMutedIndicator trackRef={{ participant: trackRef.participant, source: Track.Source.Microphone }} show="muted" />
+              <ParticipantLabel participant={trackRef.participant} />
+            </>
+          ) : (
+            <>
+              <ScreenShareIcon style={{ marginRight: '0.25rem' }} />
+              <ParticipantLabel participant={trackRef.participant} suffix=" – Bildschirm" />
+            </>
+          )}
+        </div>
+        <ConnectionQualityIndicator className="lk-participant-metadata-item" />
+      </div>
+      <FocusToggle trackRef={trackRef} />
+    </>
+  );
+}
 
 const toggleClass =
   'flex h-11 w-11 items-center justify-center rounded-full transition-colors data-[lk-enabled=true]:bg-white/10 data-[lk-enabled=true]:hover:bg-white/20 data-[lk-enabled=false]:bg-danger data-[lk-enabled=false]:hover:brightness-110';

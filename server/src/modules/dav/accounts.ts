@@ -1,15 +1,15 @@
 /**
  * Kontotypen des DAV-Moduls: CalDAV/CardDAV (generisch), Nextcloud und WebDAV-Speicher.
  */
-import { createClient } from 'webdav';
 import type { Capability, FieldDef } from '@kuvert/shared';
 import { AppError, AuthError, BadRequestError } from '../../core/errors.js';
 import type { AccountContext, AccountRecord, AccountSetupResult, AccountTypeDefinition } from '../../core/module.js';
 import type { ProviderSet } from '../../core/providers.js';
+import { assertUrlAllowed } from '../../core/safe-fetch.js';
 import { DavCalendarProvider } from './calendar.js';
 import { DavContactsProvider } from './contacts.js';
 import { DavSession, mapDavError } from './session.js';
-import { WebDavStorage, nextcloudUserInfo } from './storage.js';
+import { WebDavStorage, blockedTarget, nextcloudUserInfo, safeWebdavClient } from './storage.js';
 
 /* ───────────────────────────── Hilfen ───────────────────────────── */
 
@@ -22,7 +22,7 @@ function normalizeUrl(v: unknown, label = 'Server-URL'): string {
   if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
   try {
     const u = new URL(s);
-    return u.toString().replace(/\/+$/, '');
+    return u.toString().replace(/(?<!\/)\/+$/, '');
   } catch {
     throw new BadRequestError(`${label} ist ungültig`);
   }
@@ -49,6 +49,8 @@ function ownEmails(acc: AccountRecord): string[] {
 }
 
 function setupError(err: unknown, what: string): never {
+  const blocked = blockedTarget(err);
+  if (blocked) throw blocked;
   const mapped = err instanceof AppError ? err : mapDavError(err, what);
   if (mapped instanceof AuthError) throw new BadRequestError(`${what}: Anmeldung fehlgeschlagen – bitte Benutzername und Passwort prüfen`);
   throw new BadRequestError(mapped.message);
@@ -75,6 +77,7 @@ async function setupCaldav(values: Record<string, unknown>): Promise<AccountSetu
   let enableCalendar = bool(values.enableCalendar, true);
   let enableContacts = bool(values.enableContacts, true);
   if (!enableCalendar && !enableContacts) throw new BadRequestError('Bitte mindestens Kalender oder Kontakte aktivieren');
+  await assertUrlAllowed(serverUrl);
 
   const session = new DavSession(() => ({ serverUrl, username, password }));
   const errors: string[] = [];
@@ -86,7 +89,7 @@ async function setupCaldav(values: Record<string, unknown>): Promise<AccountSetu
       anyOk = true;
     } catch (err) {
       const mapped = mapDavError(err, 'CalDAV');
-      if (mapped instanceof AuthError) setupError(mapped, 'CalDAV');
+      if (mapped instanceof AuthError || blockedTarget(err)) setupError(err, 'CalDAV');
       errors.push(`Kalender: ${mapped.message}`);
       enableCalendar = false;
     }
@@ -98,7 +101,7 @@ async function setupCaldav(values: Record<string, unknown>): Promise<AccountSetu
       anyOk = true;
     } catch (err) {
       const mapped = mapDavError(err, 'CardDAV');
-      if (mapped instanceof AuthError) setupError(mapped, 'CardDAV');
+      if (mapped instanceof AuthError || blockedTarget(err)) setupError(err, 'CardDAV');
       errors.push(`Kontakte: ${mapped.message}`);
       enableContacts = false;
     }
@@ -171,7 +174,7 @@ function nextcloudBase(v: unknown): string {
   let url = normalizeUrl(v, 'Nextcloud-Adresse');
   // Häufig eingefügte Unterpfade entfernen
   url = url.replace(/\/(index\.php|remote\.php|apps|ocs|login)(\/.*)?$/i, '');
-  return url.replace(/\/+$/, '');
+  return url.replace(/(?<!\/)\/+$/, '');
 }
 
 async function setupNextcloud(values: Record<string, unknown>): Promise<AccountSetupResult> {
@@ -180,6 +183,7 @@ async function setupNextcloud(values: Record<string, unknown>): Promise<AccountS
   const appPassword = str(values.appPassword);
   if (!username) throw new BadRequestError('Benutzername fehlt');
   if (!appPassword) throw new BadRequestError('App-Passwort fehlt');
+  await assertUrlAllowed(serverUrl);
   let info: { id: string; displayName?: string; email?: string };
   try {
     info = await nextcloudUserInfo(serverUrl, username, appPassword);
@@ -244,12 +248,15 @@ async function setupWebdav(values: Record<string, unknown>): Promise<AccountSetu
   const password = str(values.password);
   if (!username) throw new BadRequestError('Benutzername fehlt');
   if (!password) throw new BadRequestError('Passwort fehlt');
+  await assertUrlAllowed(serverUrl);
   try {
-    await createClient(serverUrl, { username, password }).getDirectoryContents('/');
+    await safeWebdavClient(serverUrl, { username, password }).getDirectoryContents('/');
   } catch (err) {
     const status = (err as { status?: number })?.status;
     if (status === 401) throw new BadRequestError('WebDAV: Anmeldung fehlgeschlagen – bitte Benutzername und Passwort prüfen');
-    throw new BadRequestError(`WebDAV-Verbindung fehlgeschlagen: ${(err as Error).message}`);
+    const blocked = blockedTarget(err);
+    if (blocked) throw blocked;
+    throw new BadRequestError(status ? `WebDAV-Verbindung fehlgeschlagen (HTTP ${status})` : `WebDAV-Verbindung fehlgeschlagen: ${(err as Error).message}`);
   }
   return {
     email: emailFor(username, '', serverUrl),

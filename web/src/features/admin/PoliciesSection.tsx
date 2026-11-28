@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { KeyRound, Plug, ShieldCheck, SlidersHorizontal, UserPlus } from 'lucide-react';
+import { KeyRound, Network, Plug, ShieldCheck, SlidersHorizontal, UserPlus } from 'lucide-react';
 import type { AccountTypeInfo, SystemPolicies } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk } from '@/lib/queries';
 import { cn } from '@/lib/utils';
-import { Badge, Button, Card, Checkbox, Input, PageHeader, Skeleton, Switch } from '@/components/ui';
+import { Badge, Button, Card, Checkbox, Input, PageHeader, Skeleton, Switch, Textarea } from '@/components/ui';
 import { HelpBox, SettingRow } from '@/features/settings/ui';
 
 const policiesKey = ['admin', 'policies'] as const;
@@ -16,9 +16,14 @@ export function PoliciesSection() {
   const { data: policies, isLoading } = useQuery({ queryKey: policiesKey, queryFn: () => api<SystemPolicies>('/admin/policies') });
   const { data: types } = useQuery({ queryKey: ['admin', 'account-types'], queryFn: () => api<AccountTypeInfo[]>('/admin/account-types') });
   const [draft, setDraft] = useState<SystemPolicies | null>(null);
+  // Rohtext der internen Ziele, damit beim Tippen Leerzeilen erhalten bleiben
+  const [targetsText, setTargetsText] = useState('');
 
   useEffect(() => {
-    if (policies) setDraft(policies);
+    if (policies) {
+      setDraft({ ...policies, internalTargets: policies.internalTargets ?? [] });
+      setTargetsText((policies.internalTargets ?? []).join('\n'));
+    }
   }, [policies]);
 
   const save = useMutation({
@@ -41,7 +46,17 @@ export function PoliciesSection() {
   }
 
   const set = <K extends keyof SystemPolicies>(k: K, v: SystemPolicies[K]) => setDraft((d) => (d ? { ...d, [k]: v } : d));
-  const dirty = JSON.stringify(draft) !== JSON.stringify(policies);
+  const dirty = JSON.stringify(draft) !== JSON.stringify({ ...policies, internalTargets: policies.internalTargets ?? [] });
+  const changeTargets = (text: string) => {
+    setTargetsText(text);
+    set(
+      'internalTargets',
+      text
+        .split(/[\n,]+/)
+        .map((x) => x.trim())
+        .filter(Boolean),
+    );
+  };
   const allowAll = draft.allowedAccountTypes.length === 0;
   const toggleType = (t: string, on: boolean) => {
     const current = allowAll ? (types ?? []).map((x) => x.type) : draft.allowedAccountTypes;
@@ -123,6 +138,31 @@ export function PoliciesSection() {
           <p className="mt-2 flex items-center gap-1.5 text-xs text-muted">
             <KeyRound className="h-3 w-3" /> Bereits verbundene Konten bleiben erhalten; die Einschränkung gilt für neue Verbindungen.
           </p>
+        </div>
+      </Card>
+
+      <Card
+        icon={<Network />}
+        title="Interne Ziele"
+        description="Server, die Benutzer selbst eintragen (IMAP/SMTP, CalDAV/CardDAV, WebDAV, Chat-Dienste, Webhooks …), dürfen standardmäßig keine privaten, Loopback- oder Link-Local-Adressen erreichen."
+      >
+        <div className="space-y-2 pt-1">
+          <div className="text-sm font-medium">Trotzdem erlaubte interne Ziele</div>
+          <Textarea
+            value={targetsText}
+            rows={4}
+            spellCheck={false}
+            placeholder={'mail.firma.lan\n*.firma.lan\n10.0.5.20\n192.168.10.0/24'}
+            className="font-mono text-xs"
+            onChange={(e) => changeTargets(e.target.value)}
+          />
+          <p className="text-xs text-muted">
+            Ein Eintrag pro Zeile: Hostname (auch <code>*.firma.lan</code>), IP-Adresse oder Netz in CIDR-Schreibweise. Leer = interne Adressen gesperrt (Schutz vor
+            SSRF); <code>*</code> erlaubt alle Ziele.
+          </p>
+          {draft.internalTargets.includes('*') && (
+            <HelpBox tone="warning">Mit „*“ können Benutzer beliebige interne Dienste dieses Servers und Netzes ansprechen.</HelpBox>
+          )}
         </div>
       </Card>
     </div>

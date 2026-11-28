@@ -6,7 +6,7 @@
 import { useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
 import type { MeetJoinResult, MeetMeeting } from '@kuvert/shared';
-import { api, errorMessage } from '@/lib/api';
+import { api, ApiError, errorMessage } from '@/lib/api';
 
 export interface ActiveCall extends MeetJoinResult {
   /** Mit Kamera beitreten */
@@ -55,7 +55,11 @@ export function startCall(r: MeetJoinResult, opts: { video?: boolean } = {}) {
   set({ ...r, video: !!opts.video, minimized: false, whiteboard: false, people: false, chat: false, othersJoined: false, joinedAt: Date.now() });
 }
 
-async function join(path: string, opts: { video?: boolean }, sameCall: (c: ActiveCall) => boolean): Promise<boolean> {
+async function join(
+  path: string,
+  opts: { video?: boolean; onMustKnock?: () => void },
+  sameCall: (c: ActiveCall) => boolean,
+): Promise<boolean> {
   if (state && sameCall(state)) {
     callState.patch({ minimized: false });
     return true;
@@ -70,7 +74,9 @@ async function join(path: string, opts: { video?: boolean }, sameCall: (c: Activ
     startCall(await api<MeetJoinResult>(path, { method: 'POST' }), opts);
     return true;
   } catch (err) {
-    toast.error(errorMessage(err));
+    // Kein direkter Zugang (Gastkonto bzw. nicht Mitglied der Unterhaltung): Anklopfen anbieten
+    if (opts.onMustKnock && err instanceof ApiError && (err.code === 'must_knock' || err.code === 'guest_account_must_knock')) opts.onMustKnock();
+    else toast.error(errorMessage(err));
     return false;
   } finally {
     joining = false;
@@ -87,8 +93,11 @@ export function joinCallById(callId: string, opts: { video?: boolean } = {}): Pr
   return join(`/meet/c/${encodeURIComponent(callId)}/join`, opts, (c) => c.callId === callId);
 }
 
-/** Über einen Einladungs- bzw. Meeting-Link beitreten (angemeldet) */
-export function joinByLink(token: string, opts: { video?: boolean } = {}): Promise<boolean> {
+/**
+ * Über einen Einladungs- bzw. Meeting-Link beitreten (angemeldet). `onMustKnock`: Der Server lässt
+ * nicht direkt hinein (Gast-Link einer Unterhaltung, der man nicht angehört) – stattdessen anklopfen.
+ */
+export function joinByLink(token: string, opts: { video?: boolean; onMustKnock?: () => void } = {}): Promise<boolean> {
   return join(`/meet/links/${encodeURIComponent(token)}/join`, opts, () => false);
 }
 

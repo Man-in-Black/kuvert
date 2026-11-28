@@ -66,6 +66,12 @@
   height: auto;
   display: inline-block;
 }
+.kuvert-editor .ProseMirror img[data-kuvert-remote-src] {
+  /* Platzhalter für ein blockiertes externes Bild (s. remote-content.ts) */
+  min-width: 48px;
+  min-height: 32px;
+  background: var(--k-surface-2, #f1f5f9);
+}
 .kuvert-editor .ProseMirror img.ProseMirror-selectednode {
   outline: 2px solid var(--k-primary);
 }

@@ -13,16 +13,18 @@
 import { z } from 'zod';
 import type { FastifyRequest } from 'fastify';
 import type { MeetAdminConfig, MeetCallState, MeetJoinResult, MeetKnockResult, MeetLinkInfo, MeetLobbyStatus, MeetMeeting, MeetTestResult } from '@kuvert/shared';
+import { cleanDisplayName, DISPLAY_NAME_MAX } from '@kuvert/shared';
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { defineModule, type ModuleContext } from '../../core/module.js';
 import { users } from '../../core/users.js';
-import { requireAdmin } from '../../routes/admin.js';
+import { isAdminReq, requireAdmin } from '../../routes/admin.js';
 import { parse } from '../../routes/util.js';
 import { isExternalId } from '../chat/bridges/common.js';
 import { meetCalls, memberIdentity, newDeviceId, type CallJoin } from './calls.js';
+import { config } from '../../config.js';
 import { meetConfig, normalizeUrl, toHttp } from './config.js';
-import { createToken, installProxy, livekit, PROXY_PREFIX, proxyHttp, type PublishSource } from './livekit.js';
+import { createToken, installProxy, ipBucket, livekit, PROXY_PREFIX, proxyHttp, verifyWebhook, WEBHOOK_CONTENT_TYPE, type PublishSource } from './livekit.js';
 import { meetings, migrations, toPublicMeeting } from './meetings.js';
 
 type ConvParams = { Params: { id: string } };
@@ -30,13 +32,28 @@ type CallParams = { Params: { callId: string } };
 type TokenParams = { Params: { token: string } };
 type RequestParams = { Params: { requestId: string } };
 
-/** Token-Gültigkeit für Kuvert-Benutzer: lange genug für ausgedehnte Besprechungen */
-const TOKEN_TTL_SEC = 8 * 3600;
+declare module 'fastify' {
+  interface FastifyContextConfig {
+    /**
+     * Öffentliche Route für Server-zu-Server-Aufrufe ohne X-Requested-With (z. B. LiveKit-Webhook); prüft
+     * sich selbst (Signatur). Browser können sie mit ihrem Content-Type nicht ohne Preflight aufrufen.
+     */
+    csrfExempt?: boolean;
+  }
+}
+
 /**
- * Gäste: kurz gültig – nur zum Verbinden nötig, LiveKit verlängert es für verbundene Teilnehmende
- * selbst. Ein entfernter Gast kann sich mit einem alten Token so nicht lange wieder einwählen.
+ * Token-Gültigkeit (Kuvert-Benutzer und Gäste): nur zum Verbinden nötig. LiveKit schickt verbundenen
+ * Teilnehmenden gleich nach dem Beitritt und danach alle 5 Minuten ein frisches Token (10 min gültig;
+ * livekit-server roommanager.go: „send first refresh“, tokenRefreshInterval), und livekit-client nutzt
+ * beim Wiederverbinden (resume wie Neuaufbau) immer das zuletzt erhaltene Token. Der Browser baut für
+ * jeden Beitritt einen eigenen Raum mit frischem Token auf. Kurz, damit ein abgegriffenes oder nach dem
+ * Entfernen aus der Gruppe noch vorhandenes Token kaum zum Wiedereinwählen taugt (der Abgleich in
+ * calls.ts wirft Unberechtigte zusätzlich hinaus). 2 min lassen Spielraum für langsame Verbindungen
+ * (LiveKit prüft exp mit 1 min Toleranz).
  */
-const GUEST_TOKEN_TTL_SEC = 10 * 60;
+const TOKEN_TTL_SEC = 2 * 60;
+const GUEST_TOKEN_TTL_SEC = 2 * 60;
 
 let ctxRef: ModuleContext | null = null;
 
@@ -53,26 +70,45 @@ function ensureAvailable() {
   meetCalls.ensureReady();
 }
 
-/** WebSocket-Adresse für den Browser: eigene LiveKit-Adresse oder über Kuvert selbst */
+/** Erlaubte Zeichen im Host der Anfrage (Name, IPv4, [IPv6], Port) – sonst PUBLIC_URL */
+const HOST_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
+
+/**
+ * WebSocket-Adresse für den Browser: eigene LiveKit-Adresse oder über Kuvert selbst. Host aus der
+ * Anfrage, damit auch der Zugriff über LAN-IP bzw. weitere Hostnamen klappt (ein gefälschter
+ * Host-Header betrifft nur die eigene Antwort). wss, wenn die Anfrage per HTTPS kam oder – hinter
+ * einem TLS-Proxy, dem Kuvert nicht vertraut (req.protocol wäre http) – der Host der von PUBLIC_URL
+ * ist und diese mit https beginnt; sonst ws (z. B. http://192.168.…:3000 im LAN). Der Browser hebt
+ * ws auf einer HTTPS-Seite zusätzlich selbst auf wss an (CallRoom), Mixed Content gibt es so nicht.
+ */
 function browserUrl(req: FastifyRequest): string {
   const pub = meetConfig.get().publicUrl;
   if (pub) return pub.replace(/^http(s?):\/\//i, 'ws$1://');
-  const proto = req.protocol === 'https' ? 'wss' : 'ws';
-  return `${proto}://${req.host}${PROXY_PREFIX}`;
+  const fallback = `${config.publicUrl.replace(/^http(s?):\/\//i, 'ws$1://')}${PROXY_PREFIX}`;
+  const host = req.host;
+  if (!host || !HOST_RE.test(host)) return fallback;
+  let publicHost = '';
+  try {
+    publicHost = new URL(config.publicUrl).host;
+  } catch {
+    /* PUBLIC_URL ungültig: nur nach Protokoll der Anfrage */
+  }
+  const secure = req.protocol === 'https' || (/^https:/i.test(config.publicUrl) && host.toLowerCase() === publicHost.toLowerCase());
+  return `${secure ? 'wss' : 'ws'}://${host}${PROXY_PREFIX}`;
 }
 
 /** Zugang zu LiveKit für Kuvert-Benutzer bzw. Gäste */
 function joinResult(
   req: FastifyRequest,
   j: CallJoin,
-  who: { identity: string; name: string; avatarUrl?: string | null; guest: boolean; leavePath: string },
+  who: { identity: string; name: string; avatarUrl?: string | null; guest: boolean; guestAccount?: boolean; leavePath: string },
 ): MeetJoinResult {
   const cfg = meetConfig.get();
   const sources: PublishSource[] = ['camera', 'microphone', ...(cfg.screenShare ? (['screen_share', 'screen_share_audio'] as const) : [])];
   const token = createToken(meetConfig.credentials(), {
     identity: who.identity,
     name: who.name,
-    metadata: JSON.stringify({ avatarUrl: who.avatarUrl ?? null, guest: who.guest }),
+    metadata: JSON.stringify({ avatarUrl: who.avatarUrl ?? null, guest: who.guest, guestAccount: !!who.guestAccount }),
     ttlSec: who.guest ? GUEST_TOKEN_TTL_SEC : TOKEN_TTL_SEC,
     video: { room: j.room, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true, canPublishSources: sources },
   });
@@ -85,6 +121,7 @@ function joinResult(
     token,
     guest: who.guest,
     canInvite: !who.guest,
+    canManageGuests: !who.guest && !who.guestAccount,
     canEndForAll: !who.guest && j.host,
     guestsAllowed: cfg.guests,
     allowScreenShare: cfg.screenShare,
@@ -93,23 +130,55 @@ function joinResult(
   };
 }
 
-function memberJoin(req: FastifyRequest, j: CallJoin): MeetJoinResult {
+/** Rate-Limits der öffentlichen Gast-Routen je Client-Netz (IPv6 je /64, siehe ipBucket) */
+const byNet = (req: FastifyRequest) => ipBucket(req.ip);
+/** Rate-Limits angemeldeter Routen je Benutzer (mehrere Benutzer hinter einer Adresse sperren sich nicht gegenseitig aus) */
+const byUser = (req: FastifyRequest) => (req.user?.id ? `u:${req.user.id}` : ipBucket(req.ip));
+
+/**
+ * Beitreten bzw. Starten je Benutzer: Jeder Start klingelt bei allen Mitgliedern (Push) – zusammen mit der
+ * Klingelsperre je Unterhaltung (calls.ts, RING_COOLDOWN_MS) bleibt Dauerklingeln per Starten/Auflegen aus.
+ * Großzügig genug für Wiederverbinden und mehrere Geräte.
+ */
+const JOIN_LIMIT = { rateLimit: { max: 20, timeWindow: '1 minute', keyGenerator: byUser } };
+
+/** Höchstzahl (nicht abgelaufener) Meetings je Benutzer – Kalendertermine mit Kuvert-Anruf legen je eines an */
+const MEETINGS_MAX_PER_OWNER = 500;
+
+async function memberJoin(req: FastifyRequest, j: CallJoin): Promise<MeetJoinResult> {
+  // Raum vor dem Token anlegen (LiveKit mit room.auto_create: false legt beim Beitritt keinen an) – beim Start schon geschehen
+  if (!j.roomReady) await meetCalls.ensureRoom(j.callId);
   const user = users.get(req.user.id);
   const device = newDeviceId();
+  // Namen von Gastkonten wählen Externe selbst – wie bei Gästen ohne Konto bereinigen (unsichtbare Zeichen …)
+  const name = cleanDisplayName(user?.name ?? req.user.name) || 'Unbekannt';
   return joinResult(req, j, {
     identity: memberIdentity(req.user.id, device),
-    name: user?.name ?? req.user.name,
+    // Gastkonten im Anruf kenntlich machen – auch für Clients, die metadata.guestAccount nicht auswerten
+    // (der Kuvert-Client zeigt dafür ein eigenes „Gast“-Abzeichen vor dem Namen)
+    name: user?.isGuest ? `${name} (Gast)` : name,
     avatarUrl: user?.avatarUrl ?? null,
     guest: false,
+    guestAccount: !!user?.isGuest,
     leavePath: `/meet/c/${j.callId}/leave?device=${device}`,
   });
 }
 
-/** Gastname: sichtbarer Text, ohne Steuerzeichen */
+/**
+ * Gastname: nur Buchstaben, Zeichen mit Akzent, Ziffern, Satzzeichen und Leerzeichen (cleanDisplayName) –
+ * ohne Steuer-, Format- und unsichtbare Zeichen, mit mindestens einem Buchstaben bzw. einer Ziffer
+ */
 const guestName = z
   .string()
-  .transform((v) => v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e]/g, '').replace(/\s+/g, ' ').trim())
-  .pipe(z.string().min(1, 'Bitte einen Namen angeben').max(60, 'Der Name ist zu lang'));
+  .max(500)
+  .transform(cleanDisplayName)
+  .pipe(
+    z
+      .string()
+      .min(1, 'Bitte einen Namen angeben')
+      .max(DISPLAY_NAME_MAX, 'Der Name ist zu lang')
+      .refine((v) => /[\p{L}\p{N}]/u.test(v), 'Bitte einen Namen mit Buchstaben angeben'),
+  );
 
 const secretQuery = z.object({ secret: z.string().min(10).max(100) });
 
@@ -156,9 +225,9 @@ export default defineModule({
     /* ═════════════════════════════ Anrufe ═════════════════════════════ */
 
     /** Anruf in einer Unterhaltung starten bzw. beitreten → Zugang für LiveKit */
-    app.post<ConvParams>('/calls/:id/join', async (req): Promise<MeetJoinResult> => {
+    app.post<ConvParams>('/calls/:id/join', { config: JOIN_LIMIT }, async (req): Promise<MeetJoinResult> => {
       ensureAvailable();
-      return memberJoin(req, meetCalls.joinConversation(conversationId(req), req.user.id));
+      return memberJoin(req, await meetCalls.joinConversation(conversationId(req), req.user.id));
     });
 
     /** Austritt über die Unterhaltung (ältere Clients) */
@@ -173,7 +242,7 @@ export default defineModule({
     });
 
     /** Laufendem Anruf beitreten, in den man geholt wurde („Person hinzufügen“) */
-    app.post<CallParams>('/c/:callId/join', async (req): Promise<MeetJoinResult> => {
+    app.post<CallParams>('/c/:callId/join', { config: JOIN_LIMIT }, async (req): Promise<MeetJoinResult> => {
       ensureAvailable();
       return memberJoin(req, meetCalls.joinById(req.params.callId, req.user.id));
     });
@@ -199,11 +268,11 @@ export default defineModule({
     app.get<CallParams>('/c/:callId/state', async (req): Promise<MeetCallState> => meetCalls.state(req.params.callId, req.user.id));
 
     /** Weitere Kuvert-Benutzer dazuholen */
-    app.post<CallParams>('/c/:callId/invite', async (req) => {
+    app.post<CallParams>('/c/:callId/invite', { config: { rateLimit: { max: 30, timeWindow: '1 minute', keyGenerator: byUser } } }, async (req) => {
       ensureAvailable();
       const b = parse(z.object({ userIds: z.array(z.string().max(100)).min(1).max(50) }), req.body);
-      meetCalls.invite(req.params.callId, req.user.id, b.userIds);
-      return { ok: true };
+      // notRung: wegen der Klingelsperre nicht angeklingelt (eingeladen sind sie trotzdem)
+      return { ok: true, ...meetCalls.invite(req.params.callId, req.user.id, b.userIds) };
     });
 
     /** Gast-Link des Anrufs anlegen bzw. abrufen */
@@ -239,9 +308,12 @@ export default defineModule({
     app.get('/meetings', async (req): Promise<MeetMeeting[]> => meetings.listForOwner(req.user.id).map(toPublicMeeting));
 
     /** Meeting mit festem Link anlegen – für einen Kalendertermin oder spontan (adhoc, verfällt nach einigen Tagen) */
-    app.post('/meetings', async (req): Promise<MeetMeeting> => {
+    app.post('/meetings', { config: { rateLimit: { max: 20, timeWindow: '1 minute', keyGenerator: byUser } } }, async (req): Promise<MeetMeeting> => {
       ensureAvailable();
       const b = parse(z.object({ title: z.string().trim().max(200).default(''), adhoc: z.boolean().default(false) }), req.body ?? {});
+      if (meetings.countForOwner(req.user.id) >= MEETINGS_MAX_PER_OWNER) {
+        throw new AppError(409, 'too_many_meetings', `Du hast bereits ${MEETINGS_MAX_PER_OWNER} Meetings – bitte nicht mehr benötigte löschen`);
+      }
       const name = users.get(req.user.id)?.name ?? req.user.name;
       const title = b.title || (b.adhoc ? `Spontanmeeting von ${name}` : 'Kuvert-Anruf');
       const m = meetings.create(req.user.id, title, { adhoc: b.adhoc });
@@ -251,15 +323,18 @@ export default defineModule({
 
     app.delete<{ Params: { id: string } }>('/meetings/:id', async (req) => {
       const m = meetings.require(req.params.id);
-      if (m.ownerId !== req.user.id && !req.user.isAdmin) throw new AppError(403, 'forbidden', 'Nur wer das Meeting angelegt hat, kann es löschen');
+      if (m.ownerId !== req.user.id && !isAdminReq(req)) throw new AppError(403, 'forbidden', 'Nur wer das Meeting angelegt hat, kann es löschen');
+      // Erst den Link ungültig machen (niemand kommt mehr neu hinein), dann den laufenden Anruf für alle beenden
       meetings.delete(m.id);
+      await meetCalls.endMeeting(m.id);
+      audit.log('meet.meeting_deleted', { req, details: { meetingId: m.id, title: m.title } });
       return { ok: true };
     });
 
     /** Angemeldet über einen Einladungslink beitreten (direkt, ohne Wartebereich) */
-    app.post<TokenParams>('/links/:token/join', async (req): Promise<MeetJoinResult> => {
+    app.post<TokenParams>('/links/:token/join', { config: JOIN_LIMIT }, async (req): Promise<MeetJoinResult> => {
       ensureAvailable();
-      return memberJoin(req, meetCalls.joinByLink(req.params.token, req.user.id));
+      return memberJoin(req, await meetCalls.joinByLink(req.params.token, req.user.id));
     });
 
     /* ═════════════════════════════ Gäste (ohne Anmeldung) ═════════════════════════════ */
@@ -267,7 +342,7 @@ export default defineModule({
     /** Infos zum Link für die Gastseite */
     app.get<TokenParams>(
       '/links/:token',
-      { config: { public: true, rateLimit: { max: 60, timeWindow: '1 minute' } } },
+      { config: { public: true, rateLimit: { max: 60, timeWindow: '1 minute', keyGenerator: byNet } } },
       async (req): Promise<MeetLinkInfo> => {
         ensureAvailable();
         return meetCalls.linkInfo(req.params.token);
@@ -277,23 +352,25 @@ export default defineModule({
     /** Anklopfen: Gast wartet, bis jemand aus Kuvert ihn zulässt */
     app.post<TokenParams>(
       '/links/:token/knock',
-      { config: { public: true, rateLimit: { max: 10, timeWindow: '1 minute' } } },
+      // Je Netz großzügig (geteilte Adressen); die Grenze je Anruf/Meeting setzt knock() selbst
+      { config: { public: true, rateLimit: { max: 30, timeWindow: '1 minute', keyGenerator: byNet } } },
       async (req): Promise<MeetKnockResult> => {
         ensureAvailable();
         const b = parse(z.object({ name: guestName }), req.body);
-        return meetCalls.knock(req.params.token, b.name);
+        return meetCalls.knock(req.params.token, b.name, ipBucket(req.ip));
       },
     );
 
     /** Stand des Anklopfens; nach dem Zulassen mit Zugang zum Anruf */
     app.get<RequestParams & { Querystring: { secret: string } }>(
       '/lobby/:requestId',
-      { config: { public: true, rateLimit: { max: 120, timeWindow: '1 minute' } } },
+      { config: { public: true, rateLimit: { max: 120, timeWindow: '1 minute', keyGenerator: byNet } } },
       async (req): Promise<MeetLobbyStatus> => {
         ensureAvailable();
         const q = parse(secretQuery, req.query);
         const s = meetCalls.lobbyStatus(req.params.requestId, q.secret);
         if (s.status !== 'admitted') return { status: s.status };
+        await meetCalls.ensureRoom(s.callId);
         const leavePath = `/meet/lobby/${req.params.requestId}/leave?secret=${encodeURIComponent(q.secret)}`;
         return {
           status: 'admitted',
@@ -310,7 +387,7 @@ export default defineModule({
     /** Gast geht bzw. bricht das Warten ab */
     app.post<RequestParams & { Querystring: { secret: string } }>(
       '/lobby/:requestId/leave',
-      { config: { public: true, rateLimit: { max: 30, timeWindow: '1 minute' } } },
+      { config: { public: true, rateLimit: { max: 30, timeWindow: '1 minute', keyGenerator: byNet } } },
       async (req) => {
         const q = parse(secretQuery, req.query);
         meetCalls.guestLeave(req.params.requestId, q.secret);
@@ -319,13 +396,55 @@ export default defineModule({
     );
 
     /** HTTP-Teil der Weiterleitung (der Client prüft nach Verbindungsfehlern /rtc/validate) – auch für Gäste,
-     *  LiveKit prüft das Token selbst. Nicht protokollieren: die URL enthält das LiveKit-Token. */
-    app.get('/lk/*', { logLevel: 'silent', config: { public: true } }, async (req, reply) => {
-      ensureAvailable();
-      const rest = req.url.slice(PROXY_PREFIX.length);
-      const r = await proxyHttp(rest);
-      return reply.status(r.status).type(r.contentType).send(r.body);
-    });
+     *  LiveKit prüft das Token selbst. Nicht protokollieren: die URL enthält das LiveKit-Token.
+     *  Nur Pfade unter /rtc beim LiveKit-Server; die Antwort nie als HTML/Skript ausliefern. Öffentlich, daher je Netz
+     *  begrenzt (der Client fragt nur nach Verbindungsfehlern nach). */
+    app.get<{ Params: { '*': string } }>(
+      '/lk/*',
+      { logLevel: 'silent', config: { public: true, rateLimit: { max: 60, timeWindow: '1 minute', keyGenerator: byNet } } },
+      async (req, reply) => {
+        ensureAvailable();
+        const q = req.url.indexOf('?');
+        const r = await proxyHttp(`/${req.params['*'] ?? ''}`, q >= 0 ? req.url.slice(q) : '');
+        return reply.status(r.status).header('x-content-type-options', 'nosniff').type(r.contentType).send(r.body);
+      },
+    );
+
+    /* ═════════════════════════════ LiveKit-Webhook ═════════════════════════════ */
+
+    // Roh-Body für die Signaturprüfung (nur in diesem Modul; LiveKit schickt application/webhook+json)
+    app.addContentTypeParser(WEBHOOK_CONTENT_TYPE, { parseAs: 'buffer', bodyLimit: 64 * 1024 }, (_req, body, done) => done(null, body));
+
+    /**
+     * Optionaler Webhook von LiveKit (livekit.yaml: webhook.api_key + urls). Bei participant_joined wirft
+     * Kuvert Unberechtigte sofort hinaus – sonst erst beim nächsten Abgleich; bei participant_joined bzw.
+     * room_started in einem Kuvert-Raum ohne laufenden Anruf schließt Kuvert den Raum sofort. Antwortet immer knapp und
+     * ohne Details (200 = angenommen, 400 = ungültig); Fehler bei der Auswertung bringen nichts zum Absturz.
+     */
+    app.post(
+      '/livekit/webhook',
+      { logLevel: 'warn', config: { public: true, csrfExempt: true, rateLimit: { max: 3000, timeWindow: '1 minute' } } },
+      async (req, reply) => {
+        try {
+          if (!meetConfig.ready() || !Buffer.isBuffer(req.body)) return reply.status(400).send({ ok: false });
+          const auth = req.headers.authorization;
+          const event = verifyWebhook(meetConfig.credentials(), req.body, typeof auth === 'string' ? auth : undefined);
+          if (!event) return reply.status(400).send({ ok: false });
+          const room = (event.room as { name?: unknown } | undefined)?.name;
+          if (event.event === 'participant_joined') {
+            const identity = (event.participant as { identity?: unknown } | undefined)?.identity;
+            if (typeof room === 'string' && typeof identity === 'string' && room && identity) meetCalls.participantJoined(room, identity);
+          } else if (event.event === 'room_started') {
+            // Von LiveKit (auto_create) neu angelegter Raum eines beendeten Anrufs bzw. aus der Zeit vor einem Neustart
+            if (typeof room === 'string' && room) meetCalls.roomStarted(room);
+          }
+          return { ok: true };
+        } catch (err) {
+          req.log.warn({ err }, 'LiveKit-Webhook nicht auswertbar');
+          return reply.status(400).send({ ok: false });
+        }
+      },
+    );
 
     /* ═════════════════════════════ Admin ═════════════════════════════ */
 

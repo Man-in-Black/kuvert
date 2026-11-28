@@ -8,8 +8,10 @@ import type { AiAction, AiRequest } from '@kuvert/shared';
 import { Button, Dropdown, type MenuItem } from '@/components/ui';
 import type { ComposerExtensionProps } from '@/features/mail/extension-types';
 import { htmlToPlain } from '@/features/mail/sanitize';
+import { isEncryptedMessage } from '@/features/mail/components/MessageBody';
 import { AiResultModal, useAiDefaults } from './AiResultModal';
 import { InstructionDialog } from './InstructionDialog';
+import { useEncryptedAiGuard } from './encrypted-guard';
 
 const LABELS: Partial<Record<AiAction, string>> = {
   rewrite: 'Umschreiben',
@@ -29,6 +31,9 @@ export function AiComposerButton(props: ComposerExtensionProps) {
   const [request, setRequest] = useState<AiRequest | null>(null);
   const [usedSelection, setUsedSelection] = useState(false);
   const [ask, setAsk] = useState<{ action: AiAction; kind: 'instruction' | 'language' } | null>(null);
+  // Inhalt aus einer verschlüsselten Nachricht (Original bzw. „Als Entwurf bearbeiten“/Rückgängig): nur nach Bestätigung
+  const guard = useEncryptedAiGuard();
+  const encryptedSource = isEncryptedMessage(props.draft.original) || !!props.draft.message.encryptedSource;
 
   const originalText = () => {
     const o = props.draft.original;
@@ -37,13 +42,14 @@ export function AiComposerButton(props: ComposerExtensionProps) {
     return `Von: ${o.from?.name ?? ''} <${o.from?.address ?? ''}>\nBetreff: ${o.subject}\n\n${body}`.slice(0, 12_000);
   };
 
-  const start = (action: AiAction, extra: { instruction?: string; language?: string } = {}) => {
+  const start = async (action: AiAction, extra: { instruction?: string; language?: string } = {}) => {
     const selection = props.getSelectedText();
     const text = action === 'subject' ? props.getText() : selection || props.getText();
     if (!text.trim() && action !== 'compose') {
       toast.info('Es gibt noch keinen Text, mit dem die KI arbeiten kann.');
       return;
     }
+    if (!(await guard.allow(encryptedSource))) return;
     setUsedSelection(!!selection && action !== 'subject' && action !== 'compose');
     setRequest({
       action,
@@ -59,7 +65,7 @@ export function AiComposerButton(props: ComposerExtensionProps) {
   const choose = (action: AiAction) => {
     if (action === 'translate') setAsk({ action, kind: 'language' });
     else if (action === 'custom' || action === 'compose') setAsk({ action, kind: 'instruction' });
-    else start(action);
+    else void start(action);
   };
 
   const items: MenuItem[] = [
@@ -85,6 +91,7 @@ export function AiComposerButton(props: ComposerExtensionProps) {
         }
         items={items}
       />
+      {guard.dialog}
       <InstructionDialog
         open={!!ask}
         kind={ask?.kind ?? 'instruction'}
@@ -100,8 +107,8 @@ export function AiComposerButton(props: ComposerExtensionProps) {
         onClose={() => setAsk(null)}
         onSubmit={(v) => {
           const a = ask!.action;
-          if (ask!.kind === 'language') start(a, { language: v });
-          else start(a, { instruction: v });
+          if (ask!.kind === 'language') void start(a, { language: v });
+          else void start(a, { instruction: v });
         }}
       />
       <AiResultModal

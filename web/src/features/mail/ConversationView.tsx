@@ -15,6 +15,7 @@ import { errorMessage } from '@/lib/api';
 import { cn, displayAddress, formatListDate } from '@/lib/utils';
 import { useExtensions } from '@/modules/context';
 import { Avatar, Badge, IconButton, Spinner } from '@/components/ui';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { moveMessages, refKey, toRef } from './api';
 import { useFolders, useOwnAddresses } from './hooks';
 import { useMailActions } from './actions';
@@ -233,15 +234,19 @@ export function ConversationView({
                 {open ? (
                   <div className={cn(deleted && 'opacity-70', key === focusKey && 'rounded-lg ring-2 ring-primary/40')}>
                     {badge && <div className="mb-1 flex justify-end">{badge}</div>}
-                    <MessageView
-                      msgRef={toRef(m)}
-                      account={account}
-                      folderRole={folder === null ? folderRole : (folder?.role ?? folderRole)}
-                      embedded
-                      showReplyButtons={key === latestKey}
-                      onCollapse={() => toggle(key)}
-                      onOpenWindow={onOpenMessageWindow ? () => onOpenMessageWindow(m) : undefined}
-                    />
+                    {/* Renderfehler einer Nachricht nicht auf die ganze Unterhaltung durchschlagen lassen */}
+                    <ErrorBoundary label="Nachricht">
+                      <MessageView
+                        msgRef={toRef(m)}
+                        account={account}
+                        // Unbekannter Ordner: keine Rolle erben (sonst z. B. „Entwurf“-Aktionen für fremde Nachrichten)
+                        folderRole={folder === null ? folderRole : folder?.role}
+                        embedded
+                        showReplyButtons={key === latestKey}
+                        onCollapse={() => toggle(key)}
+                        onOpenWindow={onOpenMessageWindow ? () => onOpenMessageWindow(m) : undefined}
+                      />
+                    </ErrorBoundary>
                   </div>
                 ) : (
                   <CollapsedMessage m={m} badge={badge} dimmed={deleted} triageWorking={triagePending.isPending(m)} onClick={() => toggle(key)} />

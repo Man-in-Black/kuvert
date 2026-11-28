@@ -24,10 +24,11 @@ export function ScheduledSection() {
     refetchInterval: 15_000,
   });
 
-  const act = async (job: ScheduledSend, action: 'cancel' | 'retry') => {
+  const act = async (job: ScheduledSend, action: 'cancel' | 'retry' | 'discard') => {
     try {
-      await api(`/mail/scheduled/${job.id}/${action}`, { method: 'POST' });
-      toast.success(action === 'cancel' ? 'Versand abgebrochen' : 'Versand wird erneut versucht');
+      if (action === 'discard') await api(`/mail/scheduled/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
+      else await api(`/mail/scheduled/${encodeURIComponent(job.id)}/${action}`, { method: 'POST' });
+      toast.success(action === 'cancel' ? 'Versand abgebrochen' : action === 'discard' ? 'Verworfen' : 'Versand wird erneut versucht');
     } catch (err) {
       toast.error(errorMessage(err));
     } finally {
@@ -65,9 +66,14 @@ export function ScheduledSection() {
                 </Button>
               )}
               {job.status === 'failed' && (
-                <Button size="sm" icon={<RotateCcw className="h-3.5 w-3.5" />} onClick={() => act(job, 'retry')}>
-                  Erneut senden
-                </Button>
+                <>
+                  <Button size="sm" icon={<RotateCcw className="h-3.5 w-3.5" />} onClick={() => act(job, 'retry')}>
+                    Erneut senden
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={<XCircle className="h-3.5 w-3.5" />} onClick={() => act(job, 'discard')}>
+                    Verwerfen
+                  </Button>
+                </>
               )}
             </div>
           );

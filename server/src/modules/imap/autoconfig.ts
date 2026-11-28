@@ -2,6 +2,7 @@
  * Automatische Servererkennung über die Thunderbird-ISPDB bzw. die
  * Autoconfig-Datei des Providers (config-v1.1.xml).
  */
+import { safeFetch } from '../../core/safe-fetch.js';
 import type { Security } from './config.js';
 
 export interface AutoconfigResult {
@@ -32,8 +33,19 @@ function mapSocket(t: string | undefined): Security | undefined {
   }
 }
 
+/**
+ * Inhalt von <name>…</name> per indexOf (linear). Der frühere Regex `<name>\s*([^<]*?)\s*</name>` brauchte bei
+ * langen Leerzeichenfolgen ohne schließendes Tag kubische Zeit – die XML-Datei liefert eine fremde Domain.
+ */
 function tag(block: string, name: string): string | undefined {
-  return block.match(new RegExp(`<${name}>\\s*([^<]*?)\\s*</${name}>`, 'i'))?.[1];
+  const lower = block.toLowerCase();
+  const open = `<${name.toLowerCase()}>`;
+  const start = lower.indexOf(open);
+  if (start < 0) return undefined;
+  const end = lower.indexOf(`</${name.toLowerCase()}>`, start + open.length);
+  if (end < 0) return undefined;
+  const value = block.slice(start + open.length, end);
+  return value.includes('<') ? undefined : value.trim();
 }
 
 interface ServerEntry {
@@ -44,10 +56,23 @@ interface ServerEntry {
 }
 
 function parseServers(xml: string, kind: 'incomingServer' | 'outgoingServer', type: string): ServerEntry[] {
-  const re = new RegExp(`<${kind}[^>]*type=["']${type}["'][^>]*>([\\s\\S]*?)</${kind}>`, 'gi');
+  // Linear per indexOf statt Regex mit [\s\S]*? (quadratisch bei vielen öffnenden Tags ohne schließendes)
+  const lower = xml.toLowerCase();
+  const openTag = `<${kind.toLowerCase()}`;
+  const closeTag = `</${kind.toLowerCase()}>`;
+  const typeRe = new RegExp(`\\btype=["']${type}["']`, 'i');
   const out: ServerEntry[] = [];
-  for (const m of xml.matchAll(re)) {
-    const block = m[1]!;
+  for (let pos = 0; out.length < 20; ) {
+    const start = lower.indexOf(openTag, pos);
+    if (start < 0) break;
+    const gt = lower.indexOf('>', start);
+    if (gt < 0) break;
+    const close = lower.indexOf(closeTag, gt);
+    if (close < 0) break;
+    pos = close + closeTag.length;
+    const attrs = xml.slice(start + openTag.length, gt);
+    if (attrs.length > 1000 || !typeRe.test(attrs)) continue;
+    const block = xml.slice(gt + 1, close);
     out.push({
       host: tag(block, 'hostname'),
       port: Number(tag(block, 'port')) || undefined,
@@ -60,13 +85,49 @@ function parseServers(xml: string, kind: 'incomingServer' | 'outgoingServer', ty
   return out.filter((s) => s.host).sort((a, b) => rank(a) - rank(b));
 }
 
+/**
+ * Liest den Antwortrumpf höchstens bis maxBytes: zu große Content-Length wird vorab abgelehnt,
+ * sonst wird beim Streamen abgebrochen. Liefert undefined, wenn die Grenze überschritten ist.
+ */
+async function readLimited(res: Response, maxBytes: number): Promise<Buffer | undefined> {
+  const len = Number(res.headers.get('content-length'));
+  if (Number.isFinite(len) && len > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/** Autoconfig-Dateien sind wenige KB groß */
+const MAX_XML_BYTES = 1024 * 1024;
+
 async function fetchXml(url: string): Promise<string | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
   try {
-    const res = await fetch(url, { signal: controller.signal, headers: { Accept: 'application/xml, text/xml' } });
-    if (!res.ok) return undefined;
-    const text = await res.text();
+    // Domain stammt vom Benutzer → nur öffentliche Ziele (SSRF-Schutz), auch nach Weiterleitungen
+    const res = await safeFetch(url, { signal: controller.signal, headers: { Accept: 'application/xml, text/xml' } });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const buf = await readLimited(res, MAX_XML_BYTES);
+    if (!buf) return undefined;
+    const text = buf.toString('utf8');
     return text.includes('clientConfig') ? text : undefined;
   } catch {
     return undefined;

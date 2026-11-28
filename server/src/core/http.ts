@@ -1,4 +1,5 @@
-import { AuthError, HttpError } from './errors.js';
+import { AppError, AuthError, HttpError } from './errors.js';
+import { DEFAULT_MAX_BYTES, safeFetch } from './safe-fetch.js';
 
 export interface RequestOptions {
   method?: string;
@@ -17,6 +18,28 @@ export interface RequestOptions {
   beforeAttempt?: () => Promise<void>;
   /** Der Anbieter hat gedrosselt (429/503/504 bzw. Google-403 rateLimitExceeded) */
   onThrottled?: (info: { status: number; retryAfterMs?: number }) => void;
+  /** Ziel stammt vom Benutzer → interne Adressen sperren (SSRF-Schutz, siehe safe-fetch.ts) */
+  restricted?: boolean;
+  /**
+   * Höchstgröße der Antwort in Bytes (nur bei restricted wirksam, Standard dort 5 MB). Größere Werte nur für
+   * Downloads – JSON wird komplett geparst und braucht ein Vielfaches seiner Größe im Speicher.
+   */
+  maxBytes?: number;
+  /**
+   * Nur bei restricted: Abruf als Hintergrundarbeit zählen (eigene, kleinere Quote in safeFetch). Standard: alles,
+   * was in runInBackground() läuft (core/background.ts).
+   */
+  background?: boolean;
+}
+
+/** Gleiche Origin (Schema, Host, Port)? Ungültige URLs gelten als verschieden. */
+export function sameOrigin(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
 }
 
 export function withQuery(url: string, query?: RequestOptions['query']): string {
@@ -56,9 +79,16 @@ export async function apiFetch(url: string, opts: RequestOptions = {}): Promise<
     const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 60_000);
     let res: Response;
     try {
-      res = await fetch(fullUrl, { method: opts.method ?? 'GET', headers, body, signal: controller.signal });
+      const init = { method: opts.method ?? 'GET', headers, body, signal: controller.signal };
+      // safeFetch: Frist auch fürs Lesen des Rumpfs (der Timer hier endet mit den Kopfzeilen) – sonst belegt ein
+      // tröpfelnder Server einen der gemeinsamen Leseplätze bis zur Standardfrist von safeFetch. Downloads (größere
+      // maxBytes) behalten dessen lange Frist, dort greift die Mindestrate.
+      const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
+      const deadlineMs = maxBytes <= DEFAULT_MAX_BYTES ? (opts.timeoutMs ?? 60_000) : undefined;
+      res = opts.restricted ? await safeFetch(fullUrl, { ...init, maxBytes, deadlineMs, background: opts.background }) : await fetch(fullUrl, init);
     } catch (err) {
       clearTimeout(timer);
+      if (err instanceof AppError) throw err;
       if (attempt < retries) {
         await sleep(500 * 2 ** attempt);
         continue;
@@ -94,9 +124,11 @@ export async function apiFetch(url: string, opts: RequestOptions = {}): Promise<
         continue;
       }
     }
-    const msg = extractErrorMessage(parsed) ?? `${res.status} ${res.statusText}`;
-    if (res.status === 401 && !opts.noAuthError) throw new AuthError(`Anbieter meldet: ${msg}`, parsed);
-    throw new HttpError(res.status, msg, parsed);
+    // Bei vom Benutzer gewählten Zielen keine Antwortinhalte durchreichen (sonst lesbare Antworten interner Dienste)
+    const msg = (opts.restricted ? undefined : extractErrorMessage(parsed)) ?? `${res.status} ${res.statusText}`;
+    const details = opts.restricted ? undefined : parsed;
+    if (res.status === 401 && !opts.noAuthError) throw new AuthError(`Anbieter meldet: ${msg}`, details);
+    throw new HttpError(res.status, msg, details);
   }
 }
 

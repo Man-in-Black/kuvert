@@ -22,7 +22,9 @@ import { useAccountMap, useFeature, useSettings } from '@/lib/queries';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { EmptyState } from '@/components/ui';
-import { b64url, fetchListPage, folderLabel, fromB64url, mailKeys, refKey, toRef, type ListView, type MessageRef } from './api';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { b64url, fetchListPage, folderLabel, folderPath, fromB64url, mailKeys, refKey, toRef, type ListView, type MessageRef } from './api';
+import { safeDecodeURIComponent } from './mailto';
 import { useFolders, useOwnAddresses } from './hooks';
 import { MailSidebar } from './Sidebar';
 import { MessageList, type ListFilter, type SearchScope } from './MessageList';
@@ -55,7 +57,8 @@ import { openMessageWindow } from './message-window';
 const IMPORTANT_MAX_PAGES = 6;
 
 const encodeRef = (r: MessageRef) => encodeMessageRef(r);
-const decodeRef = (s: string | null): MessageRef | null => decodeMessageRef(s);
+/** Nur Referenzen auf eigene Konten (die Konto-ID aus der URL landet in API-Pfaden) */
+const decodeRef = (s: string | null, own: Map<string, unknown>): MessageRef | null => decodeMessageRef(s, own);
 
 export function MailPage() {
   const loc = useLocation();
@@ -83,7 +86,7 @@ export function MailPage() {
     if (seg[0] === 'f' && seg[1] && seg[2]) {
       return {
         kind: 'folder',
-        accountId: seg[1],
+        accountId: safeDecodeURIComponent(seg[1]),
         folderId: fromB64url(seg[2]),
         unreadOnly: filter === 'unread' || undefined,
         flaggedOnly: filter === 'flagged' || undefined,
@@ -102,7 +105,7 @@ export function MailPage() {
     if (typeof view === 'object' && view.kind === 'folder') return { accountId: view.accountId, folderId: view.folderId };
     const [acc, folder] = (params.get('from') ?? '').split('/');
     const folderId = folder ? fromB64url(folder) : '';
-    return acc && folderId ? { accountId: acc, folderId } : undefined;
+    return acc && folderId ? { accountId: safeDecodeURIComponent(acc), folderId } : undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, params.get('from')]);
   const inSearchView = typeof view === 'object' && view.kind === 'search';
@@ -170,10 +173,10 @@ export function MailPage() {
   }, [importantOnly, rows.length, list.hasNextPage, importantCapped, list.isFetching, list]);
 
   /* ───────────── Auswahl & geöffnete Nachricht ───────────── */
-  const current = decodeRef(params.get('m'));
+  const current = decodeRef(params.get('m'), accountMap);
   const currentKey = current ? refKey(current) : undefined;
   // Einzelnachricht aus einer aufgeklappten Unterhaltung der Liste
-  const focusRef = current ? decodeRef(params.get('focus')) : null;
+  const focusRef = current ? decodeRef(params.get('focus'), accountMap) : null;
   const focusKey = focusRef ? refKey(focusRef) : undefined;
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const viewKey = JSON.stringify(view);
@@ -251,7 +254,7 @@ export function MailPage() {
 
   /* ───────────── Suche & Filter ───────────── */
   const onSearch = (text: string, scope: SearchScope) => {
-    const originPath = origin ? `/mail/f/${origin.accountId}/${b64url(origin.folderId)}` : undefined;
+    const originPath = origin ? folderPath(origin.accountId, origin.folderId) : undefined;
     if (scope === 'folder' && originPath && inSearchView) {
       // Aus der Suche zurück in den Ordner – mit dem Suchbegriff als Ordnersuche
       navigate(text ? `${originPath}?q=${encodeURIComponent(text)}` : originPath);
@@ -262,7 +265,7 @@ export function MailPage() {
         const sp = new URLSearchParams({ q: text });
         const accountId = scope === 'account' ? (origin?.accountId ?? searchAccount) : undefined;
         if (accountId) sp.set('account', accountId);
-        if (origin) sp.set('from', `${origin.accountId}/${b64url(origin.folderId)}`);
+        if (origin) sp.set('from', `${encodeURIComponent(origin.accountId)}/${b64url(origin.folderId)}`);
         // Innerhalb der Suche History nicht mit jedem Tastendruck füllen
         navigate(`/mail/search?${sp.toString()}`, { replace: inSearchView });
       } else if (inSearchView) navigate(originPath ?? '/mail/unified');
@@ -382,14 +385,15 @@ export function MailPage() {
   const readerRole = role ?? (typeof view === 'object' && view.kind === 'unified' ? 'inbox' : undefined);
 
   /* ───────────── Eigenes Fenster (nur Desktop) ───────────── */
-  const openInWindow = (m: MessageSummary | MessageRef, conversation?: MessageSummary[], folderRole?: FolderRole) => {
-    if (!openMessageWindow(toRef(m), { conversation, folderRole }))
+  // Die Ordnerrolle ermittelt das Fenster selbst aus der Ordnerliste (nicht per Link übergeben)
+  const openInWindow = (m: MessageSummary | MessageRef, conversation?: MessageSummary[]) => {
+    if (!openMessageWindow(toRef(m), { conversation }))
       toast.warning('Fenster wurde vom Browser blockiert', { description: 'Bitte Popups für Kuvert erlauben.' });
   };
   /** Listenzeile: ganze Unterhaltung (bzw. Nachricht); mit `m` nur diese Einzelnachricht */
   const openRowWindow = (c: Conversation, m?: MessageSummary) => {
-    if (m) openInWindow(m, undefined, m.folderId === c.latest.folderId ? readerRole : undefined);
-    else openInWindow(c.latest, threaded ? c.messages : undefined, readerRole);
+    if (m) openInWindow(m);
+    else openInWindow(c.latest, threaded ? c.messages : undefined);
   };
 
   const listEl =
@@ -448,31 +452,35 @@ export function MailPage() {
 
   const readerRef = threaded && currentConv ? toRef(currentConv.latest) : current;
   const reader = current && readerRef ? (
-    // Auch bei nur einer Nachricht im Ordner: Antworten u. a. liegen ggf. in „Gesendet“/„Archiv“.
-    // Bleibt es bei einer Nachricht, zeigt ConversationView die normale Leseansicht.
-    threaded && currentConv ? (
-      <ConversationView
-        key={currentKey}
-        conv={currentConv}
-        account={accountMap.get(current.accountId)}
-        folderRole={readerRole}
-        onBack={pane === 'off' ? () => openMessage(null) : undefined}
-        onAfterRemove={afterRemove}
-        focusKey={focusKey}
-        onOpenWindow={isMobile ? undefined : () => openInWindow(currentConv.latest, currentConv.messages, readerRole)}
-        onOpenMessageWindow={isMobile ? undefined : (m) => openInWindow(m)}
-      />
-    ) : (
-      <MessageView
-        key={refKey(readerRef)}
-        msgRef={readerRef}
-        account={accountMap.get(readerRef.accountId)}
-        folderRole={readerRole}
-        onBack={pane === 'off' ? () => openMessage(null) : undefined}
-        onAfterRemove={afterRemove}
-        onOpenWindow={isMobile ? undefined : () => openInWindow(readerRef, undefined, readerRole)}
-      />
-    )
+    // Eine kaputte Nachricht (Renderfehler) legt nur die Leseansicht lahm, nicht Liste und App;
+    // der Schlüssel setzt die Fehleranzeige beim Wechsel zur nächsten Nachricht zurück.
+    <ErrorBoundary key={threaded && currentConv ? `c:${currentKey}` : `m:${refKey(readerRef)}`} label="Nachricht">
+      {/* Auch bei nur einer Nachricht im Ordner: Antworten u. a. liegen ggf. in „Gesendet“/„Archiv“.
+          Bleibt es bei einer Nachricht, zeigt ConversationView die normale Leseansicht. */}
+      {threaded && currentConv ? (
+        <ConversationView
+          key={currentKey}
+          conv={currentConv}
+          account={accountMap.get(current.accountId)}
+          folderRole={readerRole}
+          onBack={pane === 'off' ? () => openMessage(null) : undefined}
+          onAfterRemove={afterRemove}
+          focusKey={focusKey}
+          onOpenWindow={isMobile ? undefined : () => openInWindow(currentConv.latest, currentConv.messages)}
+          onOpenMessageWindow={isMobile ? undefined : (m) => openInWindow(m)}
+        />
+      ) : (
+        <MessageView
+          key={refKey(readerRef)}
+          msgRef={readerRef}
+          account={accountMap.get(readerRef.accountId)}
+          folderRole={readerRole}
+          onBack={pane === 'off' ? () => openMessage(null) : undefined}
+          onAfterRemove={afterRemove}
+          onOpenWindow={isMobile ? undefined : () => openInWindow(readerRef)}
+        />
+      )}
+    </ErrorBoundary>
   ) : (
     <EmptyState icon={<Mail />} title="Keine Nachricht ausgewählt">
       Wähle links eine Nachricht aus. Tipp: <kbd className="rounded border border-border px-1">j</kbd>/<kbd className="rounded border border-border px-1">k</kbd> zum Blättern,{' '}

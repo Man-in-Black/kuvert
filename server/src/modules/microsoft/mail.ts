@@ -28,7 +28,7 @@ import { apiFetch } from '../../core/http.js';
 import { referencedCids } from '../../core/mime.js';
 import type { AccountContext } from '../../core/module.js';
 import type { BinaryContent, MailProvider, PollResult, RawSendEnvelope, ResolvedOutgoingMessage } from '../../core/providers.js';
-import { decId, enc, encId, fromGraphDateTime, mapLimit, mbPath, qs, toGraphUtc, type GraphClient } from './graph.js';
+import { assertDownloadSize, decId, enc, encId, fromGraphDateTime, mapLimit, mbPath, qs, toGraphUtc, type GraphClient } from './graph.js';
 
 /* ───────────────────────────── Graph-Typen (Ausschnitt) ───────────────────────────── */
 
@@ -734,6 +734,9 @@ export class GraphMailProvider implements MailProvider {
   async getAttachment(folderId: string, messageId: string, attachmentId: string): Promise<BinaryContent> {
     const { mb } = decId(folderId);
     const base = `${mbPath(mb)}/messages/${enc(messageId)}/attachments/${enc(attachmentId)}`;
+    // Erst nur die Metadaten (ohne contentBytes) – so wird ein übergroßer Anhang gar nicht erst als Base64-JSON geladen
+    const meta = await this.graph.json<GAttachment>(`${base}?$select=id,name,contentType,size`);
+    assertDownloadSize(meta.size);
     const full = await this.graph.json<GAttachment>(base);
     const type = full['@odata.type'];
     if (type === '#microsoft.graph.referenceAttachment') throw new NotSupportedError('Verknüpfte Cloud-Anhänge (Referenzanhänge)');

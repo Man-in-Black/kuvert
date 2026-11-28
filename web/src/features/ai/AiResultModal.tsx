@@ -7,7 +7,7 @@ import type { AiRequest } from '@kuvert/shared';
 import { errorMessage, streamText } from '@/lib/api';
 import { useSettings } from '@/lib/queries';
 import { Button, Modal, Spinner } from '@/components/ui';
-import { sanitizeFragment } from '@/features/mail/sanitize';
+import { sanitizeAiHtml } from '@/features/mail/sanitize';
 
 /** Entfernt Markdown-Codezäune, die manche Modelle um HTML legen */
 export function cleanAiOutput(s: string, html: boolean): string {
@@ -21,7 +21,7 @@ export function cleanAiOutput(s: string, html: boolean): string {
       .map((p) => `<p>${p.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\n/g, '<br>')}</p>`)
       .join('');
   }
-  return sanitizeFragment(out);
+  return sanitizeAiHtml(out);
 }
 
 export function useAiDefaults() {

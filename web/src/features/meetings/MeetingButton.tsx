@@ -8,7 +8,7 @@ import { addMinutes, format, startOfHour, addHours } from 'date-fns';
 import { Video } from 'lucide-react';
 import type { AccountInfo, OnlineMeeting } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
-import { escapeHtml } from '@/lib/utils';
+import { escapeHtml, safeHttpUrl } from '@/lib/utils';
 import { Button, Field, Input, Modal, Select, Spinner } from '@/components/ui';
 import type { ComposerExtensionProps } from '@/features/mail/extension-types';
 
@@ -77,13 +77,17 @@ function MeetingDialog({
     const end = addMinutes(start, duration);
     setBusy(true);
     try {
-      const m = await api<OnlineMeeting>(`/meetings/accounts/${accountId}`, {
+      const m = await api<OnlineMeeting>(`/meetings/accounts/${encodeURIComponent(accountId)}`, {
         method: 'POST',
         body: { subject: subject || 'Besprechung', start: start.toISOString(), end: end.toISOString() },
       });
+      // Link vom Anbieter: nur http(s) in die Mail übernehmen
+      const joinUrl = safeHttpUrl(m.joinUrl);
       const html =
         m.html ||
-        `<p><b>${escapeHtml(providerLabel(account))}</b><br>${escapeHtml(format(start, "EEEE, dd.MM.yyyy 'um' HH:mm"))} – ${escapeHtml(format(end, 'HH:mm'))}<br><a href="${escapeHtml(m.joinUrl)}">Jetzt an der Besprechung teilnehmen</a></p>`;
+        `<p><b>${escapeHtml(providerLabel(account))}</b><br>${escapeHtml(format(start, "EEEE, dd.MM.yyyy 'um' HH:mm"))} – ${escapeHtml(format(end, 'HH:mm'))}${
+          joinUrl ? `<br><a href="${escapeHtml(joinUrl)}">Jetzt an der Besprechung teilnehmen</a>` : ''
+        }</p>`;
       insertHtml(html);
       toast.success(`${providerLabel(account)} erstellt`);
       onClose();

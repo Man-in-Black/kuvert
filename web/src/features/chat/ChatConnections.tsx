@@ -13,6 +13,7 @@ import { ApiError, errorMessage } from '@/lib/api';
 import { useAccounts } from '@/lib/queries';
 import { Card, HelpBox } from '@/features/settings/ui';
 import { chatApi, chatKeys, useConnections } from './api';
+import { startOAuthRedirect } from '@/lib/oauth-flow';
 
 export function ChatConnections() {
   const qc = useQueryClient();
@@ -324,7 +325,7 @@ function startTeamsConsent(accountId: string) {
     /* ohne Speicher muss der Benutzer danach erneut auf „Verbinden“ klicken */
   }
   const q = new URLSearchParams({ accountId, features: 'chat,presence', returnTo: '/settings/chat' });
-  window.location.href = `/api/accounts/oauth/microsoft/start?${q.toString()}`;
+  startOAuthRedirect(`/api/accounts/oauth/microsoft/start?${q.toString()}`);
 }
 
 function takeTeamsConsent(): string | null {

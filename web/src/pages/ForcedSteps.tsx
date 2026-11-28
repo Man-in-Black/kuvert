@@ -8,26 +8,54 @@ import { useQueryClient } from '@tanstack/react-query';
 import { KeyRound, LogOut, ShieldCheck } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { qk } from '@/lib/queries';
+import { clearUserStorage, leaveAfterLogout, logoutOnServer, LOGOUT_FAILED_TEXT } from '@/lib/logout-cleanup';
+import { unsubscribePushQuietly } from '@/features/notifications/push';
 import { Button, Field, Input } from '@/components/ui';
 import { AuthHeading, AuthLayout, ErrorBox } from './AuthLayout';
 import { TwoFactorWizard } from './TwoFactorWizard';
 import { PasswordStrength } from './PasswordStrength';
 
+/** Abmelden; false = Server hat nicht bestätigt (Hinweis anzeigen statt stillschweigend neu zu laden) */
 function useLogout() {
   const qc = useQueryClient();
-  return async () => {
-    await api('/auth/logout', { method: 'POST' });
-    qc.clear();
-    await qc.invalidateQueries({ queryKey: qk.app });
+  return async (): Promise<boolean> => {
+    await unsubscribePushQuietly();
+    let redirect: string | null;
+    try {
+      redirect = await logoutOnServer();
+    } catch {
+      clearUserStorage();
+      return false;
+    }
+    // Wie im Hauptmenü: Speicher leeren, andere Tabs benachrichtigen, hart neu laden bzw. SSO-Abmeldung beim Anbieter
+    leaveAfterLogout(qc, redirect);
+    return true;
   };
 }
 
 function LogoutLink() {
   const logout = useLogout();
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    setFailed(false);
+    const ok = await logout();
+    setBusy(false);
+    setFailed(!ok);
+  };
   return (
-    <button type="button" onClick={() => void logout()} className="mt-6 inline-flex items-center gap-1.5 text-xs text-muted hover:text-fg">
-      <LogOut className="h-3.5 w-3.5" /> Abmelden
-    </button>
+    <>
+      {/* Diese Seiten liegen außerhalb der Oberfläche mit Toasts → Hinweis direkt hier */}
+      {failed && (
+        <div className="mt-4">
+          <ErrorBox>{LOGOUT_FAILED_TEXT}</ErrorBox>
+        </div>
+      )}
+      <button type="button" disabled={busy} onClick={() => void run()} className="mt-6 inline-flex items-center gap-1.5 text-xs text-muted hover:text-fg disabled:opacity-60">
+        <LogOut className="h-3.5 w-3.5" /> Abmelden
+      </button>
+    </>
   );
 }
 

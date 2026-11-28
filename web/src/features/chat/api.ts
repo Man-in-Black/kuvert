@@ -101,7 +101,7 @@ export function useCategories(enabled = true) {
 export function useParticipants(conversationId: string, enabled = true) {
   return useQuery({
     queryKey: chatKeys.participants(conversationId),
-    queryFn: () => api<ChatUser[]>(`/chat/conversations/${conversationId}/participants`),
+    queryFn: () => api<ChatUser[]>(`/chat/conversations/${encodeURIComponent(conversationId)}/participants`),
     enabled,
     staleTime: 60_000,
   });
@@ -111,7 +111,7 @@ export function useParticipants(conversationId: string, enabled = true) {
 export function useRemoteUsers(connectionId: string | null, q: string) {
   return useQuery({
     queryKey: chatKeys.remoteUsers(connectionId ?? '', q),
-    queryFn: ({ signal }) => api<ChatUser[]>(`/chat/connections/${connectionId}/users`, { query: { q }, signal }),
+    queryFn: ({ signal }) => api<ChatUser[]>(`/chat/connections/${encodeURIComponent(connectionId ?? '')}/users`, { query: { q }, signal }),
     enabled: !!connectionId && q.length >= 1,
     staleTime: 60_000,
   });
@@ -131,7 +131,7 @@ export function useMessages(conversationId: string) {
   return useInfiniteQuery({
     queryKey: chatKeys.messages(conversationId),
     queryFn: async ({ pageParam, signal }) => {
-      const page = await api<ChatMessagePage>(`/chat/conversations/${conversationId}/messages`, {
+      const page = await api<ChatMessagePage>(`/chat/conversations/${encodeURIComponent(conversationId)}/messages`, {
         query: { before: pageParam?.seq, beforeId: isExternal(conversationId) ? pageParam?.id : undefined },
         signal,
       });
@@ -171,7 +171,7 @@ export function useChatSettings(): { settings: ChatSettings; update: (patch: Par
   };
 }
 
-export const fileUrl = (id: string, inline = false) => apiUrl(`/chat/files/${id}`, inline ? { inline: 1 } : undefined);
+export const fileUrl = (id: string, inline = false) => apiUrl(`/chat/files/${encodeURIComponent(id)}`, inline ? { inline: 1 } : undefined);
 
 /* ───────────────────────────── Aktionen ───────────────────────────── */
 
@@ -179,29 +179,29 @@ export const chatApi = {
   openDirect: (userId: string, connectionId?: string | null) => api<ChatConversation>('/chat/conversations', { body: { kind: 'direct', userId, connectionId } }),
   createGroup: (name: string, memberIds: string[], description?: string, connectionId?: string | null) =>
     api<ChatConversation>('/chat/conversations', { body: { kind: 'group', name, memberIds, description, connectionId } }),
-  update: (id: string, patch: { name?: string; description?: string | null }) => api<ChatConversation>(`/chat/conversations/${id}`, { method: 'PATCH', body: patch }),
-  prefs: (id: string, prefs: { muted?: boolean; pinned?: boolean }) => api<ChatConversation>(`/chat/conversations/${id}/prefs`, { method: 'PUT', body: prefs }),
-  addMembers: (id: string, userIds: string[]) => api<ChatConversation>(`/chat/conversations/${id}/members`, { body: { userIds } }),
+  update: (id: string, patch: { name?: string; description?: string | null }) => api<ChatConversation>(`/chat/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
+  prefs: (id: string, prefs: { muted?: boolean; pinned?: boolean }) => api<ChatConversation>(`/chat/conversations/${encodeURIComponent(id)}/prefs`, { method: 'PUT', body: prefs }),
+  addMembers: (id: string, userIds: string[]) => api<ChatConversation>(`/chat/conversations/${encodeURIComponent(id)}/members`, { body: { userIds } }),
   setRole: (id: string, userId: string, role: 'owner' | 'member') =>
-    api<ChatConversation>(`/chat/conversations/${id}/members/${userId}`, { method: 'PATCH', body: { role } }),
-  removeMember: (id: string, userId: string) => api(`/chat/conversations/${id}/members/${userId}`, { method: 'DELETE' }),
+    api<ChatConversation>(`/chat/conversations/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, { method: 'PATCH', body: { role } }),
+  removeMember: (id: string, userId: string) => api(`/chat/conversations/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
   send: (id: string, body: string, opts: { replyToId?: string | null; uploadIds?: string[] } = {}) =>
-    api<ChatMessage>(`/chat/conversations/${id}/messages`, { body: { body, ...opts } }),
-  edit: (messageId: string, body: string) => api<ChatMessage>(`/chat/messages/${messageId}`, { method: 'PATCH', body: { body } }),
-  remove: (messageId: string) => api<ChatMessage>(`/chat/messages/${messageId}`, { method: 'DELETE' }),
-  react: (messageId: string, emoji: string) => api<ChatMessage>(`/chat/messages/${messageId}/reactions`, { body: { emoji } }),
-  read: (id: string, seq?: number) => api<{ ok: boolean; seq: number | null }>(`/chat/conversations/${id}/read`, { body: seq ? { seq } : {} }),
-  typing: (id: string) => api(`/chat/conversations/${id}/typing`, { method: 'POST', body: {} }),
+    api<ChatMessage>(`/chat/conversations/${encodeURIComponent(id)}/messages`, { body: { body, ...opts } }),
+  edit: (messageId: string, body: string) => api<ChatMessage>(`/chat/messages/${encodeURIComponent(messageId)}`, { method: 'PATCH', body: { body } }),
+  remove: (messageId: string) => api<ChatMessage>(`/chat/messages/${encodeURIComponent(messageId)}`, { method: 'DELETE' }),
+  react: (messageId: string, emoji: string) => api<ChatMessage>(`/chat/messages/${encodeURIComponent(messageId)}/reactions`, { body: { emoji } }),
+  read: (id: string, seq?: number) => api<{ ok: boolean; seq: number | null }>(`/chat/conversations/${encodeURIComponent(id)}/read`, { body: seq ? { seq } : {} }),
+  typing: (id: string) => api(`/chat/conversations/${encodeURIComponent(id)}/typing`, { method: 'POST', body: {} }),
   /* Gäste einladen */
   createInvite: (input: { conversationId?: string | null; direct?: boolean; groupIds?: string[]; note?: string | null; days?: number }) =>
     api<ChatInviteCreated>('/chat/invites', { body: input }),
   invites: (all = false) => api<ChatInvite[]>('/chat/invites', { query: all ? { all: 1 } : undefined }),
-  revokeInvite: (id: string) => api(`/chat/invites/${id}`, { method: 'DELETE' }),
+  revokeInvite: (id: string) => api(`/chat/invites/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   /* Verbundene Dienste */
   addConnection: (input: ChatConnectionInput) => api<ChatConnection>('/chat/connections', { body: input }),
-  renameConnection: (id: string, label: string) => api<ChatConnection>(`/chat/connections/${id}`, { method: 'PATCH', body: { label } }),
-  restartConnection: (id: string) => api<ChatConnection>(`/chat/connections/${id}/restart`, { method: 'POST', body: {} }),
-  removeConnection: (id: string) => api(`/chat/connections/${id}`, { method: 'DELETE' }),
+  renameConnection: (id: string, label: string) => api<ChatConnection>(`/chat/connections/${encodeURIComponent(id)}`, { method: 'PATCH', body: { label } }),
+  restartConnection: (id: string) => api<ChatConnection>(`/chat/connections/${encodeURIComponent(id)}/restart`, { method: 'POST', body: {} }),
+  removeConnection: (id: string) => api(`/chat/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
 
 /* ───────────────────────────── Cache-Pflege ───────────────────────────── */
@@ -280,6 +280,18 @@ export function conversationTitle(c: ChatConversation, me: string | undefined, u
   return (other && users.get(other)?.name) || c.name || 'Ehemaliger Benutzer';
 }
 
+/** Router-Pfad einer Unterhaltung – IDs verbundener Dienste können "/", "?" oder "#" enthalten, daher kodiert */
+export function chatPath(conversationId: string, seq?: number | null): string {
+  return `/chat/${encodeURIComponent(conversationId)}${seq ? `?m=${seq}` : ''}`;
+}
+
+/** Direktnachricht mit einem Gastkonto? (Gäste wählen ihren Namen selbst → Abzeichen „Gast“ vor dem Titel) */
+export function conversationGuest(c: ChatConversation, me: string | undefined, users: Map<string, ChatUser>): boolean {
+  if (c.kind !== 'direct' || c.source) return false;
+  const other = otherMember(c, me);
+  return !!other && !!users.get(other)?.guest;
+}
+
 export function userName(id: string | null | undefined, users: Map<string, ChatUser>, me?: string): string {
   if (!id) return 'Ehemaliger Benutzer';
   if (id === me) return 'Du';
@@ -292,7 +304,7 @@ export function withSenders(users: Map<string, ChatUser>, messages: ChatMessage[
   for (const m of messages) {
     if (!m?.senderId || !m.senderName || users.has(m.senderId) || map?.has(m.senderId)) continue;
     map ??= new Map(users);
-    map.set(m.senderId, { id: m.senderId, name: m.senderName, email: '', avatarUrl: `/api/chat/ext/avatar/${m.senderId}`, online: false });
+    map.set(m.senderId, { id: m.senderId, name: m.senderName, email: '', avatarUrl: `/api/chat/ext/avatar/${encodeURIComponent(m.senderId)}`, online: false });
   }
   return map ?? users;
 }

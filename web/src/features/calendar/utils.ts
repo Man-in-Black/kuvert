@@ -1,6 +1,7 @@
 import { addDays, differenceInCalendarDays, format, isSameDay } from 'date-fns';
 import { de } from 'date-fns/locale';
 import type { AccountInfo, CalendarEvent, CalendarInfo } from '@kuvert/shared';
+import { safeHttpUrl } from '@/lib/utils';
 
 export const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -104,7 +105,9 @@ export function kuvertMeetingUrl(ev: Pick<CalendarEvent, 'location' | 'descripti
 
 /** Online-Besprechung eines Termins: vom Anbieter (Teams, Meet …) oder ein Kuvert-Anruf */
 export function eventMeeting(ev: CalendarEvent): { url: string; provider?: string } | null {
-  if (ev.onlineMeetingUrl) return { url: ev.onlineMeetingUrl, provider: ev.onlineMeetingProvider };
+  // Nur http(s): javascript:-/data:-Links aus fremden Kalendern nie öffnen
+  const own = safeHttpUrl(ev.onlineMeetingUrl);
+  if (own) return { url: own, provider: ev.onlineMeetingProvider };
   const url = kuvertMeetingUrl(ev);
   return url ? { url, provider: 'kuvert' } : null;
 }

@@ -6,6 +6,7 @@ import type { AccountInfo, AccountTypeInfo } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk } from '@/lib/queries';
 import { isValidEmail } from '@/lib/utils';
+import { startOAuthRedirect } from '@/lib/oauth-flow';
 import { Button, Field, Input, Modal, Switch } from '@/components/ui';
 import { DynamicForm, initialValues, normalizeValues, type FormValues } from '../DynamicForm';
 import { HelpBox } from '../ui';
@@ -193,7 +194,7 @@ export function EditAccountDialog({ account, type, onClose }: { account: Account
             <p className="text-xs text-muted">Anmeldung erneuern (z. B. nach Passwortänderung oder neuen Berechtigungen).</p>
             <Button
               size="sm"
-              onClick={() => (window.location.href = `/api/accounts/oauth/${encodeURIComponent(account.type)}/start?accountId=${encodeURIComponent(account.id)}`)}
+              onClick={() => startOAuthRedirect(`/api/accounts/oauth/${encodeURIComponent(account.type)}/start?accountId=${encodeURIComponent(account.id)}`)}
             >
               Neu verbinden
             </Button>

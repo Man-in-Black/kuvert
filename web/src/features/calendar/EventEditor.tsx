@@ -8,6 +8,7 @@ import { AddressInput } from '@/components/AddressInput';
 import { Button, Checkbox, Field, Input, Modal, Select, Textarea } from '@/components/ui';
 import { api, errorMessage } from '@/lib/api';
 import { useFeature } from '@/lib/queries';
+import { safeHttpUrl } from '@/lib/utils';
 import { calKey, calKeyOf, createEvent, invalidateEvents, updateEvent } from './api';
 import { LocationInput } from './LocationInput';
 import { isOccurrence, isSeriesMaster, splitSeries, type SplitContext } from './series';
@@ -336,9 +337,11 @@ export function EventEditor({
             {editing?.onlineMeetingUrl ? (
               <span className="text-sm">
                 {meetingLabel(calendar.onlineMeetingProvider)} vorhanden ·{' '}
-                <a href={editing.onlineMeetingUrl} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
-                  Link öffnen
-                </a>
+                {safeHttpUrl(editing.onlineMeetingUrl) && (
+                  <a href={safeHttpUrl(editing.onlineMeetingUrl)!} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
+                    Link öffnen
+                  </a>
+                )}
               </span>
             ) : (
               <Checkbox checked={s.onlineMeeting} onChange={(v) => set('onlineMeeting', v)} label={`${meetingLabel(calendar.onlineMeetingProvider)} hinzufügen`} />

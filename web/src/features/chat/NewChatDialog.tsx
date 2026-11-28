@@ -6,7 +6,8 @@ import { UserPlus, X } from 'lucide-react';
 import type { ChatUser } from '@kuvert/shared';
 import { Button, Field, Input, Modal, Select, Spinner, Tabs } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
-import { chatApi, replaceConversation, useCanInviteGuests, useChatUsers, useConnections, useMe, useRemoteUsers, useUserMap } from './api';
+import { useAppInfo } from '@/lib/queries';
+import { chatApi, chatPath, replaceConversation, useCanInviteGuests, useChatUsers, useConnections, useMe, useRemoteUsers, useUserMap } from './api';
 import { UserPicker } from './components';
 import { GuestInviteDialog } from './GuestInviteDialog';
 
@@ -30,7 +31,9 @@ export function NewChatDialog({
   const canInvite = useCanInviteGuests();
   const [inviting, setInviting] = useState(false);
   const { data: connections } = useConnections();
-  const [mode, setMode] = useState<NewChatMode>(initialMode);
+  // Gäste legen keine Gruppen an (der Server lehnt es ab) – nur Direktnachrichten
+  const guest = !!useAppInfo().data?.user?.isGuest;
+  const [mode, setMode] = useState<NewChatMode>(guest ? 'direct' : initialMode);
   /** '' = Kuvert-Chat, sonst ID der Verbindung (Mattermost/Talk) */
   const [connectionId, setConnectionId] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
@@ -55,7 +58,7 @@ export function NewChatDialog({
       replaceConversation(qc, conv);
       onClose();
       if (onCreated) onCreated(conv.id);
-      else navigate(`/chat/${conv.id}`);
+      else navigate(chatPath(conv.id));
     } catch (err) {
       toast.error(errorMessage(err));
     } finally {
@@ -102,17 +105,19 @@ export function NewChatDialog({
       }
     >
       <div className="space-y-3">
-        <Tabs
-          value={mode}
-          onChange={(m) => {
-            setMode(m);
-            reset();
-          }}
-          tabs={[
-            { value: 'direct', label: 'Direktnachricht' },
-            { value: 'group', label: 'Gruppe' },
-          ]}
-        />
+        {!guest && (
+          <Tabs
+            value={mode}
+            onChange={(m) => {
+              setMode(m);
+              reset();
+            }}
+            tabs={[
+              { value: 'direct', label: 'Direktnachricht' },
+              { value: 'group', label: 'Gruppe' },
+            ]}
+          />
+        )}
 
         {!!connections?.length && (
           <Field label="Dienst">

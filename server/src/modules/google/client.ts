@@ -6,8 +6,10 @@
 import crypto from 'node:crypto';
 import type { AccountContext } from '../../core/module.js';
 import { isBackground } from '../../core/background.js';
-import { AuthError } from '../../core/errors.js';
-import { apiBuffer, apiFetch, apiJson, type RequestOptions } from '../../core/http.js';
+import { config } from '../../config.js';
+import { AppError, AuthError, HttpError } from '../../core/errors.js';
+import { apiFetch, apiJson, type RequestOptions } from '../../core/http.js';
+import { ResponseTooLargeError } from '../../core/safe-fetch.js';
 import { createTokenManager } from '../../core/oauth.js';
 import { googleOAuthClient } from './oauth.js';
 import { gmailCost, gmailQuota, isGmailUrl } from './quota.js';
@@ -23,6 +25,79 @@ export function gurl(base: string, params: Record<string, QueryValue> = {}): str
     else u.searchParams.set(k, String(v));
   }
   return u.toString();
+}
+
+/**
+ * Höchstgröße gepufferter Downloads (Drive-Dateien und -Exporte): 2× Upload-Limit, mindestens 64 MB. Google ist ein
+ * festes Ziel (nicht „restricted“) – die maxBytes-Grenze von safeFetch greift dort nicht, deshalb begrenzt das
+ * Modul selbst (Größe vorab aus den Metadaten und beim Lesen).
+ */
+export const DOWNLOAD_MAX_BYTES = Math.max(64, config.uploadMaxMb * 2) * 1024 * 1024;
+/** Frist fürs Lesen eines Downloads (apiFetch begrenzt nur die Zeit bis zu den Kopfzeilen) */
+const READ_DEADLINE_MS = 5 * 60_000;
+/** Abbruch, wenn so lange gar keine Daten kommen */
+const READ_STALL_MS = 60_000;
+
+/** Fehler, wenn die Metadaten schon eine zu große Datei melden */
+export class FileTooLargeError extends AppError {
+  constructor(maxBytes: number) {
+    super(413, 'file_too_large', `Datei ist zu groß zum Herunterladen (über ${Math.round(maxBytes / 1024 / 1024)} MB)`);
+  }
+}
+
+/** Prüft eine aus den Metadaten bekannte Größe gegen die Grenze */
+export function assertDownloadSize(size: number | string | undefined | null, maxBytes = DOWNLOAD_MAX_BYTES): void {
+  const n = Number(size);
+  if (size !== undefined && size !== null && size !== '' && Number.isFinite(n) && n > maxBytes) throw new FileTooLargeError(maxBytes);
+}
+
+/**
+ * Liest den Rumpf mit Größen- und Zeitgrenze in einen Buffer. Content-Length wird vorab geprüft, beim Lesen wird
+ * mitgezählt und bei Überschreitung, Ablauf der Frist oder Stillstand abgebrochen (Verbindung wird verworfen).
+ */
+export async function readLimited(res: Response, maxBytes = DOWNLOAD_MAX_BYTES, deadlineMs = READ_DEADLINE_MS): Promise<Buffer> {
+  const host = (() => {
+    try {
+      return new URL(res.url).host || 'Google';
+    } catch {
+      return 'Google';
+    }
+  })();
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new ResponseTooLargeError(host, maxBytes);
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timedOut = false;
+  const cancel = () => {
+    timedOut = true;
+    reader.cancel().catch(() => undefined);
+  };
+  const deadline = setTimeout(cancel, deadlineMs);
+  let stall = setTimeout(cancel, READ_STALL_MS);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (timedOut) throw new HttpError(504, `Zeitüberschreitung beim Herunterladen von ${host}`);
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(host, maxBytes);
+      }
+      chunks.push(value);
+      clearTimeout(stall);
+      stall = setTimeout(cancel, READ_STALL_MS);
+    }
+  } finally {
+    clearTimeout(deadline);
+    clearTimeout(stall);
+  }
+  return Buffer.concat(chunks, total);
 }
 
 export class GoogleClient {
@@ -75,8 +150,14 @@ export class GoogleClient {
     return this.withRetry(() => apiFetch(url, this.opts(url, opts)));
   }
 
-  buffer(url: string, opts: Omit<RequestOptions, 'token'> = {}) {
-    return this.withRetry(() => apiBuffer(url, this.opts(url, opts)));
+  /** Lädt binäre Inhalte begrenzt (opts.maxBytes, Standard DOWNLOAD_MAX_BYTES) in den Speicher */
+  async buffer(url: string, opts: Omit<RequestOptions, 'token'> = {}): Promise<{ data: Buffer; contentType: string; headers: Headers }> {
+    const res = await this.withRetry(() => apiFetch(url, this.opts(url, opts)));
+    return {
+      data: await readLimited(res, opts.maxBytes ?? DOWNLOAD_MAX_BYTES, Math.max(opts.timeoutMs ?? 0, READ_DEADLINE_MS)),
+      contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+      headers: res.headers,
+    };
   }
 
   /** Alle Seiten eines paginierten Endpunkts laden (nextPageToken). */

@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { BookOpen, Code2, ExternalLink, KeyRound, Pencil, Plus, Send, Trash2, Webhook as WebhookIcon } from 'lucide-react';
 import { WEBHOOK_EVENTS, type ApiScope, type ApiTokenCreated, type ApiTokenInfo, type Webhook, type WebhookCreated, type WebhookEvent } from '@kuvert/shared';
-import { api, errorMessage } from '@/lib/api';
+import { api, ApiError, errorMessage } from '@/lib/api';
 import { useAppInfo } from '@/lib/queries';
 import {
   Badge,
@@ -200,15 +200,29 @@ function CreateTokenDialog({ open, onClose, isAdmin, onCreated }: { open: boolea
   const [name, setName] = useState('');
   const [scopes, setScopes] = useState<ApiScope[]>(['read']);
   const [expires, setExpires] = useState('90');
+  // Der Server verlangt das aktuelle Passwort – außer in SSO-Sitzungen verknüpfter Konten (lokales Passwort dort ggf.
+  // unbekannt). Bei SSO-Konten erscheint das Feld deshalb erst, wenn der Server es anfordert.
+  const { data: app } = useAppInfo();
+  const [askPassword, setAskPassword] = useState(!app?.user?.ssoLinked);
+  const [password, setPassword] = useState('');
   const m = useMutation({
     mutationFn: () =>
-      api<ApiTokenCreated>('/profile/tokens', { method: 'POST', body: { name, scopes, expiresDays: expires === 'never' ? null : Number(expires) } }),
+      api<ApiTokenCreated>('/profile/tokens', {
+        method: 'POST',
+        body: { name, scopes, expiresDays: expires === 'never' ? null : Number(expires), ...(askPassword ? { password } : {}) },
+      }),
     onSuccess: (c) => {
       setName('');
       setScopes(['read']);
+      setPassword('');
       onCreated(c);
     },
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === 'password_required') {
+        setAskPassword(true);
+        toast.error('Bitte zur Bestätigung das aktuelle Passwort angeben');
+      } else toast.error(errorMessage(err));
+    },
   });
   const toggle = (s: ApiScope, v: boolean) => setScopes((cur) => (v ? [...new Set([...cur, s])] : cur.filter((x) => x !== s)));
   return (
@@ -219,7 +233,7 @@ function CreateTokenDialog({ open, onClose, isAdmin, onCreated }: { open: boolea
       footer={
         <>
           <Button onClick={onClose}>Abbrechen</Button>
-          <Button variant="primary" loading={m.isPending} disabled={!name.trim() || !scopes.length} onClick={() => m.mutate()}>
+          <Button variant="primary" loading={m.isPending} disabled={!name.trim() || !scopes.length || (askPassword && !password)} onClick={() => m.mutate()}>
             Token erstellen
           </Button>
         </>
@@ -247,6 +261,11 @@ function CreateTokenDialog({ open, onClose, isAdmin, onCreated }: { open: boolea
             <option value="never">Unbegrenzt</option>
           </Select>
         </Field>
+        {askPassword && (
+          <Field label="Aktuelles Passwort" hint="Ein Token bleibt auch nach dem Abmelden gültig – deshalb ist das Passwort zur Bestätigung nötig.">
+            <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
+          </Field>
+        )}
       </div>
     </Modal>
   );
@@ -259,10 +278,12 @@ function WebhooksCard() {
   const { confirm, dialog } = useConfirm();
   const { data: hooks, isLoading } = useQuery({ queryKey: webhooksKey, queryFn: () => api<Webhook[]>('/profile/webhooks') });
   const [edit, setEdit] = useState<Webhook | 'new' | null>(null);
+  // Wiedereinschalten verlangt das Passwort (außer SSO-Sitzung) → über den Dialog mit Passwortfeld
+  const [activateOnOpen, setActivateOnOpen] = useState(false);
   const [secret, setSecret] = useState<string | null>(null);
 
   const patch = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: Partial<Webhook> }) => api<Webhook>(`/profile/webhooks/${id}`, { method: 'PATCH', body }),
+    mutationFn: ({ id, body }: { id: string; body: Partial<Webhook> }) => api<Webhook>(`/profile/webhooks/${encodeURIComponent(id)}`, { method: 'PATCH', body }),
     onSuccess: () => qc.invalidateQueries({ queryKey: webhooksKey }),
     onError: (err) => toast.error(errorMessage(err)),
   });
@@ -327,11 +348,25 @@ function WebhooksCard() {
                 {h.lastDeliveryAt && <div className="mt-1 text-[11px] text-subtle">Zuletzt zugestellt {relativeTime(h.lastDeliveryAt)}</div>}
               </div>
               <div className="flex items-center gap-1">
-                <Switch checked={h.active} onChange={(v) => patch.mutate({ id: h.id, body: { active: v } })} />
+                <Switch
+                  checked={h.active}
+                  onChange={(v) => {
+                    if (v && !h.active) {
+                      setActivateOnOpen(true);
+                      setEdit(h);
+                    } else patch.mutate({ id: h.id, body: { active: v } });
+                  }}
+                />
                 <IconButton label="Test senden" onClick={() => test.mutate(h.id)} disabled={test.isPending}>
                   <Send className="h-4 w-4" />
                 </IconButton>
-                <IconButton label="Bearbeiten" onClick={() => setEdit(h)}>
+                <IconButton
+                  label="Bearbeiten"
+                  onClick={() => {
+                    setActivateOnOpen(false);
+                    setEdit(h);
+                  }}
+                >
                   <Pencil className="h-4 w-4" />
                 </IconButton>
                 <IconButton
@@ -351,6 +386,7 @@ function WebhooksCard() {
       {edit && (
         <WebhookDialog
           hook={edit === 'new' ? null : edit}
+          activate={activateOnOpen}
           onClose={() => setEdit(null)}
           onSaved={(s) => {
             setEdit(null);
@@ -378,7 +414,7 @@ function WebhooksCard() {
               <div className="mb-1.5 text-xs font-medium text-muted">Prüfung (Node.js)</div>
               <CodeBox
                 multiline
-                value={`const sig = 'sha256=' + crypto.createHmac('sha256', SECRET).update(rawBody).digest('hex');\nconst valid = crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(req.headers['x-kuvert-signature']));`}
+                value={`const ts = req.headers['x-kuvert-timestamp'];\nconst sig = 'sha256=' + crypto.createHmac('sha256', SECRET).update(ts + '.' + rawBody).digest('hex');\nconst given = String(req.headers['x-kuvert-signature-v2'] ?? '');\nconst valid = given.length === sig.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(given))\n  && Math.abs(Date.now() / 1000 - Number(ts)) < 300; // Schutz vor Wiedereinspielen`}
               />
             </div>
           </div>
@@ -389,22 +425,43 @@ function WebhooksCard() {
   );
 }
 
-function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClose: () => void; onSaved: (secret?: string) => void }) {
+function WebhookDialog({
+  hook,
+  activate,
+  onClose,
+  onSaved,
+}: {
+  hook: Webhook | null;
+  /** Aus dem Schalter der Liste geöffnet: Webhook soll wieder eingeschaltet werden */
+  activate?: boolean;
+  onClose: () => void;
+  onSaved: (secret?: string) => void;
+}) {
   const [name, setName] = useState(hook?.name ?? '');
   const [url, setUrl] = useState(hook?.url ?? '');
   const [events, setEvents] = useState<WebhookEvent[]>(hook?.events ?? ['mail.new']);
-  const [active, setActive] = useState(hook?.active ?? true);
+  const [active, setActive] = useState(activate || (hook?.active ?? true));
+  // Neuer Webhook, neue Ziel-URL oder Wiedereinschalten: Der Server verlangt das aktuelle Passwort (außer in SSO-Sitzungen, siehe Token-Dialog)
+  const { data: app } = useAppInfo();
+  const [askPassword, setAskPassword] = useState(!app?.user?.ssoLinked);
+  const [password, setPassword] = useState('');
+  const needsPassword = askPassword && (!hook || url !== hook.url || (active && !hook.active));
   const m = useMutation({
     mutationFn: async () => {
-      const body = { name, url, events, active };
+      const body = { name, url, events, active, ...(needsPassword ? { password } : {}) };
       if (hook) {
-        await api(`/profile/webhooks/${hook.id}`, { method: 'PATCH', body });
+        await api(`/profile/webhooks/${encodeURIComponent(hook.id)}`, { method: 'PATCH', body });
         return undefined;
       }
       return (await api<WebhookCreated>('/profile/webhooks', { method: 'POST', body })).secret;
     },
     onSuccess: (s) => onSaved(s),
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === 'password_required') {
+        setAskPassword(true);
+        toast.error('Bitte zur Bestätigung das aktuelle Passwort angeben');
+      } else toast.error(errorMessage(err));
+    },
   });
   return (
     <Modal
@@ -414,7 +471,12 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
       footer={
         <>
           <Button onClick={onClose}>Abbrechen</Button>
-          <Button variant="primary" loading={m.isPending} disabled={!name.trim() || !/^https?:\/\//.test(url) || !events.length} onClick={() => m.mutate()}>
+          <Button
+            variant="primary"
+            loading={m.isPending}
+            disabled={!name.trim() || !/^https?:\/\//.test(url) || !events.length || (needsPassword && !password)}
+            onClick={() => m.mutate()}
+          >
             Speichern
           </Button>
         </>
@@ -447,6 +509,14 @@ function WebhookDialog({ hook, onClose, onSaved }: { hook: Webhook | null; onClo
           </div>
         </div>
         <Switch checked={active} onChange={setActive} label="Aktiv" />
+        {needsPassword && (
+          <Field
+            label="Aktuelles Passwort"
+            hint="Ein aktiver Webhook schickt Ereignisse dauerhaft an diese Adresse – deshalb ist das Passwort zur Bestätigung nötig."
+          >
+            <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
+          </Field>
+        )}
         {!hook && (
           <p className="flex items-start gap-1.5 text-xs text-muted">
             <ExternalLink className="mt-0.5 h-3 w-3 shrink-0" /> Nach dem Speichern wird das Signatur-Geheimnis einmalig angezeigt.

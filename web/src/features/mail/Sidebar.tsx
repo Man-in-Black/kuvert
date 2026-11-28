@@ -13,7 +13,7 @@ import { api, errorMessage } from '@/lib/api';
 import { qk, useSettings, useUpdateSettings } from '@/lib/queries';
 import { cn } from '@/lib/utils';
 import { Button, ColorDot, Spinner, useConfirm, type MenuItem } from '@/components/ui';
-import { buildFolderTree, folderLabel, folderPath, mailKeys, moveMessages, type FolderNode, type ListView, type MessageRef } from './api';
+import { buildFolderTree, folderLabel, folderPath, mailKeys, moveMessages, pathId, type FolderNode, type ListView, type MessageRef } from './api';
 import { unifiedUnreadOf, useAllFolders, useMailAccounts } from './hooks';
 import { ContextMenu, PromptDialog } from './components/menus';
 import { FolderIcon } from './components/FolderIcon';
@@ -497,7 +497,7 @@ function AccountSection({
       label: 'Name',
       submit: async (name) => {
         try {
-          await api(`/mail/accounts/${account.id}/folders`, { method: 'POST', body: { name, parentId } });
+          await api(`/mail/accounts/${pathId(account.id)}/folders`, { method: 'POST', body: { name, parentId } });
           void qc.invalidateQueries({ queryKey: mailKeys.folders(account.id) });
         } catch (err) {
           toast.error(errorMessage(err));
@@ -525,7 +525,7 @@ function AccountSection({
             initial: f.name,
             submit: async (name) => {
               try {
-                await api(`/mail/accounts/${account.id}/folders`, { method: 'PATCH', body: { folderId: f.id, name } });
+                await api(`/mail/accounts/${pathId(account.id)}/folders`, { method: 'PATCH', body: { folderId: f.id, name } });
                 void qc.invalidateQueries({ queryKey: mailKeys.folders(account.id) });
               } catch (err) {
                 toast.error(errorMessage(err));
@@ -542,7 +542,7 @@ function AccountSection({
         onClick: async () => {
           if (!(await confirm(`Ordner „${f.name}“ mit allen Nachrichten löschen?`, { danger: true }))) return;
           try {
-            await api(`/mail/accounts/${account.id}/folders`, { method: 'DELETE', query: { folderId: f.id } });
+            await api(`/mail/accounts/${pathId(account.id)}/folders`, { method: 'DELETE', query: { folderId: f.id } });
             if (fav.isFavorite(account.id, f.id)) fav.remove(account.id, f.id);
             void qc.invalidateQueries({ queryKey: mailKeys.folders(account.id) });
             if (typeof current === 'object' && current.kind === 'folder' && current.folderId === f.id) navigate('/mail/unified');

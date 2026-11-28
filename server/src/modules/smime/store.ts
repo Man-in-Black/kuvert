@@ -141,35 +141,97 @@ export const smimeStore = {
     ).map((r) => ({ email: r.email, subject: r.subject, notAfter: r.not_after }));
   },
 
+  /**
+   * Manueller Import durch den Benutzer: speichert unter allen Zertifikatsadressen
+   * (oder der angegebenen Adresse) und ersetzt vorhandene Einträge bewusst.
+   */
   saveContact(userId: string, certPem: string, fallbackEmail?: string): string[] {
     const d = certDetails(certPem);
-    const emails = d.emails.length ? d.emails : fallbackEmail ? [fallbackEmail.toLowerCase()] : [];
+    const emails = d.emails.length ? d.emails : fallbackEmail ? [fallbackEmail.trim().toLowerCase()] : [];
     const stmt = getDb().prepare(
       `INSERT INTO smime_contacts (user_id, email, subject, not_after, cert_pem) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(user_id, email) DO UPDATE SET subject = excluded.subject, not_after = excluded.not_after,
-         cert_pem = excluded.cert_pem, updated_at = datetime('now')
-       WHERE excluded.not_after >= smime_contacts.not_after`,
+         cert_pem = excluded.cert_pem, updated_at = datetime('now')`,
     );
     for (const e of emails) stmt.run(userId, e, d.subject, d.notAfter, d.pem);
     return emails;
+  },
+
+  /**
+   * Merkt sich das Zertifikat eines geprüften Absenders (gültige Signatur, vertrauenswürdige
+   * Kette, Adresse passt zum From – das prüft der Aufrufer) für verschlüsselte Antworten.
+   * Gespeichert wird nur unter dieser einen Absenderadresse. Ein vorhandener Eintrag wird nur
+   * ersetzt, wenn er abgelaufen ist oder das neue Zertifikat vom selben Aussteller stammt
+   * (Verlängerung) – sonst könnte jede signierte Mail einer anderen, ebenfalls vertrauenswürdigen
+   * CA den gespeicherten Schlüssel still austauschen. Abweichende Zertifikate kann der Benutzer
+   * manuell importieren. Adressen eigener Zertifikate werden nie als Kontakt übernommen.
+   */
+  learnContact(userId: string, certPem: string, address: string): boolean {
+    const d = certDetails(certPem);
+    const email = address.trim().toLowerCase();
+    if (!email || !d.emails.includes(email)) return false;
+    const now = new Date().toISOString();
+    if (d.notAfter <= now) return false;
+    if (this.ownCertFor(userId, email, false)) return false;
+    const existing = getDb().prepare('SELECT cert_pem, not_after FROM smime_contacts WHERE user_id = ? AND email = ?').get(userId, email) as
+      | { cert_pem: string; not_after: string }
+      | undefined;
+    if (existing) {
+      let old: ReturnType<typeof certDetails> | undefined;
+      try {
+        old = certDetails(existing.cert_pem);
+      } catch {
+        /* unlesbarer Eintrag → ersetzen */
+      }
+      if (old) {
+        if (old.fingerprint === d.fingerprint) return true;
+        const expired = old.notAfter <= now;
+        const renewal = old.issuer === d.issuer && d.notAfter >= old.notAfter;
+        if (!expired && !renewal) return false;
+      }
+    }
+    getDb()
+      .prepare(
+        `INSERT INTO smime_contacts (user_id, email, subject, not_after, cert_pem) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, email) DO UPDATE SET subject = excluded.subject, not_after = excluded.not_after,
+           cert_pem = excluded.cert_pem, updated_at = datetime('now')`,
+      )
+      .run(userId, email, d.subject, d.notAfter, d.pem);
+    return true;
   },
 
   deleteContact(userId: string, email: string) {
     getDb().prepare('DELETE FROM smime_contacts WHERE user_id = ? AND email = ?').run(userId, email);
   },
 
-  /** Öffentliches Zertifikat für eine Empfängeradresse (eigene oder gesammelte) */
-  recipientCert(userId: string, address: string): string | undefined {
+  /** Eigenes Zertifikat für eine Adresse (validOnly: nur nicht abgelaufene) */
+  ownCertFor(userId: string, address: string, validOnly = true): string | undefined {
     const now = new Date().toISOString();
+    const a = address.trim().toLowerCase();
+    const own = (
+      getDb().prepare('SELECT cert_pem, emails_json, not_after FROM smime_certs WHERE user_id = ? ORDER BY not_after DESC').all(userId) as {
+        cert_pem: string;
+        emails_json: string;
+        not_after: string;
+      }[]
+    ).find((c) => (!validOnly || c.not_after > now) && (JSON.parse(c.emails_json) as string[]).includes(a));
+    return own?.cert_pem;
+  },
+
+  /**
+   * Öffentliches Zertifikat für eine Empfängeradresse. Eigene Zertifikate haben Vorrang
+   * vor gesammelten Kontakten – ein fremdes Zertifikat für die eigene Adresse darf nie
+   * dazu führen, dass Nachrichten (auch die Kopie an sich selbst) dafür verschlüsselt werden.
+   */
+  recipientCert(userId: string, address: string): string | undefined {
+    const a = address.trim().toLowerCase();
+    const own = this.ownCertFor(userId, a);
+    if (own) return own;
+    // Gehört die Adresse zu einem (abgelaufenen) eigenen Zertifikat, keinen gesammelten Kontakt nehmen
+    if (this.ownCertFor(userId, a, false)) return undefined;
     const row = getDb()
       .prepare('SELECT cert_pem FROM smime_contacts WHERE user_id = ? AND email = ? AND not_after > ?')
-      .get(userId, address, now) as { cert_pem: string } | undefined;
-    if (row) return row.cert_pem;
-    const own = (getDb().prepare('SELECT cert_pem, emails_json, not_after FROM smime_certs WHERE user_id = ?').all(userId) as {
-      cert_pem: string;
-      emails_json: string;
-      not_after: string;
-    }[]).find((c) => c.not_after > now && (JSON.parse(c.emails_json) as string[]).includes(address.toLowerCase()));
-    return own?.cert_pem;
+      .get(userId, a, new Date().toISOString()) as { cert_pem: string } | undefined;
+    return row?.cert_pem;
   },
 };

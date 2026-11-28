@@ -126,6 +126,10 @@ export interface AdminUser extends User {
   invitedBy?: string | null;
   /** Mitglied dieser Sichtbarkeitsgruppen */
   groupIds: string[];
+  /** E-Mail-Adresse vom Benutzer selbst gewählt (Registrierung, Gast-Beitritt, Profil) – keine SSO-Verknüpfung per E-Mail */
+  emailSelfSet?: boolean;
+  /** Anmeldung (bzw. erneute Passwortprüfung) gesperrt bis – null = nicht gesperrt */
+  loginLockedUntil?: string | null;
 }
 
 /** Vom Admin gepflegte Gruppe: Mitglieder sehen sich gegenseitig im Chat (wichtig für Gäste) */
@@ -150,6 +154,12 @@ export interface SystemPolicies {
   usersCanCreateApiTokens: boolean;
   /** Alle Benutzer dürfen Gäste in Chats einladen (Admins immer) */
   usersCanInviteGuests: boolean;
+  /**
+   * Interne Ziele, die von Benutzern eingetragene Server (IMAP/SMTP, DAV, WebDAV, Chat-Dienste, Webhooks …)
+   * trotzdem erreichen dürfen: Hostnamen (auch *.firma.lan), IP-Adressen oder Netze in CIDR-Schreibweise.
+   * Leer = private, Loopback- und Link-Local-Adressen sind für Benutzer gesperrt (Schutz vor SSRF).
+   */
+  internalTargets: string[];
 }
 
 export interface AuditEntry {

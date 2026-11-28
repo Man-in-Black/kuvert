@@ -1,9 +1,9 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { AccountInfo } from '@kuvert/shared';
+import type { AccountInfo, FieldDef } from '@kuvert/shared';
 import { config } from '../config.js';
 import { randomId } from '../core/crypto.js';
-import { AppError, BadRequestError } from '../core/errors.js';
+import { AppError, BadRequestError, publicErrorMessage } from '../core/errors.js';
 import type { ModuleContext } from '../core/module.js';
 import { createPkce } from '../core/oauth.js';
 import { sessions } from '../core/users.js';
@@ -44,18 +44,82 @@ function consentPage(ok: boolean, message?: string): string {
 /** Nur Einstellungsseiten als Rücksprungziel */
 const RETURN_TO = /^\/settings\/[a-z0-9-]+$/;
 
+/**
+ * OAuth-Kontoverbindung: `state` zusätzlich an ein signiertes, kurzlebiges Cookie dieses Browsers binden
+ * (wie beim SSO-Login), damit ein fremder Rücksprung-Link kein Konto in die eigene Sitzung schiebt.
+ */
+const OAUTH_COOKIE = 'kuvert_oauth_state';
+const OAUTH_COOKIE_PATH = '/api/oauth';
+
+function bindState(reply: FastifyReply, state: string) {
+  reply.setCookie(OAUTH_COOKIE, state, {
+    path: OAUTH_COOKIE_PATH,
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: config.secureCookies,
+    maxAge: 15 * 60,
+    signed: true,
+  });
+}
+
+function boundState(req: FastifyRequest): string | undefined {
+  const raw = req.cookies[OAUTH_COOKIE];
+  const unsigned = raw ? req.unsignCookie(raw) : undefined;
+  return unsigned?.valid ? (unsigned.value ?? undefined) : undefined;
+}
+
+/**
+ * Felder, deren Änderung das Ziel der Zugangsdaten ändert (Server, Port, Verschlüsselung, Zertifikatsprüfung).
+ * Ändert sich eines davon, müssen gespeicherte Passwörter/Tokens neu eingegeben werden.
+ */
+function isTargetField(f: FieldDef): boolean {
+  return f.type === 'url' || /host|url|server|port|security|selfsigned|instance/i.test(f.key);
+}
+
+/** Vergleichswert: Groß-/Kleinschreibung, Leerraum und abschließende Schrägstriche egal */
+const cmp = (v: unknown) =>
+  v === undefined || v === null ? '' : String(v).trim().toLowerCase().replace(/(?<!\/)\/+$/, '');
+
 const pending = new Map<string, PendingOAuth>();
+const PENDING_TTL_MS = 15 * 60_000;
+/** Offene Vorgänge je Benutzer bzw. insgesamt – sonst ließe sich der Speicher mit /start-Aufrufen füllen */
+const MAX_PENDING_PER_USER = 10;
+const MAX_PENDING_TOTAL = 10_000;
 setInterval(() => {
-  const cutoff = Date.now() - 15 * 60_000;
+  const cutoff = Date.now() - PENDING_TTL_MS;
   for (const [k, v] of pending) if (v.created < cutoff) pending.delete(k);
 }, 60_000).unref();
+
+/** Vorgang vormerken; ältere Vorgänge desselben Benutzers (bzw. insgesamt die ältesten) werden verdrängt */
+function addPending(state: string, entry: PendingOAuth) {
+  const own = [...pending].filter(([, v]) => v.userId === entry.userId).map(([k]) => k);
+  for (let i = 0; i <= own.length - MAX_PENDING_PER_USER; i++) pending.delete(own[i]!);
+  while (pending.size >= MAX_PENDING_TOTAL) pending.delete(pending.keys().next().value!);
+  pending.set(state, entry);
+}
+
+/** Start und Zustimmung je IP begrenzen (jeder Aufruf legt einen Vorgang an) */
+const OAUTH_START_LIMIT = { rateLimit: { max: 20, timeWindow: '1 minute' } };
 
 const patchSchema = z.object({
   name: z.string().min(1).max(200).optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   enabled: z.boolean().optional(),
-  settings: z.record(z.string(), z.unknown()).optional(),
+  // Größe des zusammengeführten Objekts prüft accounts.update (ACCOUNT_SETTINGS_MAX_BYTES, 413)
+  settings: z.record(z.string().max(100), z.unknown()).optional(),
 });
+
+/** Formularwerte der Einrichtung (Server, Benutzer, Passwort …) – großzügig, aber nicht beliebig groß */
+const SETUP_VALUES_MAX_BYTES = 64 * 1024;
+const setupValues = z
+  .record(z.string().max(100), z.unknown())
+  .refine((v) => Buffer.byteLength(JSON.stringify(v)) <= SETUP_VALUES_MAX_BYTES, 'Eingaben zu groß');
+
+/**
+ * Einrichtung und Zugangsdaten-Änderung bauen Verbindungen zu vom Benutzer angegebenen Servern auf
+ * (Anmeldeversuch, Autodiscover) – je IP begrenzen, damit sich darüber weder Passwörter raten noch Netze abtasten lassen.
+ */
+const ACCOUNT_SETUP_LIMIT = { rateLimit: { max: 20, timeWindow: '1 minute' } };
 
 export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
   const { accounts, registry } = ctx;
@@ -74,8 +138,8 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
   app.get('/api/accounts/types', async () => registry.listAccountTypes().filter((t) => policies.accountTypeAllowed(t.type)));
 
   /** Formularbasierte Einrichtung (IMAP, CalDAV, Nextcloud …) */
-  app.post('/api/accounts', async (req) => {
-    const body = parse(z.object({ type: z.string(), values: z.record(z.string(), z.unknown()) }), req.body);
+  app.post('/api/accounts', { config: ACCOUNT_SETUP_LIMIT }, async (req) => {
+    const body = parse(z.object({ type: z.string().max(100), values: setupValues }), req.body);
     const def = registry.getAccountType(body.type);
     if (!def) throw new BadRequestError(`Unbekannter Kontotyp: ${body.type}`);
     if (def.auth !== 'form' || !def.setup) throw new BadRequestError('Dieser Kontotyp wird per OAuth verbunden');
@@ -86,28 +150,59 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
     return accounts.toInfo(acc);
   });
 
-  /** Zugangsdaten eines Formular-Kontos ändern (leere Secret-Felder = unverändert) */
-  app.put<{ Params: { id: string } }>('/api/accounts/:id/credentials', async (req) => {
-    const body = parse(z.object({ values: z.record(z.string(), z.unknown()) }), req.body);
+  /**
+   * Zugangsdaten eines Formular-Kontos ändern (leere Secret-Felder = unverändert). Ändert sich das Ziel
+   * (Server/URL/Port/Verschlüsselung), müssen die Secret-Felder neu eingegeben werden – gespeicherte
+   * Passwörter werden nie an einen neuen Server geschickt.
+   */
+  app.put<{ Params: { id: string } }>('/api/accounts/:id/credentials', { config: ACCOUNT_SETUP_LIMIT }, async (req) => {
+    const body = parse(z.object({ values: setupValues }), req.body);
     const acc = accounts.get(req.user.id, req.params.id);
     const def = registry.getAccountType(acc.type);
     if (!def?.setup) throw new BadRequestError('Für diesen Kontotyp nicht möglich');
+    const fields = def.fields ?? [];
     const merged: Record<string, unknown> = { ...acc.config, ...acc.secrets };
+    const changed: string[] = [];
+    const newSecrets: string[] = [];
     for (const [k, v] of Object.entries(body.values)) {
-      const field = def.fields?.find((f) => f.key === k);
-      if (field?.secret && (v === '' || v === undefined || v === null)) continue;
+      const field = fields.find((f) => f.key === k);
+      if (field?.secret) {
+        if (v === '' || v === undefined || v === null) continue;
+        newSecrets.push(k);
+      } else if (cmp(v) !== cmp(acc.config[k])) changed.push(k);
       merged[k] = v;
     }
+    const targetChanged = changed.filter((k) => {
+      const f = fields.find((x) => x.key === k);
+      return f ? isTargetField(f) : /host|url|server|port|security/i.test(k);
+    });
+    if (targetChanged.length) {
+      // Alle gespeicherten Secrets verwerfen (auch unter anderem Namen gespeicherte, z. B. mailcow: Feld „password“
+      // → imapPassword) – an den neuen Server gehen nur frisch eingegebene Zugangsdaten
+      for (const k of Object.keys(acc.secrets)) if (!newSecrets.includes(k)) delete merged[k];
+      const missing = fields.filter((f) => f.secret && (acc.secrets[f.key] || f.required) && !newSecrets.includes(f.key));
+      if (missing.length) {
+        throw new AppError(
+          400,
+          'credentials_required',
+          `Server-Einstellungen wurden geändert (${targetChanged.join(', ')}) – bitte ${missing.map((f) => `„${f.label}“`).join(', ')} erneut eingeben.`,
+        );
+      }
+    }
     const result = await def.setup(merged);
-    return accounts.toInfo(
-      accounts.update(req.user.id, acc.id, {
-        email: result.email,
-        config: result.config ?? {},
-        secrets: result.secrets,
-        status: 'ok',
-        statusMessage: null,
-      }),
-    );
+    const updated = accounts.update(req.user.id, acc.id, {
+      email: result.email,
+      config: result.config ?? {},
+      secrets: result.secrets,
+      status: 'ok',
+      statusMessage: null,
+    });
+    // Ohne Secrets: nur, welche Felder geändert wurden
+    audit.log('account.credentials_changed', {
+      req,
+      details: { accountId: acc.id, type: acc.type, email: updated.email, changedFields: changed, secretsChanged: newSecrets, targetChanged: targetChanged.length > 0 },
+    });
+    return accounts.toInfo(updated);
   });
 
   app.patch<{ Params: { id: string } }>('/api/accounts/:id', async (req) => {
@@ -123,7 +218,7 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
   });
 
   app.put('/api/accounts/order', async (req) => {
-    const body = parse(z.object({ ids: z.array(z.string()) }), req.body);
+    const body = parse(z.object({ ids: z.array(z.string().max(100)).max(1000) }), req.body);
     accounts.reorder(req.user.id, body.ids);
     return { ok: true };
   });
@@ -140,7 +235,7 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
         await fn();
         results[name] = { ok: true };
       } catch (err) {
-        results[name] = { ok: false, message: (err as Error).message };
+        results[name] = { ok: false, message: publicErrorMessage((err as Error).message) };
       }
     };
     await Promise.all([
@@ -159,6 +254,7 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
 
   app.get<{ Params: { type: string }; Querystring: { accountId?: string; loginHint?: string; features?: string; returnTo?: string } }>(
     '/api/accounts/oauth/:type/start',
+    { config: OAUTH_START_LIMIT },
     async (req, reply) => {
       const def = registry.getAccountType(req.params.type);
       if (!def?.oauth) throw new BadRequestError('Kein OAuth-Kontotyp');
@@ -175,7 +271,8 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
       const returnTo = req.query.returnTo && RETURN_TO.test(req.query.returnTo) ? req.query.returnTo : undefined;
       const state = randomId(24);
       const { verifier, challenge } = createPkce();
-      pending.set(state, { userId: req.user.id, type: def.type, verifier, accountId: req.query.accountId, features, returnTo, created: Date.now() });
+      addPending(state, { userId: req.user.id, type: def.type, verifier, accountId: req.query.accountId, features, returnTo, created: Date.now() });
+      bindState(reply, state);
       const url = def.oauth.getAuthorizeUrl({
         state,
         redirectUri: config.oauthRedirectUri,
@@ -193,19 +290,22 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
    */
   app.get<{ Params: { type: string }; Querystring: { resume?: string; tenant?: string; returnTo?: string } }>(
     '/api/accounts/oauth/:type/consent',
+    { config: OAUTH_START_LIMIT },
     async (req, reply) => {
       const def = registry.getAccountType(req.params.type);
       const consent = def?.oauth?.adminConsent;
       if (!def || !consent?.available()) throw new BadRequestError('Für diesen Kontotyp ist keine Administratorzustimmung möglich');
       const resumed = req.query.resume ? pending.get(req.query.resume) : undefined;
       if (req.query.resume && resumed?.consent && resumed.userId === req.user.id && resumed.type === def.type) {
+        bindState(reply, req.query.resume);
         return reply.redirect(consent.url({ tenant: resumed.consent.tenant, redirectUri: config.oauthRedirectUri, state: req.query.resume }));
       }
       checkPolicy(req.user.id, def.type, true);
       const tenant = req.query.tenant && TENANT.test(req.query.tenant) ? req.query.tenant : 'organizations';
       const returnTo = req.query.returnTo && RETURN_TO.test(req.query.returnTo) ? req.query.returnTo : undefined;
       const state = randomId(24);
-      pending.set(state, { userId: req.user.id, type: def.type, verifier: '', returnTo, consent: { tenant }, created: Date.now() });
+      addPending(state, { userId: req.user.id, type: def.type, verifier: '', returnTo, consent: { tenant }, created: Date.now() });
+      bindState(reply, state);
       return reply.redirect(consent.url({ tenant, redirectUri: config.oauthRedirectUri, state }));
     },
   );
@@ -222,9 +322,19 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
     '/api/oauth/callback',
     { config: { public: true } },
     async (req, reply) => {
-      const st = req.query.state ? pending.get(req.query.state) : undefined;
-      const back = (params: Record<string, string>) => reply.redirect(`${st?.returnTo ?? '/settings/accounts'}?${new URLSearchParams(params).toString()}`);
+      const found = req.query.state ? pending.get(req.query.state) : undefined;
       if (req.query.state) pending.delete(req.query.state);
+      // state muss zum Cookie dieses Browsers passen und die Sitzung genau dem Benutzer gehören, der den Vorgang gestartet hat
+      const cookieState = boundState(req);
+      reply.clearCookie(OAUTH_COOKIE, { path: OAUTH_COOKIE_PATH });
+      const current = found ? sessions.resolve(req) : undefined;
+      const bound = !!found && !!cookieState && cookieState === req.query.state && current?.id === found.userId;
+      const st = bound ? found : undefined;
+      const back = (params: Record<string, string>) => reply.redirect(`${st?.returnTo ?? '/settings/accounts'}?${new URLSearchParams(params).toString()}`);
+      if (found && !bound) {
+        req.log.warn({ type: found.type, cookie: !!cookieState, session: !!current }, 'OAuth-Rücksprung ohne passende Sitzung/Cookie verworfen');
+        return back({ error: current ? 'Sitzung passt nicht zur Anmeldung – bitte erneut versuchen' : 'Bitte zuerst bei Kuvert anmelden und die Verbindung erneut starten' });
+      }
 
       // Rücksprung von der Administratorzustimmung
       if (st?.consent) {
@@ -248,13 +358,11 @@ export async function accountRoutes(app: FastifyInstance, ctx: ModuleContext) {
         const tenant = st && registry.getAccountType(st.type)?.oauth?.adminConsent?.tenantFromError(message);
         if (!st || !tenant) return { error: message };
         const state = randomId(24);
-        pending.set(state, { ...st, verifier: '', consent: { tenant }, created: Date.now() });
+        addPending(state, { ...st, verifier: '', consent: { tenant }, created: Date.now() });
         return { error: message, consent: st.type, consentState: state, tenant };
       };
       if (req.query.error) return back(withConsent(req.query.error_description || req.query.error));
       if (!st || !req.query.code) return back({ error: 'Ungültige oder abgelaufene Anmeldung – bitte erneut versuchen' });
-      const current = sessions.resolve(req);
-      if (current && current.id !== st.userId) return back({ error: 'Sitzung passt nicht zur Anmeldung' });
       const def = registry.getAccountType(st.type);
       if (!def?.oauth) return back({ error: 'Kontotyp nicht verfügbar' });
       try {

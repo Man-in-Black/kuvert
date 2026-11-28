@@ -7,7 +7,7 @@
  * damit Neuladen funktioniert). Fehlen sie, lädt das Fenster die Unterhaltung
  * ausgehend von der Nachricht selbst nach.
  */
-import type { FolderRole, MessageSummary } from '@kuvert/shared';
+import type { MessageSummary } from '@kuvert/shared';
 import { encodeMessageRef, type MessageLinkRef } from './links';
 
 export const MESSAGE_WINDOW_PATH = '/window/mail';
@@ -44,8 +44,6 @@ function cleanupHandovers() {
 export interface MessageWindowOptions {
   /** Ganze Unterhaltung zeigen – mit den Nachrichten der Listenzeile */
   conversation?: MessageSummary[];
-  /** Rolle des Ordners (Entwürfe, Papierkorb …), solange das Fenster sie nicht selbst kennt */
-  folderRole?: FolderRole;
 }
 
 /**
@@ -56,7 +54,6 @@ export interface MessageWindowOptions {
 export function openMessageWindow(ref: MessageLinkRef, opts: MessageWindowOptions = {}): boolean {
   const enc = encodeMessageRef(ref);
   const qs = new URLSearchParams({ m: enc });
-  if (opts.folderRole) qs.set('role', opts.folderRole);
 
   let handoverKey: string | undefined;
   if (opts.conversation) {

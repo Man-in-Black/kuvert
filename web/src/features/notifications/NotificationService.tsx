@@ -8,9 +8,9 @@ import { toast } from 'sonner';
 import type { CalendarEvent, MessageSummary } from '@kuvert/shared';
 import { desktop } from '@/lib/desktop';
 import { useServerEvent } from '@/lib/events';
-import { useAccountMap, useSettings } from '@/lib/queries';
-import { displayAddress } from '@/lib/utils';
-import { playBeep, pushActiveHere, showSystemNotification } from './push';
+import { useAccountMap, useAppInfo, useSettings } from '@/lib/queries';
+import { displayAddress, openExternal, safeHttpUrl } from '@/lib/utils';
+import { playBeep, pushActiveHere, resyncPush, showSystemNotification } from './push';
 import { bumpUnseen, inBackground } from './unseen';
 import { messageUrl } from '@/features/mail/links';
 
@@ -27,12 +27,22 @@ function eventTime(ev: CalendarEvent): string {
 
 export function NotificationService() {
   const { settings } = useSettings();
+  const { data: app } = useAppInfo();
   const accounts = useAccountMap();
   const navigate = useNavigate();
 
+  // Vorhandenes Push-Abo dieses Browsers an die aktuelle Sitzung binden (siehe resyncPush)
+  const userId = app?.user?.id;
+  useEffect(() => {
+    if (userId) void resyncPush(userId).catch(() => undefined);
+  }, [userId]);
+
   // Desktop-App: Klick auf eine ihrer Benachrichtigungen öffnet die passende Stelle in Kuvert
   useEffect(() => {
-    desktop?.onNavigate?.((url) => navigate(url));
+    // Nur App-interne Pfade (keine fremden Origins oder Protokoll-URLs)
+    desktop?.onNavigate?.((url) => {
+      if (typeof url === 'string' && url.startsWith('/') && !url.startsWith('//') && !url.startsWith('/\\')) navigate(url);
+    });
   }, [navigate]);
 
   /** Systembenachrichtigung – bei verborgenem Tab nicht, wenn auf diesem Gerät Web Push aktiv ist
@@ -85,10 +95,12 @@ export function NotificationService() {
     const body = [`${eventTime(ev)} (${when})`, ev.location].filter(Boolean).join(' · ');
     void systemNotify(ev.title || 'Termin', { body, tag: `event-${ev.id}`, requireInteraction: true }, '/calendar');
     bumpUnseen('calendar');
+    // Nur http(s)-Besprechungslinks anbieten (javascript:/data: aus fremden Kalendern nie öffnen)
+    const meetingUrl = safeHttpUrl(ev.onlineMeetingUrl);
     toast(ev.title || 'Termin', {
       description: body,
       duration: 15_000,
-      action: ev.onlineMeetingUrl ? { label: 'Beitreten', onClick: () => window.open(ev.onlineMeetingUrl, '_blank', 'noopener') } : undefined,
+      action: meetingUrl ? { label: 'Beitreten', onClick: () => openExternal(meetingUrl) } : undefined,
     });
     if (settings.notifications.sound) playBeep();
   });

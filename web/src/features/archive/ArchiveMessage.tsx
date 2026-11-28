@@ -13,6 +13,9 @@ import { escapeHtml, formatSize, parseAddressList, textToHtml } from '@/lib/util
 import { EMOJI_FONT_FACES, EMOJI_FONT_STACK, wrapEmoji } from '@/lib/emoji-font';
 import { openCompose } from '@/features/mail/compose-api';
 import { MailFrame } from '@/features/mail/components/MailFrame';
+import { stripRemoteContent } from '@/features/mail/sanitize';
+import { pathId } from '@/features/mail/api';
+import { stripRemoteResources } from '@/components/editor/remote-content';
 import { Avatar, Badge, Button, EmptyState, IconButton, Skeleton } from '@/components/ui';
 import { attachmentUrl, emlUrl, formatArchiveDate, useArchiverEmail } from './api';
 
@@ -28,19 +31,9 @@ function prepareHtml(html: string, allowRemote: boolean, forDisplay = true): { h
   });
   const doc = new DOMParser().parseFromString(`<!doctype html><html><body>${clean}</body></html>`, 'text/html');
   if (!allowRemote) {
-    doc.querySelectorAll('img').forEach((img) => {
-      const src = img.getAttribute('src') ?? '';
-      if (/^https?:/i.test(src)) {
-        img.setAttribute('data-blocked-src', src);
-        img.removeAttribute('src');
-        img.removeAttribute('srcset');
-        blocked++;
-      }
-    });
-    doc.querySelectorAll<HTMLElement>('[style*="url("]').forEach((el) => {
-      el.style.backgroundImage = 'none';
-      blocked++;
-    });
+    // Jede URL so auflösen wie der Browser (auch „\\evil/x“, „http:evil/x“, CSS-Escapes) –
+    // erlaubt bleiben nur data:, cid:, blob: und die eigene Origin
+    blocked = stripRemoteResources(doc.body, { images: 'strip-src' });
   }
   doc.querySelectorAll('a').forEach((a) => {
     a.setAttribute('target', '_blank');
@@ -111,7 +104,7 @@ export function ArchiveMessage({ id, onClose }: { id: number; onClose?: () => vo
   }
 
   const quoteHtml = () => {
-    const body = msg.htmlBody?.trim() ? prepareHtml(msg.htmlBody, false, false).html : textToHtml(msg.textBody ?? '');
+    const body = msg.htmlBody?.trim() ? stripRemoteContent(prepareHtml(msg.htmlBody, false, false).html).html : textToHtml(msg.textBody ?? '');
     return `<p></p><p>Am ${escapeHtml(formatArchiveDate(msg.sentDate, true))} schrieb ${escapeHtml(msg.from)}:</p><blockquote>${body}</blockquote>`;
   };
   const strip = (s: string) => s.replace(/^((re|aw|fw|fwd|wg)\s*:\s*)+/i, '');
@@ -127,7 +120,7 @@ export function ArchiveMessage({ id, onClose }: { id: number; onClose?: () => vo
   const forward = async () => {
     setBusy('forward');
     try {
-      const up = await api<UploadInfo>(`/mailarchiver/emails/${msg.id}/to-upload`, { method: 'POST' });
+      const up = await api<UploadInfo>(`/mailarchiver/emails/${pathId(msg.id)}/to-upload`, { method: 'POST' });
       openCompose({
         subject: `WG: ${strip(msg.subject)}`,
         html: `<p></p><p>Weitergeleitete Nachricht aus dem Archiv: „${escapeHtml(msg.subject)}“ vom ${escapeHtml(formatArchiveDate(msg.sentDate, true))}</p>`,

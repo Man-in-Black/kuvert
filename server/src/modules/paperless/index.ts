@@ -95,7 +95,7 @@ function mapDoc(d: RawDoc): PaperlessDocument {
     archivedFileName: d.archived_file_name ?? null,
     mimeType: d.mime_type ?? null,
     pageCount: d.page_count ?? null,
-    snippet: hl ? decodeEntities(hl.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim() || null : null,
+    snippet: hl ? decodeEntities(hl.replace(/<[^<>]+>/g, '')).replace(/\s+/g, ' ').trim() || null : null,
   };
 }
 
@@ -144,6 +144,8 @@ export default defineModule({
   name: 'Paperless-ngx',
   description: 'Dokumente aus Paperless-ngx anhängen und Mail-Anhänge an Paperless übergeben',
   migrations,
+  /** Bestand einmalig an die aktuelle Admin-URL binden (nur nötig, wenn diese aus der Umgebung stammt) */
+  init: () => credentials.bindLegacy(),
   /** Feature-Flag nur, wenn der Admin die Anbindung aktiviert hat */
   get features() {
     try {
@@ -171,11 +173,13 @@ export default defineModule({
     });
 
     /** Erreichbarkeit prüfen; mit eigenem Token des Admins auch die Anmeldung */
-    app.post('/admin/test', async (req) => {
+    app.post('/admin/test', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
       requireAdmin(req);
       const b = parse(z.object({ baseUrl: z.string().max(500).optional() }), req.body ?? {});
       const url = normalizePaperlessUrl(b.baseUrl || adminConfig.get().baseUrl);
-      const token = credentials.token(req.user.id);
+      // Eigenen Token nur an die Adresse senden, für die er hinterlegt ist
+      const row = credentials.row(req.user.id);
+      const token = credentials.usableAt(row, url) ? credentials.token(req.user.id) : undefined;
       if (token) {
         const stats = mapStats(await new PaperlessClient(url, token).json<RawStats>('statistics/'));
         return { ok: true, authenticated: true, stats, message: 'Verbindung und eigener API-Token funktionieren' };
@@ -203,18 +207,24 @@ export default defineModule({
 
     app.get('/me/config', async (req): Promise<PaperlessUserConfig> => credentials.info(req.user.id));
 
-    app.put('/me/config', async (req): Promise<PaperlessUserConfig> => {
+    app.put('/me/config', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req): Promise<PaperlessUserConfig> => {
       const b = parse(z.object({ token: z.string().max(500).optional(), baseUrl: z.string().max(500).nullable().optional() }), req.body);
       const admin = adminConfig.get();
       if (!admin.enabled) throw credentials.disabled();
-      const token = b.token?.trim() || credentials.token(req.user.id);
-      if (!token) throw new BadRequestError('API-Token fehlt');
-      const override = b.baseUrl === undefined ? (credentials.row(req.user.id)?.base_url ?? null) : b.baseUrl?.trim() ? normalizePaperlessUrl(b.baseUrl) : null;
+      const row = credentials.row(req.user.id);
+      const override = b.baseUrl === undefined ? (row?.base_url ?? null) : b.baseUrl?.trim() ? normalizePaperlessUrl(b.baseUrl) : null;
       const url = override || admin.baseUrl;
       if (!url) throw new BadRequestError('Bitte die URL von Paperless angeben');
+      // Gespeicherten Token nur an die Adresse senden, unter der er gespeichert wurde – sonst neu eingeben
+      // (auch wenn der Admin die Standard-URL geändert hat)
+      const urlChanged = !!row && row.token_url !== url;
+      if (urlChanged && !b.token?.trim()) throw new BadRequestError('Die Adresse wurde geändert – bitte den API-Token erneut eingeben');
+      const token = b.token?.trim() || credentials.token(req.user.id);
+      if (!token) throw new BadRequestError('API-Token fehlt');
       // Token vor dem Speichern prüfen
-      await new PaperlessClient(url, token).json<RawStats>('statistics/');
-      credentials.save(req.user.id, token, override);
+      await new PaperlessClient(url, token, !!override).json<RawStats>('statistics/');
+      credentials.save(req.user.id, token, override, url);
+      audit.log('paperless.credentials_changed', { req, details: { overrideUrl: override, tokenChanged: !!b.token?.trim(), urlChanged } });
       return credentials.info(req.user.id);
     });
 

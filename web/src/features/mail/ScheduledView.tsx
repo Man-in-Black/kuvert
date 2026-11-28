@@ -1,13 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { format } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { CalendarClock, PenLine, RotateCcw, X } from 'lucide-react';
+import { CalendarClock, PenLine, RotateCcw, Trash2, X } from 'lucide-react';
 import type { ScheduledSend } from '@kuvert/shared';
 import { errorMessage } from '@/lib/api';
 import { useAccountMap } from '@/lib/queries';
-import { Badge, Button, ColorDot, EmptyState, Spinner } from '@/components/ui';
+import { Badge, Button, ColorDot, EmptyState, Spinner, useConfirm } from '@/components/ui';
 import { fetchScheduled, mailKeys } from './api';
-import { cancelJob, restoreInit, retryJob } from './compose/send';
+import { cancelJob, discardJob, restoreInit, retryJob } from './compose/send';
 import { openComposer } from './compose/store';
 
 const STATUS: Record<ScheduledSend['status'], { label: string; color: string }> = {
@@ -23,6 +23,8 @@ export function ScheduledView() {
   const qc = useQueryClient();
   const accounts = useAccountMap();
   const { data, isLoading, error } = useQuery({ queryKey: mailKeys.scheduled, queryFn: fetchScheduled, refetchInterval: 30_000 });
+
+  const { confirm, dialog: confirmDialog } = useConfirm();
 
   const refresh = () => void qc.invalidateQueries({ queryKey: mailKeys.scheduled });
 
@@ -85,22 +87,37 @@ export function ScheduledView() {
                   </>
                 )}
                 {j.status === 'failed' && (
-                  <Button
-                    size="sm"
-                    icon={<RotateCcw className="h-3.5 w-3.5" />}
-                    onClick={async () => {
-                      await retryJob(j.id);
-                      refresh();
-                    }}
-                  >
-                    Erneut senden
-                  </Button>
+                  <>
+                    <Button
+                      size="sm"
+                      icon={<RotateCcw className="h-3.5 w-3.5" />}
+                      onClick={async () => {
+                        await retryJob(j.id);
+                        refresh();
+                      }}
+                    >
+                      Erneut senden
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={<Trash2 className="h-3.5 w-3.5" />}
+                      onClick={async () => {
+                        if (!(await confirm('Diese Nachricht verwerfen? Inhalt und Anhänge werden gelöscht.', { danger: true }))) return;
+                        await discardJob(j.id);
+                        refresh();
+                      }}
+                    >
+                      Verwerfen
+                    </Button>
+                  </>
                 )}
               </div>
             );
           })
         )}
       </div>
+      {confirmDialog}
     </div>
   );
 }

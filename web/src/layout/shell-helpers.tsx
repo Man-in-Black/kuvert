@@ -1,10 +1,12 @@
 import { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
+import { toast } from 'sonner';
 import { BookOpen, LogOut, Monitor, Moon, Settings as SettingsIcon, Shield, Sun, UserRound } from 'lucide-react';
 import type { UserSettings } from '@kuvert/shared';
-import { api } from '@/lib/api';
-import { qk, useAppInfo, useSettings, useUpdateSettings } from '@/lib/queries';
+import { clearUserStorage, leaveAfterLogout, logoutOnServer, LOGOUT_FAILED_TEXT } from '@/lib/logout-cleanup';
+import { unsubscribePushQuietly } from '@/features/notifications/push';
+import { useAppInfo, useSettings, useUpdateSettings } from '@/lib/queries';
 import { useModules } from '@/modules/context';
 import type { NavItem, ShellAction, SidePanelDef } from '@/modules/types';
 import { toggleSidePanel, useSidePanelOpen } from './side-panel-store';
@@ -12,22 +14,26 @@ import type { MenuItem } from '@/components/ui';
 
 export function useLogout() {
   const qc = useQueryClient();
-  const navigate = useNavigate();
-  return async () => {
-    let redirect: string | null = null;
+  const logout = async (): Promise<void> => {
+    // Push-Abo dieses Geräts vorher abmelden (solange die Sitzung noch gilt) – sonst bekäme das Gerät weiter
+    // Benachrichtigungen; der Server verwirft es mit der Sitzung ohnehin, der Browser behielte es aber
+    await unsubscribePushQuietly();
+    let redirect: string | null;
     try {
-      const res = await api<{ redirect?: string | null }>('/auth/logout', { method: 'POST' });
-      redirect = res.redirect ?? null;
-    } finally {
-      // SSO: auch beim Anbieter abmelden (falls im Admin-Bereich eingeschaltet)
-      if (redirect) window.location.href = redirect;
-      else {
-        qc.clear();
-        await qc.invalidateQueries({ queryKey: qk.app });
-        navigate('/');
-      }
+      // Nur http(s) – die Adresse kommt aus der SSO-Konfiguration (Discovery des Anbieters)
+      redirect = await logoutOnServer();
+    } catch {
+      // Server hat nicht bestätigt: NICHT stillschweigend neu laden (die Sitzung gälte weiter und die Person hielte
+      // sich für abgemeldet) – Inhalte im Browser-Speicher trotzdem entfernen und deutlich warnen
+      clearUserStorage();
+      toast.error(LOGOUT_FAILED_TEXT, { id: 'logout-failed', duration: 30_000, action: { label: 'Erneut versuchen', onClick: () => void logout() } });
+      return;
     }
+    // Speicher leeren, andere Tabs benachrichtigen, hart neu laden (Modul-Zustände wie offene Verfassen-Fenster
+    // oder der KI-Chat überleben sonst im Tab) – bzw. SSO: auch beim Anbieter abmelden (falls eingeschaltet)
+    leaveAfterLogout(qc, redirect);
   };
+  return logout;
 }
 
 /** Navigationseinträge aller Module, aufgeteilt in Haupt- und Systembereich */

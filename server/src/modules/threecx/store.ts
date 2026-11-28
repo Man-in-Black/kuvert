@@ -3,7 +3,7 @@ import type { ThreeCxAdminConfig } from '@kuvert/shared';
 import { getDb, kv } from '../../core/db.js';
 import { decrypt, encrypt } from '../../core/crypto.js';
 import { AppError } from '../../core/errors.js';
-import { ThreeCxClient } from './client.js';
+import { normalizeThreeCxUrl, ThreeCxClient } from './client.js';
 
 export const migrations = [
   {
@@ -29,6 +29,15 @@ interface StoredConfig {
   clientId: string;
   secretEnc?: string | null;
   plusPrefix?: string;
+}
+
+/** Gleiche Anlage (Schema, Host, Port)? Ungültige Adressen gelten als verschieden */
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(normalizeThreeCxUrl(a)).origin === new URL(normalizeThreeCxUrl(b)).origin;
+  } catch {
+    return false;
+  }
 }
 
 function stored(): StoredConfig {
@@ -72,8 +81,15 @@ export const adminConfig = {
     return c.enabled && !!c.baseUrl && !!c.clientId && c.secretConfigured;
   },
 
+  /**
+   * Der gespeicherte Schlüssel geht nur an die gespeicherte Adresse: Wer eine andere Adresse prüfen
+   * will, muss den Schlüssel mitschicken (sonst ließe er sich an einen fremden Server lenken).
+   */
   client(override?: { baseUrl?: string; clientId?: string; secret?: string }): ThreeCxClient {
     const c = this.get();
+    if (override?.baseUrl && !override.secret && !sameOrigin(override.baseUrl, c.baseUrl)) {
+      throw new AppError(400, 'secret_required', 'Für eine andere Adresse bitte auch den API-Schlüssel angeben – der gespeicherte wird nur an die gespeicherte Adresse geschickt');
+    }
     const baseUrl = override?.baseUrl || c.baseUrl;
     const clientId = override?.clientId || c.clientId;
     const secret = override?.secret || this.secret();

@@ -3,10 +3,20 @@
  *
  * Jeder hält den Verlauf selbst. Wer neu dazukommt, fragt nach („request“), und die anderen
  * schicken ihm den Verlauf direkt zu („history“, in Paketen unter LiveKits Größengrenze).
- * Doppelte Nachrichten fallen über die ID heraus, sortiert wird nach Zeitpunkt.
+ * Doppelte Nachrichten fallen über Absender und ID heraus (msgKey) – nur über die ID könnte jemand eine
+ * fremde ID vorab mit eigener Nachricht belegen und so deren echte Nachricht verschwinden lassen.
+ * Sortiert wird nach Zeitpunkt.
+ *
+ * Den Verlauf kann der Absender beliebig zusammenstellen – Absender fremder Nachrichten darin sind
+ * nicht überprüfbar. Deshalb: Verlauf nur kurz nach der eigenen Anfrage und nur von einer Person
+ * (wer zuerst antwortet) übernehmen; fremde Nachrichten daraus sichtbar als „aus Verlauf von …“
+ * kennzeichnen; angeblich eigene Nachrichten (die es bei neuer Identität nicht geben kann) verwerfen.
+ * Verlauf von Gästen (ohne Konto bzw. Gastkonto) gar nicht übernehmen: Sie könnten Nachrichten
+ * angeblich von Kolleginnen und Kollegen unterschieben; den Verlauf liefert ohnehin jemand aus Kuvert.
  */
 import { RoomEvent, type Room, type RemoteParticipant } from 'livekit-client';
 import { MEET_TOPIC_CHAT } from '@kuvert/shared';
+import { isGuestParticipant } from './names';
 
 export interface CallChatMessage {
   id: string;
@@ -15,16 +25,23 @@ export interface CallChatMessage {
   name: string;
   text: string;
   at: number;
+  /** Aus dem nachgeladenen Verlauf, weitergereicht von dieser Person – Absender nicht überprüft */
+  via?: string;
 }
 
 type Msg = { t: 'msg'; m: CallChatMessage } | { t: 'history'; ms: CallChatMessage[] } | { t: 'request' };
 
 export const CHAT_MAX_LENGTH = 2000;
 const HISTORY_MAX = 300;
+/** So lange nach der eigenen Anfrage wird ein Verlauf angenommen */
+const HISTORY_WINDOW_MS = 30_000;
 /** Zuverlässige Datenpakete sind bei LiveKit auf ~15 KB begrenzt */
 const PACKET_MAX = 12_000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+/** Schlüssel gegen Doppelte: Absender-Identität und ID (die ID allein wählt der Absender frei) */
+const msgKey = (m: Pick<CallChatMessage, 'from' | 'id'>) => `${m.from}\u0000${m.id}`;
 
 const valid = (m: unknown): m is CallChatMessage => {
   const x = m as CallChatMessage;
@@ -33,6 +50,7 @@ const valid = (m: unknown): m is CallChatMessage => {
     typeof x.id === 'string' &&
     x.id.length <= 40 &&
     typeof x.name === 'string' &&
+    x.name.length <= 200 &&
     typeof x.text === 'string' &&
     x.text.length <= CHAT_MAX_LENGTH &&
     typeof x.at === 'number'
@@ -40,10 +58,15 @@ const valid = (m: unknown): m is CallChatMessage => {
 };
 
 export class ChatSync {
-  private byId = new Map<string, CallChatMessage>();
+  /** Bekannte Nachrichten je msgKey */
+  private byKey = new Map<string, CallChatMessage>();
   private list: CallChatMessage[] = [];
   private listeners = new Set<() => void>();
   private incomingListeners = new Set<(m: CallChatMessage) => void>();
+  /** Verlauf wird bis zu diesem Zeitpunkt angenommen (nach der eigenen Anfrage) */
+  private historyUntil = 0;
+  /** Wer den Verlauf liefert (die erste Antwort); Pakete anderer werden verworfen */
+  private historySource: string | null = null;
 
   constructor(private room: Room) {
     room.on(RoomEvent.DataReceived, this.onData);
@@ -71,6 +94,8 @@ export class ChatSync {
 
   /** Beim Betreten des Anrufs: bisherigen Verlauf erfragen */
   requestHistory() {
+    this.historyUntil = Date.now() + HISTORY_WINDOW_MS;
+    this.historySource = null;
     this.publish({ t: 'request' });
   }
 
@@ -93,17 +118,18 @@ export class ChatSync {
   private add(ms: CallChatMessage[]): CallChatMessage[] {
     const added: CallChatMessage[] = [];
     for (const m of ms) {
-      if (this.byId.has(m.id)) continue;
-      this.byId.set(m.id, m);
+      const key = msgKey(m);
+      if (this.byKey.has(key)) continue;
+      this.byKey.set(key, m);
       added.push(m);
     }
     if (!added.length) return added;
     let next = [...this.list, ...added];
     if (added.length > 1 || (this.list.length && added[0]!.at < this.list[this.list.length - 1]!.at)) {
-      next.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));
+      next.sort((a, b) => a.at - b.at || (msgKey(a) < msgKey(b) ? -1 : 1));
     }
     if (next.length > HISTORY_MAX) {
-      for (const old of next.slice(0, next.length - HISTORY_MAX)) this.byId.delete(old.id);
+      for (const old of next.slice(0, next.length - HISTORY_MAX)) this.byKey.delete(msgKey(old));
       next = next.slice(-HISTORY_MAX);
     }
     this.list = next;
@@ -157,13 +183,42 @@ export class ChatSync {
       case 'msg': {
         if (!valid(msg.m)) return;
         // Absender und Name kommen aus LiveKit, nicht aus der Nachricht
-        const m = { ...msg.m, from: participant.identity, name: participant.name || msg.m.name, at: Math.min(msg.m.at, Date.now()) };
+        const m: CallChatMessage = {
+          id: msg.m.id,
+          from: participant.identity,
+          name: participant.name || msg.m.name,
+          text: msg.m.text,
+          at: Math.min(msg.m.at, Date.now()),
+        };
         for (const added of this.add([m])) for (const fn of this.incomingListeners) fn(added);
         break;
       }
-      case 'history':
-        if (Array.isArray(msg.ms)) this.add(msg.ms.filter(valid));
+      case 'history': {
+        // Nur angefragt (kurz nach der eigenen Anfrage), nur von einer Person und nie von Gästen
+        // (Identität und Metadaten legt der Server im Token fest). Ein Gast belegt die Quelle auch nicht.
+        if (!Array.isArray(msg.ms) || Date.now() > this.historyUntil) return;
+        if (isGuestParticipant(participant)) return;
+        if (this.historySource === null) this.historySource = participant.identity;
+        else if (this.historySource !== participant.identity) return;
+        const own = this.room.localParticipant.identity;
+        const sender = participant.name || participant.identity;
+        const ms: CallChatMessage[] = [];
+        for (const x of msg.ms) {
+          if (!valid(x) || typeof x.from !== 'string' || x.from.length > 200 || x.from === own) continue;
+          const self = x.from === participant.identity;
+          ms.push({
+            id: x.id,
+            from: x.from,
+            // Eigene Nachrichten des Absenders: Name aus LiveKit; fremde: gekennzeichnet
+            name: self ? sender : x.name,
+            text: x.text,
+            at: Math.min(x.at, Date.now()),
+            ...(self ? {} : { via: sender }),
+          });
+        }
+        this.add(ms);
         break;
+      }
       case 'request':
         if (this.list.length) this.sendHistory(participant.identity);
         break;

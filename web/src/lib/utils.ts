@@ -69,6 +69,43 @@ export function colorFromString(s: string): string {
   return `hsl(${h % 360} 55% 48%)`;
 }
 
+/** Nur http(s)-Links durchlassen (z. B. Besprechungs-URLs aus fremden Kalendern) – sonst null */
+export function safeHttpUrl(url: string | null | undefined): string | null {
+  const s = url?.trim();
+  if (!s || !/^https?:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Externen Link in neuem Tab öffnen – nur http(s), ohne Zugriff auf dieses Fenster */
+export function openExternal(url: string | null | undefined): void {
+  const safe = safeHttpUrl(url);
+  if (safe) window.open(safe, '_blank', 'noopener,noreferrer');
+}
+
+/**
+ * Bildquelle für Kontakt-/Profilfotos: data:image, blob: und Bilder dieses Servers immer,
+ * externe http(s)-Bilder nur, wenn Remote-Inhalte erlaubt sind (sonst null → Initialen-Avatar).
+ * Ein externes Bild verrät dem fremden Server sonst IP-Adresse und Zeitpunkt des Aufrufs.
+ */
+export function safeImageSrc(url: string | null | undefined, allowRemote: boolean): string | null {
+  const s = url?.trim();
+  if (!s) return null;
+  if (/^data:image\//i.test(s) || /^blob:/i.test(s)) return s;
+  try {
+    const u = new URL(s, window.location.origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.origin === window.location.origin) return u.href;
+    return allowRemote ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }

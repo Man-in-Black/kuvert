@@ -25,7 +25,6 @@ import { imapOptions, smtpTransport, type ImapConfig, type ImapSecrets } from '.
 import { ImapConnection, ImapIdleWatcher } from './connection.js';
 import {
   attachmentNames,
-  LruCache,
   detectRole,
   findTextPart,
   hasAttachments,
@@ -41,6 +40,61 @@ import {
 
 const FOLDER_TTL = 5 * 60_000;
 
+/**
+ * LRU-Cache mit Byte-Budget. Zählt die Größe je Eintrag, damit wenige sehr große
+ * Nachrichten (Anhänge) den Speicher nicht sprengen – die Begrenzung nach Anzahl allein
+ * erlaubte je Konto 15 × 25 MB Rohdaten plus geparste Kopien.
+ */
+class ByteBudgetCache<V> {
+  private map = new Map<string, { value: V; size: number }>();
+  private bytes = 0;
+
+  constructor(
+    private maxBytes: number,
+    private maxEntries: number,
+  ) {}
+
+  get(key: string): V | undefined {
+    const e = this.map.get(key);
+    if (!e) return undefined;
+    this.map.delete(key);
+    this.map.set(key, e);
+    return e.value;
+  }
+
+  set(key: string, value: V, size: number) {
+    this.delete(key);
+    if (size > this.maxBytes) return;
+    this.map.set(key, { value, size });
+    this.bytes += size;
+    while ((this.bytes > this.maxBytes || this.map.size > this.maxEntries) && this.map.size) {
+      const [k, e] = this.map.entries().next().value as [string, { value: V; size: number }];
+      this.map.delete(k);
+      this.bytes -= e.size;
+    }
+  }
+
+  delete(key: string) {
+    const e = this.map.get(key);
+    if (!e) return;
+    this.bytes -= e.size;
+    this.map.delete(key);
+  }
+
+  deleteWhere(pred: (key: string) => boolean) {
+    for (const k of [...this.map.keys()]) if (pred(k)) this.delete(k);
+  }
+}
+
+/** Nachrichten ab dieser Größe werden gar nicht zwischengespeichert */
+const CACHE_MAX_MESSAGE = 25 * 1024 * 1024;
+/**
+ * Gemeinsame Caches aller IMAP-Konten (Schlüssel: Konto, Ordner, UID). Geparste Nachrichten
+ * werden grob nach doppelter Rohgröße gewichtet (Text/HTML als JS-Strings + dekodierte Anhänge).
+ */
+const rawCache = new ByteBudgetCache<Buffer>(64 * 1024 * 1024, 200);
+const parsedCache = new ByteBudgetCache<ParsedRaw>(64 * 1024 * 1024, 100);
+
 /** Unterhaltung (getThread): höchstens so viele Message-IDs je Suchrunde bzw. Treffer je Ordner */
 const THREAD_MAX_IDS = 20;
 const THREAD_MAX_PER_FOLDER = 100;
@@ -50,8 +104,6 @@ export class ImapMailProvider implements MailProvider {
   private watchers = new Set<ImapIdleWatcher>();
   private transport: Transporter | null = null;
   private folderCache: { at: number; folders: MailFolder[]; delimiter: string } | null = null;
-  private rawCache = new LruCache<Buffer>(15);
-  private parsedCache = new LruCache<ParsedRaw>(10);
 
   constructor(private ctx: AccountContext) {
     this.conn = new ImapConnection(() => imapOptions(this.cfg, this.secrets), ctx.log);
@@ -207,10 +259,11 @@ export class ImapMailProvider implements MailProvider {
     }
     for (const g of groups.values()) {
       try {
-        const rows = await c.fetchAll(g.uids.join(','), { uid: true, bodyParts: [{ key: g.part.key, maxLength: 2048 }] }, { uid: true });
-        for (const r of rows) {
+        // Einzeln verarbeiten statt fetchAll und auf 4 KB kürzen: Ein (eigener) Server kann maxLength ignorieren –
+        // so wird nie mehr als eine Antwort auf einmal gehalten und die Vorschau nie aus Megabytes dekodiert
+        for await (const r of c.fetch(g.uids.join(','), { uid: true, bodyParts: [{ key: g.part.key, maxLength: 2048 }] }, { uid: true })) {
           const buf = r.bodyParts?.get(g.part.key) ?? r.bodyParts?.get(g.part.key.toLowerCase()) ?? r.bodyParts?.values().next().value;
-          if (buf) out.set(r.uid, previewFromPart(buf, g.part));
+          if (buf) out.set(r.uid, previewFromPart(buf.subarray(0, 4096), g.part));
         }
       } catch (err) {
         this.ctx.log.debug({ err }, 'Vorschau konnte nicht geladen werden');
@@ -341,9 +394,13 @@ export class ImapMailProvider implements MailProvider {
     return n;
   }
 
+  private cacheKey(folderId: string, messageId: string): string {
+    return `${this.accountId}\u0000${folderId}\u0000${messageId}`;
+  }
+
   async getRawMessage(folderId: string, messageId: string): Promise<Buffer> {
-    const key = `${folderId}\u0000${messageId}`;
-    const cached = this.rawCache.get(key);
+    const key = this.cacheKey(folderId, messageId);
+    const cached = rawCache.get(key);
     if (cached) return cached;
     const uid = this.uid(messageId);
     const raw = await this.conn.withMailbox(folderId, async (c) => {
@@ -351,16 +408,17 @@ export class ImapMailProvider implements MailProvider {
       return msg && msg.source ? msg.source : undefined;
     });
     if (!raw) throw new NotFoundError('Nachricht');
-    if (raw.length < 25 * 1024 * 1024) this.rawCache.set(key, raw);
+    if (raw.length <= CACHE_MAX_MESSAGE) rawCache.set(key, raw, raw.length);
     return raw;
   }
 
   private async parsed(folderId: string, messageId: string): Promise<ParsedRaw> {
-    const key = `${folderId}\u0000${messageId}`;
-    const cached = this.parsedCache.get(key);
+    const key = this.cacheKey(folderId, messageId);
+    const cached = parsedCache.get(key);
     if (cached) return cached;
-    const p = await parseRawMessage(await this.getRawMessage(folderId, messageId));
-    this.parsedCache.set(key, p);
+    const raw = await this.getRawMessage(folderId, messageId);
+    const p = await parseRawMessage(raw);
+    if (raw.length <= CACHE_MAX_MESSAGE) parsedCache.set(key, p, raw.length * 2);
     return p;
   }
 
@@ -397,7 +455,9 @@ export class ImapMailProvider implements MailProvider {
     const fetched = await this.conn.withMailbox(folderId, async (c) => {
       const list: { uid: number; source?: Buffer; structure?: FetchMessageObject['bodyStructure'] }[] = [];
       for await (const msg of c.fetch(uids.join(','), { uid: true, bodyStructure: true, source: { maxLength: 300_000 } }, { uid: true })) {
-        list.push({ uid: msg.uid, source: msg.source, structure: msg.bodyStructure });
+        // Server darf maxLength ignorieren → selbst kürzen (Kopie, damit der große Puffer freigegeben werden kann)
+        const source = msg.source ? Buffer.from(msg.source.subarray(0, 300_000)) : undefined;
+        list.push({ uid: msg.uid, source, structure: msg.bodyStructure });
       }
       return list;
     });
@@ -508,9 +568,10 @@ export class ImapMailProvider implements MailProvider {
   }
 
   private invalidateMessages(folderId: string, ids?: string[]) {
-    const pred = (k: string) => k.startsWith(`${folderId}\u0000`) && (!ids || ids.includes(k.split('\u0000')[1]!));
-    this.rawCache.deleteWhere(pred);
-    this.parsedCache.deleteWhere(pred);
+    const prefix = `${this.accountId}\u0000${folderId}\u0000`;
+    const pred = (k: string) => k.startsWith(prefix) && (!ids || ids.includes(k.slice(prefix.length)));
+    rawCache.deleteWhere(pred);
+    parsedCache.deleteWhere(pred);
   }
 
   async updateFlags(folderId: string, messageIds: string[], flags: FlagUpdate): Promise<void> {
@@ -593,8 +654,9 @@ export class ImapMailProvider implements MailProvider {
     this.watchers.clear();
     this.transport?.close();
     this.transport = null;
-    this.rawCache.clear();
-    this.parsedCache.clear();
+    const prefix = `${this.accountId}\u0000`;
+    rawCache.deleteWhere((k) => k.startsWith(prefix));
+    parsedCache.deleteWhere((k) => k.startsWith(prefix));
     await this.conn.close();
   }
 }

@@ -15,18 +15,29 @@ import { canCompose, openCompose } from '@/features/mail/compose-api';
 import { escapeHtml } from '@/lib/utils';
 import { playBeep } from '@/features/notifications/push';
 import { callState, type ActiveCall } from './store';
+import { GUEST_PREFIX, isGuestParticipant, PersonName, plainName } from './names';
 
-const GUEST_PREFIX = 'guest:';
+/**
+ * Ab mehr Wartenden als hier nur noch ein gebündelter Hinweis „N Personen warten“ statt einem je Person –
+ * sonst könnte jemand mit vielen Anklopf-Anfragen den Bildschirm mit dauerhaften Hinweisen zupflastern
+ */
+const LOBBY_TOASTS_MAX = 3;
+const LOBBY_BUNDLE_TOAST = 'meet-lobby-bundle';
+/** Piepton für neue Anklopfende höchstens so oft */
+const LOBBY_BEEP_MS = 10_000;
+let lastLobbyBeep = 0;
 
 /** Stand des Anrufs für den Einladen-Bereich; meldet neue Anklopfende als Hinweis */
 export function useMeetCallState(call: ActiveCall): MeetCallState | null {
   const [state, setState] = useState<MeetCallState | null>(null);
   const known = useRef<Set<string> | null>(null);
+  /** Zuletzt gebündelt angezeigt */
+  const bundled = useRef(false);
 
   useEffect(() => {
     if (!call.canInvite) return;
     let cancelled = false;
-    api<MeetCallState>(`/meet/c/${call.callId}/state`)
+    api<MeetCallState>(`/meet/c/${encodeURIComponent(call.callId)}/state`)
       .then((s) => !cancelled && setState((prev) => prev ?? s))
       .catch(() => undefined);
     return () => {
@@ -38,7 +49,8 @@ export function useMeetCallState(call: ActiveCall): MeetCallState | null {
     if (e.state.callId === call.callId) setState(e.state);
   });
 
-  // Neue Anklopfende: Hinweis mit Zulassen/Ablehnen (auch bei geschlossenem Bereich bzw. kleinem Fenster)
+  // Neue Anklopfende: Hinweis mit Zulassen/Ablehnen (auch bei geschlossenem Bereich bzw. kleinem Fenster);
+  // bei vielen Wartenden ein einziger Hinweis, der den Wartebereich öffnet. Piepton gedrosselt.
   useEffect(() => {
     if (!state) return;
     const ids = new Set(state.lobby.map((l) => l.id));
@@ -46,10 +58,28 @@ export function useMeetCallState(call: ActiveCall): MeetCallState | null {
     known.current = ids;
     for (const id of prev ?? []) if (!ids.has(id)) toast.dismiss(`meet-lobby-${id}`);
     if (!prev && state.lobby.length === 0) return;
-    for (const l of state.lobby) {
-      if (prev?.has(l.id)) continue;
+    const fresh = state.lobby.filter((l) => !prev?.has(l.id));
+    if (fresh.length && Date.now() - lastLobbyBeep > LOBBY_BEEP_MS) {
+      lastLobbyBeep = Date.now();
       playBeep();
-      toast(`${l.name} möchte beitreten`, {
+    }
+    const wasBundled = bundled.current;
+    bundled.current = state.lobby.length > LOBBY_TOASTS_MAX;
+    if (bundled.current) {
+      for (const l of state.lobby) toast.dismiss(`meet-lobby-${l.id}`);
+      toast(`${state.lobby.length} Personen warten im Wartebereich`, {
+        id: LOBBY_BUNDLE_TOAST,
+        description: 'Gäste ohne Kuvert-Konto',
+        duration: Infinity,
+        action: { label: 'Anzeigen', onClick: () => callState.patch({ minimized: false, people: true }) },
+      });
+      return;
+    }
+    if (wasBundled) toast.dismiss(LOBBY_BUNDLE_TOAST);
+    for (const l of state.lobby) {
+      // Nach dem Bündeln wieder einzeln (ohne erneuten Piepton)
+      if (prev?.has(l.id) && !wasBundled) continue;
+      toast(`Gast „${plainName(l.name, 'Unbekannt')}“ möchte beitreten`, {
         id: `meet-lobby-${l.id}`,
         description: 'Gast ohne Kuvert-Konto',
         duration: Infinity,
@@ -63,6 +93,7 @@ export function useMeetCallState(call: ActiveCall): MeetCallState | null {
   useEffect(
     () => () => {
       for (const id of known.current ?? []) toast.dismiss(`meet-lobby-${id}`);
+      toast.dismiss(LOBBY_BUNDLE_TOAST);
     },
     [],
   );
@@ -72,7 +103,7 @@ export function useMeetCallState(call: ActiveCall): MeetCallState | null {
 
 async function answer(requestId: string, admit: boolean) {
   try {
-    await api(`/meet/lobby/${requestId}/${admit ? 'admit' : 'deny'}`, { method: 'POST' });
+    await api(`/meet/lobby/${encodeURIComponent(requestId)}/${admit ? 'admit' : 'deny'}`, { method: 'POST' });
   } catch (err) {
     toast.error(errorMessage(err));
   }
@@ -110,8 +141,8 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
     }
   };
 
-  const createLink = () => run('link', () => api(`/meet/c/${call.callId}/guest-link`, { method: 'POST' }));
-  const revokeLink = () => run('revoke', () => api(`/meet/c/${call.callId}/guest-link`, { method: 'DELETE' }));
+  const createLink = () => run('link', () => api(`/meet/c/${encodeURIComponent(call.callId)}/guest-link`, { method: 'POST' }));
+  const revokeLink = () => run('revoke', () => api(`/meet/c/${encodeURIComponent(call.callId)}/guest-link`, { method: 'DELETE' }));
   const copyLink = async () => {
     if (!state?.guestLink) return;
     try {
@@ -127,7 +158,7 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
     run('mail', async () => {
       // Ein neu angelegter Link gehört zum Spontananruf und endet mit ihm (Meetings haben immer schon einen Link)
       const revocable = state?.guestLink ? state.guestLinkRevocable : true;
-      const url = state?.guestLink ?? (await api<{ url: string }>(`/meet/c/${call.callId}/guest-link`, { method: 'POST' })).url;
+      const url = state?.guestLink ?? (await api<{ url: string }>(`/meet/c/${encodeURIComponent(call.callId)}/guest-link`, { method: 'POST' })).url;
       const link = escapeHtml(url);
       openCompose({
         subject: call.title ? `Einladung: ${call.title}` : 'Einladung zum Anruf',
@@ -160,15 +191,13 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
 
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3">
         {/* Wartebereich */}
-        {!!state?.lobby.length && (
+        {!!state?.lobby.length && call.canManageGuests && (
           <section>
             <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-warning">Wartebereich</h3>
             <ul className="space-y-1.5">
               {state.lobby.map((l) => (
                 <li key={l.id} className="flex items-center gap-2 rounded-lg bg-white/5 px-2 py-1.5">
-                  <span className="min-w-0 flex-1 truncate">
-                    {l.name} <span className="text-white/50">(Gast)</span>
-                  </span>
+                  <PersonName guest name={plainName(l.name, 'Unbekannt')} className="flex-1" />
                   <button
                     type="button"
                     onClick={() => void answer(l.id, true)}
@@ -197,20 +226,20 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
               const guest = p.identity.startsWith(GUEST_PREFIX);
               return (
                 <li key={p.identity} className="flex items-center gap-2 rounded-lg px-2 py-1">
-                  <span className="min-w-0 flex-1 truncate">
-                    {p.name || p.identity}
-                    {p.isLocal && <span className="text-white/50"> (du)</span>}
+                  <span className="flex min-w-0 flex-1 items-center gap-1">
+                    <PersonName guest={isGuestParticipant(p)} name={plainName(p.name, p.identity)} />
+                    {p.isLocal && <span className="shrink-0 text-white/50">(du)</span>}
                   </span>
-                  {guest && (
+                  {guest && call.canManageGuests && (
                     <button
                       type="button"
                       disabled={busy === p.identity}
                       onClick={() =>
-                        void run(p.identity, () => api(`/meet/c/${call.callId}/guests/remove`, { method: 'POST', body: { identity: p.identity } }))
+                        void run(p.identity, () => api(`/meet/c/${encodeURIComponent(call.callId)}/guests/remove`, { method: 'POST', body: { identity: p.identity } }))
                       }
                       className="rounded-md p-1 text-white/60 hover:bg-danger/20 hover:text-danger"
                       title="Gast entfernen"
-                      aria-label={`${p.name} entfernen`}
+                      aria-label={`Gast ${plainName(p.name, p.identity)} entfernen`}
                     >
                       <UserMinus className="h-4 w-4" />
                     </button>
@@ -246,7 +275,7 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
                 <button
                   type="button"
                   disabled={busy === u.id}
-                  onClick={() => void run(u.id, () => api(`/meet/c/${call.callId}/invite`, { method: 'POST', body: { userIds: [u.id] } }))}
+                  onClick={() => void run(u.id, () => api(`/meet/c/${encodeURIComponent(call.callId)}/invite`, { method: 'POST', body: { userIds: [u.id] } }))}
                   className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-white/10 disabled:opacity-50"
                 >
                   <span className="min-w-0 flex-1 truncate">{u.name}</span>
@@ -259,7 +288,7 @@ export function PeoplePanel({ call, state }: { call: ActiveCall; state: MeetCall
         </section>
 
         {/* Gäste */}
-        {call.guestsAllowed && (
+        {call.guestsAllowed && call.canManageGuests && (
           <section>
             <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-white/50">Gäste einladen</h3>
             {state?.guestLink ? (

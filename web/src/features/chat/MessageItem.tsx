@@ -6,7 +6,9 @@ import { Check, CheckCheck, Copy, Download, File as FileIcon, MoreHorizontal, Pe
 import { CHAT_QUICK_REACTIONS, type ChatAttachment, type ChatCapabilities, type ChatCard, type ChatMessage, type ChatUser } from '@kuvert/shared';
 import { Modal } from '@/components/ui';
 import { ZoomableImage } from '@/components/ZoomableImage';
-import { cn, formatSize } from '@/lib/utils';
+import { GuestBadge } from '@/components/GuestBadge';
+import { useSettings } from '@/lib/queries';
+import { cn, formatSize, openExternal, safeHttpUrl, safeImageSrc } from '@/lib/utils';
 import { FULL_CAPS, fileUrl, userName } from './api';
 import { EmojiGrid, Popover, UserAvatar } from './components';
 import { bodyOf, isEmojiOnly, parseSystem, previewOf, renderBody, systemText, timeOf } from './format';
@@ -67,7 +69,8 @@ function MessageItemImpl(p: MessageItemProps) {
     const count = call.participantIds.length;
     const guests = call.guestCount ?? 0;
     const missed = !!sysCall && !!call.endedAt && count + guests <= 1;
-    const join = p.onJoinCall ?? (p.callJoinUrl ? () => window.open(p.callJoinUrl!, '_blank', 'noopener,noreferrer') : null);
+    const joinUrl = safeHttpUrl(p.callJoinUrl);
+    const join = p.onJoinCall ?? (joinUrl ? () => openExternal(joinUrl) : null);
     return (
       <div id={`msg-${m.id}`} className="my-2 flex justify-center px-4">
         <div className={cn('flex max-w-full items-center gap-3 rounded-xl border px-3 py-2 text-sm shadow-soft', ongoing ? 'border-success/40 bg-success/5' : 'border-border bg-surface')}>
@@ -145,8 +148,10 @@ function MessageItemImpl(p: MessageItemProps) {
 
       <div className={cn('flex min-w-0 max-w-[min(78%,680px)] flex-col', mine ? 'items-end' : 'items-start')}>
         {p.first && showAvatar && (
-          <div className="mb-0.5 flex items-center gap-1.5 px-1 text-xs font-medium text-muted">
-            {senderLabel}
+          <div className="mb-0.5 flex min-w-0 max-w-full items-center gap-1.5 px-1 text-xs font-medium text-muted">
+            {/* Gäste wählen ihren Namen selbst → Abzeichen VOR dem (ggf. abgeschnittenen) Namen */}
+            {sender?.guest && <GuestBadge />}
+            <span className="min-w-0 truncate">{senderLabel}</span>
             {m.bot && <span className="rounded bg-surface-2 px-1 py-px text-[9.5px] font-semibold uppercase tracking-wide text-subtle ring-1 ring-border">Bot</span>}
           </div>
         )}
@@ -366,16 +371,35 @@ function MessageItemImpl(p: MessageItemProps) {
 
 export const MessageItem = memo(MessageItemImpl);
 
+/** Nur absolute http(s)- und mailto-Links aus fremden Karten (kein javascript:, keine relativen Pfade in Kuvert) */
+function safeHref(href: string | null | undefined): string | null {
+  if (!href) return null;
+  try {
+    // Ohne Basis-URL: relative Angaben ("/api/…", "//host") werfen und werden verworfen
+    const u = new URL(href.trim());
+    return ['http:', 'https:', 'mailto:'].includes(u.protocol) ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Formatierte Meldung eines Bots/Webhooks (Mattermost-Nachrichtenanhang) */
 function MessageCard({ card: c, mine, onMediaLoad }: { card: ChatCard; mine: boolean; onMediaLoad(): void }) {
-  const link = (href: string | null | undefined, children: ReactNode) =>
-    href ? (
+  // Externe Bilder (Tracking!) wie in Mails nur laden, wenn Remote-Inhalte erlaubt sind oder auf Klick
+  const { settings } = useSettings();
+  const [loadImage, setLoadImage] = useState(false);
+  const imageHref = safeImageSrc(c.imageUrl, true);
+  const imageSrc = safeImageSrc(c.imageUrl, !settings.blockRemoteContent || loadImage);
+  const link = (raw: string | null | undefined, children: ReactNode) => {
+    const href = safeHref(raw);
+    return href ? (
       <a href={href} target="_blank" rel="noopener noreferrer" className="underline decoration-current/40 underline-offset-2 hover:decoration-current">
         {children}
       </a>
     ) : (
       children
     );
+  };
   return (
     <div className="min-w-0">
       {c.pretext && <div className="mb-1 whitespace-pre-wrap">{renderBody(c.pretext)}</div>}
@@ -396,11 +420,21 @@ function MessageCard({ card: c, mine, onMediaLoad }: { card: ChatCard; mine: boo
             ))}
           </div>
         )}
-        {c.imageUrl && (
-          <a href={c.imageUrl} target="_blank" rel="noopener noreferrer" className="mt-1.5 block">
-            <img src={c.imageUrl} alt="" loading="lazy" referrerPolicy="no-referrer" onLoad={onMediaLoad} className="block max-h-72 max-w-full rounded" />
-          </a>
-        )}
+        {imageHref &&
+          (imageSrc ? (
+            <a href={imageHref} target="_blank" rel="noopener noreferrer" className="mt-1.5 block">
+              <img src={imageSrc} alt="" loading="lazy" referrerPolicy="no-referrer" onLoad={onMediaLoad} className="block max-h-72 max-w-full rounded" />
+            </a>
+          ) : (
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs opacity-80">
+              <button type="button" onClick={() => setLoadImage(true)} className="underline decoration-current/40 underline-offset-2 hover:decoration-current">
+                Externes Bild laden
+              </button>
+              <a href={imageHref} target="_blank" rel="noopener noreferrer" className="max-w-full truncate underline decoration-current/40 underline-offset-2 hover:decoration-current">
+                {new URL(imageHref).host}
+              </a>
+            </div>
+          ))}
         {(c.footer || c.ts) && (
           <div className="mt-1 text-[11px] opacity-70">
             {c.footer && renderBody(c.footer)}

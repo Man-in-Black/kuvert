@@ -6,7 +6,10 @@ import { ExternalLink, Link2, LogOut, Mail, MoreHorizontal, Shield, ShieldOff, U
 import type { ChatConversation } from '@kuvert/shared';
 import { Badge, Button, Dropdown, Field, Input, Modal, Spinner, Textarea, useConfirm } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
+import { openExternal, safeHttpUrl } from '@/lib/utils';
 import { canCompose, openCompose } from '@/features/mail/compose-api';
+import { GuestBadge } from '@/components/GuestBadge';
+import { useAppInfo } from '@/lib/queries';
 import {
   chatApi,
   chatKeys,
@@ -56,8 +59,8 @@ function ExternalInfo({ c }: { c: ChatConversation }) {
           </div>
         </div>
         <div className="flex flex-wrap justify-center gap-2">
-          {source.webUrl && (
-            <Button icon={<ExternalLink className="h-4 w-4" />} onClick={() => window.open(source.webUrl!, '_blank', 'noopener,noreferrer')}>
+          {safeHttpUrl(source.webUrl) && (
+            <Button icon={<ExternalLink className="h-4 w-4" />} onClick={() => openExternal(source.webUrl)}>
               Im Original öffnen
             </Button>
           )}
@@ -110,12 +113,14 @@ function DirectInfo({ c }: { c: ChatConversation }) {
     <div className="flex flex-col items-center gap-3 py-2 text-center">
       <UserAvatar user={u} size={88} />
       <div>
-        <div className="text-lg font-semibold">{u.name}</div>
+        <div className="flex items-center justify-center gap-1.5 text-lg font-semibold">
+          {u.guest && <GuestBadge />}
+          <span className="min-w-0 break-words">{u.name}</span>
+        </div>
         <div className="text-sm text-muted">{u.email}</div>
         {(u.jobTitle || u.department) && <div className="mt-1 text-sm">{[u.jobTitle, u.department].filter(Boolean).join(' · ')}</div>}
         <div className="mt-2 flex justify-center gap-1.5">
           {u.disabled ? <Badge tone="danger">Gesperrt</Badge> : <Badge tone={PRESENCE_TONE[presenceOf(u)]}>{PRESENCE_LABEL[presenceOf(u)]}</Badge>}
-          {u.guest && <Badge tone="warning">Gast</Badge>}
         </div>
       </div>
       {canCompose() && (
@@ -141,7 +146,9 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
   const [toAdd, setToAdd] = useState<string[]>([]);
   const [inviting, setInviting] = useState(false);
   const canInvite = useCanInviteGuests();
-  const isOwner = c.myRole === 'owner';
+  // Gäste verwalten keine Gruppen (Name, Beschreibung, Mitglieder, Rollen) – der Server lehnt es ab; verlassen dürfen sie
+  const guest = !!useAppInfo().data?.user?.isGuest;
+  const isOwner = c.myRole === 'owner' && !guest;
   const dirty = name.trim() !== (c.name ?? '') || description.trim() !== (c.description ?? '');
 
   const run = async (fn: () => Promise<ChatConversation | unknown>) => {
@@ -178,12 +185,22 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
     <div className="space-y-5">
       <div className="space-y-3">
         <Field label="Gruppenname">
-          <Input value={name} maxLength={80} onChange={(e) => setName(e.target.value)} />
+          <Input value={name} maxLength={80} readOnly={guest} onChange={(e) => setName(e.target.value)} />
         </Field>
-        <Field label="Beschreibung">
-          <Textarea value={description} maxLength={500} rows={2} className="min-h-0" placeholder="Worum geht es in dieser Gruppe?" onChange={(e) => setDescription(e.target.value)} />
-        </Field>
-        {dirty && (
+        {(!guest || c.description) && (
+          <Field label="Beschreibung">
+            <Textarea
+              value={description}
+              maxLength={500}
+              rows={2}
+              className="min-h-0"
+              readOnly={guest}
+              placeholder="Worum geht es in dieser Gruppe?"
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </Field>
+        )}
+        {dirty && !guest && (
           <div className="flex justify-end">
             <Button variant="primary" size="sm" loading={saving} disabled={!name.trim()} onClick={() => void save()}>
               Speichern
@@ -201,9 +218,11 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
                 Gast einladen
               </Button>
             )}
-            <Button size="sm" variant={adding ? 'ghost' : 'soft'} icon={<UserPlus className="h-4 w-4" />} onClick={() => setAdding((a) => !a)}>
-              {adding ? 'Abbrechen' : 'Hinzufügen'}
-            </Button>
+            {!guest && (
+              <Button size="sm" variant={adding ? 'ghost' : 'soft'} icon={<UserPlus className="h-4 w-4" />} onClick={() => setAdding((a) => !a)}>
+                {adding ? 'Abbrechen' : 'Hinzufügen'}
+              </Button>
+            )}
           </div>
         </div>
 
@@ -242,13 +261,15 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
                 <div key={m.userId} className="flex items-center gap-3 px-3 py-2">
                   <UserAvatar user={u} size={34} />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium">
-                      {u?.name ?? 'Ehemaliger Benutzer'}
-                      {self && <span className="font-normal text-muted"> (du)</span>}
+                    <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium">
+                      {u?.guest && <GuestBadge />}
+                      <span className="min-w-0 truncate">
+                        {u?.name ?? 'Ehemaliger Benutzer'}
+                        {self && <span className="font-normal text-muted"> (du)</span>}
+                      </span>
                     </span>
                     <span className="block truncate text-xs text-muted">{u?.email}</span>
                   </span>
-                  {u?.guest && <Badge tone="warning">Gast</Badge>}
                   {m.role === 'owner' && <Badge tone="primary">Admin</Badge>}
                   {isOwner && !self && (
                     <Dropdown

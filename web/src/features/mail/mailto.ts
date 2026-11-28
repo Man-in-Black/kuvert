@@ -16,13 +16,15 @@ import type { ComposeInit } from './compose-api';
 export const MAILTO_PARAM = 'mailto';
 const PENDING_KEY = 'kuvert.mailto';
 
-const decode = (s: string) => {
+/** decodeURIComponent ohne Ausnahme bei kaputtem Percent-Encoding (z. B. „%E0%A4%A“ aus fremden Headern) */
+export const safeDecodeURIComponent = (s: string) => {
   try {
     return decodeURIComponent(s);
   } catch {
     return s;
   }
 };
+const decode = safeDecodeURIComponent;
 
 const addresses = (s: string): EmailAddress[] => parseAddressList(s).filter((a) => a.address.includes('@'));
 

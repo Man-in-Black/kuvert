@@ -5,17 +5,46 @@
 import type { ChatCategory, ChatConnection, ChatConnectionInput, ChatConversation, ChatMessage, ChatRing, ServerEvent } from '@kuvert/shared';
 import { CHAT_BRIDGE_LABELS } from '@kuvert/shared';
 import { randomId } from '../../../core/crypto.js';
-import { BadRequestError, NotFoundError } from '../../../core/errors.js';
+import { AppError, BadRequestError, NotFoundError } from '../../../core/errors.js';
 import type { ModuleContext } from '../../../core/module.js';
+import { users } from '../../../core/users.js';
 import { connectionOf, connectionStore, extPrefs, type BridgeHost, type ChatBridge, type ConnectionRecord } from './common.js';
 import { MattermostBridge, setupMattermost } from './mattermost.js';
 import { TalkBridge, setupTalk } from './talk.js';
 import { TeamsBridge, setupTeams, teamsGraph } from './teams.js';
+import { fetchOwner } from '../../../core/safe-fetch.js';
 
 export type IncomingHandler = (userId: string, message: ChatMessage, info: { kind: 'direct' | 'group'; title: string; sender: string }) => void;
 export type RingHandler = (userId: string, conversationId: string, info: ChatRing) => void;
 
 const LIST_TIMEOUT = 20_000;
+
+/**
+ * Darf der Benutzer verbundene Dienste nutzen? Nicht für Gäste (auch nach Herabstufen) und gesperrte Konten –
+ * deren Verbindungen bleiben gespeichert, laufen aber nicht (Hochstufen/Entsperren startet sie wieder).
+ */
+export function bridgesAllowed(userId: string): boolean {
+  const r = users.row(userId);
+  return !!r && !r.disabled && !r.is_guest;
+}
+
+/** 403 für Gäste und gesperrte Konten */
+export function requireBridgeUser(userId: string) {
+  if (!bridgesAllowed(userId)) {
+    throw new AppError(403, 'forbidden', 'Verbundene Dienste (Mattermost, Nextcloud Talk, Teams) stehen Gastkonten nicht zur Verfügung');
+  }
+}
+
+/** Laufender Manager (null, wenn das Chat-Modul oder die Anbindungen abgeschaltet sind) */
+let active: BridgeManager | null = null;
+
+/**
+ * Nach Änderungen am Benutzer (Sperren, Herabstufen zum Gast, Löschen bzw. Entsperren/Hochstufen) seine Verbindungen
+ * anhalten bzw. wieder starten. Ohne aktive Anbindungen wirkungslos.
+ */
+export function syncUserBridges(userId: string) {
+  active?.syncUser(userId);
+}
 
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -41,17 +70,41 @@ export class BridgeManager {
     private ctx: ModuleContext,
     private onIncoming: IncomingHandler,
     private onRing?: RingHandler,
-  ) {}
+  ) {
+    active = this;
+  }
 
   /* ─────────── Lebenszyklus ─────────── */
 
+  /** Alle Verbindungen starten – außer denen gesperrter Benutzer und Gäste */
   startAll() {
-    for (const rec of connectionStore.all()) this.start(rec);
+    const allowed = new Map<string, boolean>();
+    for (const rec of connectionStore.all()) {
+      if (!allowed.has(rec.userId)) allowed.set(rec.userId, bridgesAllowed(rec.userId));
+      if (allowed.get(rec.userId)) this.start(rec);
+    }
   }
 
   stopAll() {
     for (const b of this.bridges.values()) b.stop();
     this.bridges.clear();
+    if (active === this) active = null;
+  }
+
+  /** Verbindungen eines Benutzers anhalten (bleiben gespeichert) */
+  stopUser(userId: string) {
+    for (const [id, b] of this.bridges) {
+      if (b.conn.userId !== userId) continue;
+      b.stop();
+      this.bridges.delete(id);
+      this.status.delete(id);
+    }
+  }
+
+  /** Verbindungen nach einer Änderung am Benutzer anhalten bzw. (wieder) starten */
+  syncUser(userId: string) {
+    if (!bridgesAllowed(userId)) return this.stopUser(userId);
+    for (const rec of connectionStore.list(userId)) if (!this.bridges.has(rec.id)) this.start(rec);
   }
 
   /** Browser des Benutzers verbunden/getrennt → Abfrageintervalle anpassen */
@@ -91,7 +144,8 @@ export class BridgeManager {
           : new TalkBridge(rec, host);
     this.bridges.set(rec.id, bridge);
     try {
-      bridge.start();
+      // Abrufe der Brücke (auch spätere Timer/Polling) zählen auf den Besitzer → Grenze je Benutzer im SSRF-Schutz
+      fetchOwner.run(rec.userId, () => bridge.start());
     } catch (err) {
       host.setStatus('error', (err as Error).message);
     }
@@ -102,6 +156,11 @@ export class BridgeManager {
 
   /** Brücke zu einer Verbindung des Benutzers (404, wenn fremd oder unbekannt) */
   get(userId: string, connectionId: string): ChatBridge {
+    if (!bridgesAllowed(userId)) {
+      // Falls noch etwas läuft (z. B. Herabstufen ohne Admin-Route): sofort anhalten
+      this.stopUser(userId);
+      requireBridgeUser(userId);
+    }
     const b = this.bridges.get(connectionId);
     if (b && b.conn.userId === userId) return b;
     const rec = connectionStore.get(connectionId);
@@ -130,6 +189,7 @@ export class BridgeManager {
   }
 
   list(userId: string): ChatConnection[] {
+    if (!bridgesAllowed(userId)) return [];
     return connectionStore.list(userId).map((r) => this.info(r));
   }
 
@@ -153,6 +213,7 @@ export class BridgeManager {
 
   /** Abschnitte der Seitenleiste aller Verbindungen, die welche haben (Mattermost) */
   async categories(userId: string): Promise<ChatCategory[]> {
+    if (!bridgesAllowed(userId)) return [];
     const mine = [...this.bridges.values()].filter((b) => b.conn.userId === userId && b.categories);
     const lists = await Promise.all(
       mine.map((b) =>
@@ -167,6 +228,7 @@ export class BridgeManager {
 
   /** Unterhaltungen aller Verbindungen; gestörte Verbindungen werden übersprungen */
   async conversations(userId: string): Promise<ChatConversation[]> {
+    if (!bridgesAllowed(userId)) return [];
     const mine = [...this.bridges.values()].filter((b) => b.conn.userId === userId);
     if (!mine.length) return [];
     const prefs = extPrefs.all(userId);
@@ -182,6 +244,7 @@ export class BridgeManager {
   }
 
   async search(userId: string, q: string): Promise<ChatMessage[]> {
+    if (!bridgesAllowed(userId)) return [];
     const mine = [...this.bridges.values()].filter((b) => b.conn.userId === userId);
     const lists = await Promise.all(mine.map((b) => withTimeout(b.search(q), LIST_TIMEOUT, b.conn.label).catch(() => [] as ChatMessage[])));
     return lists.flat();
@@ -190,6 +253,7 @@ export class BridgeManager {
   /* ─────────── Einrichten / Entfernen ─────────── */
 
   async add(userId: string, input: ChatConnectionInput): Promise<ChatConnection> {
+    requireBridgeUser(userId);
     let setup: { baseUrl: string; username: string; displayName: string; remoteUserId: string; secrets: Record<string, string>; config?: Record<string, unknown> };
     if (input.type === 'mattermost') {
       setup = await setupMattermost({ baseUrl: input.baseUrl ?? '', username: input.username, password: input.password, token: input.token });
@@ -245,6 +309,7 @@ export class BridgeManager {
   }
 
   restart(userId: string, connectionId: string): ChatConnection {
+    requireBridgeUser(userId);
     const rec = connectionStore.get(connectionId);
     if (!rec || rec.userId !== userId) throw new NotFoundError('Verbindung');
     this.start(rec);

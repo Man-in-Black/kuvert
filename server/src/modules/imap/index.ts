@@ -28,7 +28,8 @@ export default defineModule({
     },
   ],
   routes(app) {
-    app.get<{ Querystring: { email?: string } }>('/autoconfig', async (req) => {
+    // Ruft vom Benutzer gewählte Domains ab (über den SSRF-Schutz) – begrenzen
+    app.get<{ Querystring: { email?: string } }>('/autoconfig', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req) => {
       const email = (req.query.email ?? '').trim();
       if (!email.includes('@')) throw new BadRequestError('Parameter "email" fehlt oder ist ungültig');
       return lookupAutoconfig(email);

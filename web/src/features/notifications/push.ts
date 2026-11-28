@@ -132,7 +132,49 @@ export async function currentSubscription(): Promise<PushSubscription | null> {
   return reg ? reg.pushManager.getSubscription() : null;
 }
 
-export async function subscribePush(fallbackKey?: string | null): Promise<PushSubscription> {
+/** Benutzer, für den das Browser-Abo dieses Geräts zuletzt angemeldet wurde */
+const OWNER_KEY = 'kuvert.push.owner';
+
+function setOwner(userId: string | null | undefined) {
+  try {
+    if (userId) localStorage.setItem(OWNER_KEY, userId);
+    else localStorage.removeItem(OWNER_KEY);
+  } catch {
+    /* Speicher nicht verfügbar */
+  }
+}
+
+function owner(): string | null {
+  try {
+    return localStorage.getItem(OWNER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Der Server bindet Abos an die Browser-Sitzung und verwirft sie, wenn sie endet (bzw. hat Abos aus der Zeit vor
+ * dieser Bindung verworfen). Ein im Browser noch vorhandenes Abo beim Start deshalb erneut anmelden – sonst hielte
+ * sich das Gerät für abonniert (pushActiveHere), bekäme aber keine Push-Nachrichten.
+ * Gehört das Abo zu einem anderen Konto (Sitzung lief ab, ohne Abmelden), wird es nicht stillschweigend übernommen,
+ * sondern im Browser beendet – die Person kann Push in den Einstellungen selbst einschalten.
+ */
+export async function resyncPush(userId: string): Promise<void> {
+  if (!pushSupported() || Notification.permission !== 'granted') return;
+  const sub = await currentSubscription();
+  if (!sub) return;
+  const prev = owner();
+  if (prev && prev !== userId) {
+    await sub.unsubscribe().catch(() => false);
+    setOwner(null);
+    return;
+  }
+  await api('/notifications/push/subscribe', { method: 'POST', body: { subscription: sub.toJSON() } });
+  setOwner(userId);
+}
+
+/** ownerId: angemeldeter Benutzer (für resyncPush) */
+export async function subscribePush(fallbackKey?: string | null, ownerId?: string): Promise<PushSubscription> {
   const perm = await requestPermission();
   if (perm !== 'granted') throw new Error('Benachrichtigungen wurden im Browser nicht erlaubt');
   const reg = await registerServiceWorker();
@@ -149,6 +191,7 @@ export async function subscribePush(fallbackKey?: string | null): Promise<PushSu
   const existing = await reg.pushManager.getSubscription();
   const sub = existing ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(key) }));
   await api('/notifications/push/subscribe', { method: 'POST', body: { subscription: sub.toJSON() } });
+  setOwner(ownerId);
   return sub;
 }
 
@@ -158,6 +201,19 @@ export async function unsubscribePush(): Promise<void> {
   try {
     await api('/notifications/push/unsubscribe', { method: 'POST', body: { endpoint: sub.endpoint } });
   } finally {
+    setOwner(null);
     await sub.unsubscribe();
+  }
+}
+
+/**
+ * Vor dem Abmelden: Abo dieses Geräts beim Server und im Browser beenden. Fehler (kein Service Worker, Server nicht
+ * erreichbar) und Hänger dürfen das Abmelden nicht aufhalten – der Server verwirft das Abo mit der Sitzung ohnehin.
+ */
+export async function unsubscribePushQuietly(timeoutMs = 3000): Promise<void> {
+  try {
+    await Promise.race([unsubscribePush(), new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))]);
+  } catch {
+    /* egal */
   }
 }

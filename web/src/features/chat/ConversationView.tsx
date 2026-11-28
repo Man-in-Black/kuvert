@@ -4,16 +4,18 @@ import { toast } from 'sonner';
 import { ArrowDown, ArrowLeft, Bell, BellOff, ExternalLink, Info, Phone, Star, Upload, Video } from 'lucide-react';
 import type { ChatCall, ChatConversation, ChatMessage, ChatUser } from '@kuvert/shared';
 import { useFeature } from '@/lib/queries';
+import { GuestBadge } from '@/components/GuestBadge';
 import { joinCall, useActiveCall } from '@/features/meet/store';
 import { Button, IconButton, Spinner, useConfirm } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { cn, openExternal, safeHttpUrl } from '@/lib/utils';
 import {
   activeChat,
   applyRead,
   capsOf,
   chatApi,
   chatKeys,
+  conversationGuest,
   conversationTitle,
   isMessage,
   otherMember,
@@ -307,6 +309,7 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
 
   /* ───────────── Anzeige ───────────── */
   const title = conversationTitle(c, me, users);
+  const guestPeer = conversationGuest(c, me, users);
   const other = c.kind === 'direct' ? users.get(otherMember(c, me) ?? '') : undefined;
   const typingIds = useTyping(c.id).filter((id) => id !== me);
   const typingText = useMemo(() => {
@@ -346,7 +349,9 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
 
   const canModerate = c.kind === 'group' && c.myRole === 'owner';
   // Anrufe laufen im Dienst selbst: Beitreten/Starten öffnet die Unterhaltung dort
-  const callUrl = c.call?.joinUrl ?? c.source?.callUrl ?? c.source?.webUrl ?? null;
+  // Adressen kommen vom fremden Dienst: nur http(s) (kein javascript: o. Ä.)
+  const callUrl = safeHttpUrl(c.call?.joinUrl) ?? safeHttpUrl(c.source?.callUrl) ?? safeHttpUrl(c.source?.webUrl);
+  const webUrl = safeHttpUrl(c.source?.webUrl);
   // Kuvert-Anrufe (Modul meet) nur im Kuvert-Chat; verbundene Dienste telefonieren im Dienst selbst
   const meet = useFeature('meet') && !c.source;
   const activeCall = useActiveCall();
@@ -383,7 +388,10 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
         <button type="button" onClick={() => setInfoOpen(true)} className="flex min-w-0 flex-1 items-center gap-3 rounded-lg px-1.5 py-1 text-left hover:bg-hover">
           <ConversationAvatar conversation={c} users={users} me={me} size={36} />
           <span className="min-w-0">
-            <span className="block truncate text-[15px] font-semibold leading-5">{title}</span>
+            <span className="flex min-w-0 items-center gap-1.5 text-[15px] font-semibold leading-5">
+              {guestPeer && <GuestBadge />}
+              <span className="min-w-0 truncate">{title}</span>
+            </span>
             <span className={cn('block truncate text-xs', typingText ? 'text-primary' : 'text-muted')}>{typingText ?? subtitle}</span>
           </span>
         </button>
@@ -406,7 +414,7 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
         {caps.calls && callUrl && (
           <IconButton
             label={c.call ? 'Anruf beitreten' : `Anruf in ${c.source ? sourceShort(c.source.type) : 'Mattermost'} starten`}
-            onClick={() => window.open(callUrl, '_blank', 'noopener,noreferrer')}
+            onClick={() => openExternal(callUrl)}
             className={cn(c.call && 'text-success hover:text-success')}
           >
             <Phone className="h-[18px] w-[18px]" />
@@ -422,8 +430,8 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
         <IconButton label={c.muted ? 'Benachrichtigungen einschalten' : 'Stummschalten'} onClick={() => void setPrefs({ muted: !c.muted })} className={cn(c.muted && 'text-warning')}>
           {c.muted ? <BellOff className="h-[18px] w-[18px]" /> : <Bell className="h-[18px] w-[18px]" />}
         </IconButton>
-        {c.source?.webUrl && (
-          <IconButton label={`In ${c.source.label} öffnen`} onClick={() => window.open(c.source!.webUrl!, '_blank', 'noopener,noreferrer')}>
+        {c.source && webUrl && (
+          <IconButton label={`In ${c.source.label} öffnen`} onClick={() => openExternal(webUrl)}>
             <ExternalLink className="h-[18px] w-[18px]" />
           </IconButton>
         )}
@@ -453,8 +461,8 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
           ) : q.error ? (
             <div className="p-6 text-center text-sm">
               <div className="text-danger">{errorMessage(q.error)}</div>
-              {c.source?.webUrl && (
-                <a className="mt-2 inline-flex items-center gap-1 text-primary hover:underline" href={c.source.webUrl} target="_blank" rel="noreferrer">
+              {c.source && webUrl && (
+                <a className="mt-2 inline-flex items-center gap-1 text-primary hover:underline" href={webUrl} target="_blank" rel="noopener noreferrer">
                   In {c.source.type === 'teams' ? 'Teams' : c.source.label} öffnen <ExternalLink className="h-3.5 w-3.5" />
                 </a>
               )}
@@ -466,7 +474,10 @@ export function ConversationView({ conversation: c, onBack, jumpSeq, onJumpDone 
               ) : (
                 <div className="flex flex-col items-center gap-2 px-6 pb-4 pt-8 text-center">
                   <ConversationAvatar conversation={c} users={users} me={me} size={64} />
-                  <div className="text-base font-semibold">{title}</div>
+                  <div className="flex max-w-full items-center gap-1.5 text-base font-semibold">
+                    {guestPeer && <GuestBadge />}
+                    <span className="min-w-0 truncate">{title}</span>
+                  </div>
                   <div className="max-w-sm text-sm text-muted">
                     {c.kind === 'direct' ? `Das ist der Anfang deiner Unterhaltung mit ${title}.` : c.description || `Willkommen in der Gruppe „${title}“.`}
                   </div>
@@ -604,7 +615,7 @@ function CallBanner({
           Beitreten
         </Button>
       ) : joinUrl && (
-        <Button size="sm" variant="primary" icon={<Phone className="h-4 w-4" />} onClick={() => window.open(joinUrl, '_blank', 'noopener,noreferrer')} title={`Öffnet den Anruf in ${service}`}>
+        <Button size="sm" variant="primary" icon={<Phone className="h-4 w-4" />} onClick={() => openExternal(joinUrl)} title={`Öffnet den Anruf in ${service}`}>
           Beitreten
         </Button>
       )}

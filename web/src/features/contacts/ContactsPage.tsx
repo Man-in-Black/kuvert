@@ -28,8 +28,8 @@ import {
 import type { AddressBook, Contact } from '@kuvert/shared';
 import { Avatar, Badge, Button, ColorDot, EmptyState, IconButton, Input, Select, SidebarSheet, Spinner, useConfirm } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
-import { useAccountMap } from '@/lib/queries';
-import { cn } from '@/lib/utils';
+import { useAccountMap, useSettings } from '@/lib/queries';
+import { cn, safeImageSrc, openExternal } from '@/lib/utils';
 import { PhoneLink } from '@/features/threecx/PhoneLink';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { openCompose } from '@/features/mail/compose-api';
@@ -389,6 +389,9 @@ export function ContactDetail({
   const [deleting, setDeleting] = useState(false);
   const readOnly = !!book?.readOnly;
   const primaryEmail = c.emails[0]?.address;
+  // Externe Fotos (z. B. URL aus einer vCard) nur laden, wenn Remote-Inhalte erlaubt sind
+  const { settings } = useSettings();
+  const photo = safeImageSrc(c.photoUrl, !settings.blockRemoteContent);
 
   const remove = async () => {
     if (!(await confirm(`Kontakt „${c.displayName}“ wirklich löschen?`, { danger: true }))) return;
@@ -414,8 +417,8 @@ export function ContactDetail({
     <div className={cn('mx-auto max-w-2xl', compact ? 'p-3' : 'p-3 sm:p-6')}>
       <div className={cn('rounded-2xl border border-border bg-surface p-4 shadow-sm', !compact && 'sm:p-6')}>
         <div className={cn('flex items-start', compact ? 'gap-3' : 'gap-4 sm:gap-5')}>
-          {c.photoUrl ? (
-            <img src={c.photoUrl} alt="" className={cn('rounded-full object-cover', compact ? 'h-14 w-14' : 'h-20 w-20')} />
+          {photo ? (
+            <img src={photo} alt="" className={cn('rounded-full object-cover', compact ? 'h-14 w-14' : 'h-20 w-20')} />
           ) : (
             <Avatar name={c.displayName} email={primaryEmail} size={compact ? 56 : 80} />
           )}
@@ -456,12 +459,12 @@ export function ContactDetail({
             </Button>
           )}
           {(c.links ?? []).map((l) =>
-            l.url.startsWith('/') ? (
+            l.url.startsWith('/') && !l.url.startsWith('//') ? (
               <Button key={l.url} icon={<Building2 className="h-4 w-4" />} onClick={() => navigate(l.url)}>
                 {l.label}
               </Button>
             ) : (
-              <Button key={l.url} icon={<ExternalLink className="h-4 w-4" />} onClick={() => window.open(l.url, '_blank', 'noopener,noreferrer')}>
+              <Button key={l.url} icon={<ExternalLink className="h-4 w-4" />} onClick={() => openExternal(l.url)}>
                 {l.label}
               </Button>
             ),

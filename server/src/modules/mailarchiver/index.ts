@@ -62,6 +62,8 @@ export default defineModule({
   name: 'Mail-Archiver',
   description: 'Archivierte E-Mails aus Mail-Archiver durchsuchen und öffnen',
   migrations,
+  /** Bestand einmalig an die aktuelle Admin-URL binden (nur nötig, wenn diese aus der Umgebung stammt) */
+  init: () => credentials.bindLegacy(),
   /** Feature-Flag nur, wenn der Admin die Anbindung aktiviert hat */
   get features() {
     try {
@@ -89,11 +91,13 @@ export default defineModule({
     });
 
     /** Erreichbarkeit prüfen; mit eigenem Schlüssel des Admins auch die Anmeldung */
-    app.post('/admin/test', async (req) => {
+    app.post('/admin/test', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
       requireAdmin(req);
       const b = parse(z.object({ baseUrl: z.string().max(500).optional() }), req.body ?? {});
       const url = normalizeArchiverUrl(b.baseUrl || adminConfig.get().baseUrl);
-      const key = credentials.apiKey(req.user.id);
+      // Eigenen Schlüssel nur an die Adresse senden, für die er hinterlegt ist
+      const row = credentials.row(req.user.id);
+      const key = credentials.usableAt(row, url) ? credentials.apiKey(req.user.id) : undefined;
       if (key) {
         const stats = await new ArchiverClient(url, key).json<ArchiverStats>('stats');
         return { ok: true, authenticated: true, stats, message: 'Verbindung und eigener API-Schlüssel funktionieren' };
@@ -114,19 +118,25 @@ export default defineModule({
 
     app.get('/me/config', async (req): Promise<ArchiverUserConfig> => credentials.info(req.user.id));
 
-    app.put('/me/config', async (req): Promise<ArchiverUserConfig> => {
+    app.put('/me/config', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req): Promise<ArchiverUserConfig> => {
       const b = parse(z.object({ apiKey: z.string().max(500).optional(), baseUrl: z.string().max(500).nullable().optional() }), req.body);
       const admin = adminConfig.get();
       if (!admin.enabled) throw new AppError(403, 'archiver_disabled', 'Die Mail-Archiver-Anbindung ist vom Administrator deaktiviert');
+      const row = credentials.row(req.user.id);
       const existingKey = credentials.apiKey(req.user.id);
-      const key = b.apiKey?.trim() || existingKey;
-      if (!key) throw new BadRequestError('API-Schlüssel fehlt');
-      const override = b.baseUrl === undefined ? (credentials.row(req.user.id)?.base_url ?? null) : b.baseUrl?.trim() ? normalizeArchiverUrl(b.baseUrl) : null;
+      const override = b.baseUrl === undefined ? (row?.base_url ?? null) : b.baseUrl?.trim() ? normalizeArchiverUrl(b.baseUrl) : null;
       const url = override || admin.baseUrl;
       if (!url) throw new BadRequestError('Bitte die URL des Mail-Archivers angeben');
+      // Gespeicherten Schlüssel nur an die Adresse senden, unter der er gespeichert wurde – sonst neu eingeben
+      // (auch wenn der Admin die Standard-URL geändert hat)
+      const urlChanged = !!row && row.token_url !== url;
+      if (urlChanged && !b.apiKey?.trim()) throw new BadRequestError('Die Adresse wurde geändert – bitte den API-Schlüssel erneut eingeben');
+      const key = b.apiKey?.trim() || existingKey;
+      if (!key) throw new BadRequestError('API-Schlüssel fehlt');
       // Schlüssel vor dem Speichern prüfen
-      await new ArchiverClient(url, key).json<ArchiverStats>('stats');
-      credentials.save(req.user.id, key, override);
+      await new ArchiverClient(url, key, !!override).json<ArchiverStats>('stats');
+      credentials.save(req.user.id, key, override, url);
+      audit.log('mailarchiver.credentials_changed', { req, details: { overrideUrl: override, keyChanged: !!b.apiKey?.trim(), urlChanged } });
       return credentials.info(req.user.id);
     });
 

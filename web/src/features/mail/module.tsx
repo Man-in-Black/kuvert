@@ -2,6 +2,7 @@ import { lazy, Suspense } from 'react';
 import { Mail } from 'lucide-react';
 import type { WebModule } from '@/modules/types';
 import { Spinner } from '@/components/ui';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ComposerHost } from './compose/ComposerHost';
 import { useUnifiedUnread } from './hooks';
 
@@ -27,9 +28,11 @@ const mod: WebModule = {
     {
       path: 'mail/*',
       element: (
-        <Suspense fallback={fallback}>
-          <MailPage />
-        </Suspense>
+        <ErrorBoundary label="Mail">
+          <Suspense fallback={fallback}>
+            <MailPage />
+          </Suspense>
+        </ErrorBoundary>
       ),
     },
   ],
@@ -45,9 +48,11 @@ const mod: WebModule = {
     {
       path: 'window/mail',
       element: (
-        <Suspense fallback={fallback}>
-          <MessageWindowPage />
-        </Suspense>
+        <ErrorBoundary label="Nachricht">
+          <Suspense fallback={fallback}>
+            <MessageWindowPage />
+          </Suspense>
+        </ErrorBoundary>
       ),
     },
   ],

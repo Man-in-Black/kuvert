@@ -21,7 +21,7 @@ import {
 import type { AccountInfo, Attendee, CalendarEvent, CalendarInfo, EventResponse } from '@kuvert/shared';
 import { Avatar, Badge, Button, IconButton, useConfirm } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { cn, safeHttpUrl } from '@/lib/utils';
 import { deleteEvent, getEvent, invalidateEvents, respondToEvent } from './api';
 import { mapsSearchUrl } from './LocationInput';
 import { describeRRule } from './rrule';
@@ -294,8 +294,8 @@ export function EventDetails({
           </div>
         )}
 
-        {event.webLink && (
-          <a href={event.webLink} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs text-primary hover:underline">
+        {safeHttpUrl(event.webLink) && (
+          <a href={safeHttpUrl(event.webLink) ?? undefined} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs text-primary hover:underline">
             <ExternalLink className="h-3 w-3" /> Beim Anbieter öffnen
           </a>
         )}

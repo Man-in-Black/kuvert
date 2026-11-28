@@ -6,7 +6,7 @@ import { HttpError } from '../../core/errors.js';
 import { apiFetch } from '../../core/http.js';
 import type { AccountContext } from '../../core/module.js';
 import type { BinaryContent, StorageProvider } from '../../core/providers.js';
-import { enc, qs, type GraphClient } from './graph.js';
+import { assertDownloadSize, enc, qs, readLimited, type GraphClient } from './graph.js';
 
 interface GDriveItem {
   id: string;
@@ -65,12 +65,14 @@ export class OneDriveProvider implements StorageProvider {
   async download(itemId: string): Promise<BinaryContent> {
     const meta = await this.graph.json<GDriveItem>(`/me/drive/items/${enc(itemId)}`);
     if (meta.folder) throw new HttpError(400, 'Ordner können nicht heruntergeladen werden');
+    // Größe vorab prüfen – die Datei wird komplett gepuffert; beim Lesen wird zusätzlich begrenzt
+    assertDownloadSize(meta.size);
     const contentType = meta.file?.mimeType ?? 'application/octet-stream';
     const url = meta['@microsoft.graph.downloadUrl'];
     if (url) {
       // Vorab authentifizierte URL – kein Bearer-Token mitsenden
       const res = await apiFetch(url, { noAuthError: true, timeoutMs: 300_000 });
-      return { filename: meta.name, contentType, data: Buffer.from(await res.arrayBuffer()) };
+      return { filename: meta.name, contentType, data: await readLimited(res, undefined, 300_000) };
     }
     const r = await this.graph.buffer(`/me/drive/items/${enc(itemId)}/content`, { timeoutMs: 300_000 });
     return { filename: meta.name, contentType, data: r.data };

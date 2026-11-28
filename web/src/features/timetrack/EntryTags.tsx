@@ -11,7 +11,7 @@ import { Check, CheckCircle2, Circle, Copy, ExternalLink, Link2, Plus, Tag, X } 
 import { toast } from 'sonner';
 import { TT_DEFAULT_QUICK_TAGS, type TtEntry, type TtLink } from '@kuvert/shared';
 import { IconButton } from '@/components/ui';
-import { cn } from '@/lib/utils';
+import { cn, safeHttpUrl } from '@/lib/utils';
 import { useEntryActions, useTags, useTtSettings } from './api';
 
 const lc = (s: string) => s.toLowerCase();
@@ -250,7 +250,7 @@ export function EntryChips({ entry, className }: { entry: TtEntry; className?: s
       {entry.links.map((l) => (
         <Chip key={`${l.type}:${l.id}`} tone="primary" onRemove={() => removeLink(l)} removeLabel="Verknüpfung entfernen">
           {l.url ? (
-            <a href={l.url} target="_blank" rel="noreferrer noopener" className="inline-flex min-w-0 items-center gap-1 hover:underline" title={l.label}>
+            <a href={safeHttpUrl(l.url) ?? undefined} target="_blank" rel="noreferrer noopener" className="inline-flex min-w-0 items-center gap-1 hover:underline" title={l.label}>
               <Link2 className="h-3 w-3 shrink-0" />
               <span className="max-w-[16rem] truncate">{l.label}</span>
               <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-60" />

@@ -168,6 +168,12 @@ export interface OutgoingMessage {
   /** Bestehender Entwurf, der nach dem Senden gelöscht/ersetzt wird */
   draftId?: string;
   draftFolderId?: string;
+  /**
+   * Nur für den Client: Inhalt stammt aus einer verschlüsselten Nachricht. Der Server wertet das
+   * Feld nicht aus, speichert es bei geplantem Versand aber mit und gibt es beim Abbrechen zurück –
+   * so bleibt der EFAIL-Schutz nach „Rückgängig“ bzw. dem Zurückholen eines geplanten Versands erhalten.
+   */
+  encryptedSource?: boolean;
 }
 
 export interface MessageListQuery {

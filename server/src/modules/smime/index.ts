@@ -6,21 +6,64 @@
  */
 import crypto from 'node:crypto';
 import type { MessageDetail } from '@kuvert/shared';
-import { BadRequestError } from '../../core/errors.js';
+import { AppError, BadRequestError } from '../../core/errors.js';
 import { looksLikeSmime, parseRawMessage, type ParsedAttachment } from '../../core/mime.js';
 import { defineModule } from '../../core/module.js';
 import type { BinaryContent, MailProvider } from '../../core/providers.js';
 import { encryptMessage, processIncoming, signMessage } from './mime-ops.js';
-import { certDetails, opensslAvailable, readPkcs12, splitPem, toPem } from './openssl.js';
+import { CertImportError, certDetails, keyMatchesCert, OpenSslError, opensslAvailable, readPkcs12, splitPem, toPem } from './openssl.js';
 import { migrations, smimeStore } from './store.js';
 
 /* ───────────── Cache für entschlüsselte Anhänge ───────────── */
 
-const cache = new Map<string, ParsedAttachment[]>();
+/**
+ * LRU-Cache mit Byte-Budget (Muster wie in imap/provider.ts): begrenzt die Summe der
+ * zwischengespeicherten Anhangsgrößen, nicht nur die Zahl der Einträge – sonst könnten
+ * 50 große entschlüsselte Nachrichten den Speicher füllen.
+ */
+class ByteBudgetCache<V> {
+  private map = new Map<string, { value: V; size: number }>();
+  private bytes = 0;
+
+  constructor(
+    private maxBytes: number,
+    private maxEntries: number,
+    private maxEntryBytes: number,
+  ) {}
+
+  get(key: string): V | undefined {
+    const e = this.map.get(key);
+    if (!e) return undefined;
+    this.map.delete(key);
+    this.map.set(key, e);
+    return e.value;
+  }
+
+  set(key: string, value: V, size: number) {
+    this.delete(key);
+    if (size > this.maxEntryBytes || size > this.maxBytes) return;
+    this.map.set(key, { value, size });
+    this.bytes += size;
+    while ((this.bytes > this.maxBytes || this.map.size > this.maxEntries) && this.map.size) {
+      const [k, e] = this.map.entries().next().value as [string, { value: V; size: number }];
+      this.map.delete(k);
+      this.bytes -= e.size;
+    }
+  }
+
+  delete(key: string) {
+    const e = this.map.get(key);
+    if (!e) return;
+    this.bytes -= e.size;
+    this.map.delete(key);
+  }
+}
+
+/** Global höchstens 64 MB, einzelne Nachrichten mit mehr als 25 MB Anhängen gar nicht */
+const cache = new ByteBudgetCache<ParsedAttachment[]>(64 * 1024 * 1024, 50, 25 * 1024 * 1024);
 const cacheKey = (userId: string, accountId: string, folderId: string, messageId: string) => `${userId}|${accountId}|${folderId}|${messageId}`;
 function remember(key: string, atts: ParsedAttachment[]) {
-  cache.set(key, atts);
-  if (cache.size > 50) cache.delete(cache.keys().next().value!);
+  cache.set(key, atts, atts.reduce((n, a) => n + a.content.length, 0));
 }
 
 async function decode(userId: string, mail: MailProvider, folderId: string, msg: Pick<MessageDetail, 'id' | 'from'>) {
@@ -38,7 +81,8 @@ async function readMultipart(req: import('fastify').FastifyRequest): Promise<{ f
   let file: { filename: string; data: Buffer } | undefined;
   for await (const part of req.parts()) {
     if (part.type === 'file') file = { filename: part.filename, data: await part.toBuffer() };
-    else fields[part.fieldname] = String(part.value ?? '');
+    // Nur die erwarteten Felder übernehmen (Größe begrenzt der Multipart-Parser)
+    else if (part.fieldname === 'password' || part.fieldname === 'email') fields[part.fieldname] = String(part.value ?? '').slice(0, 1024);
   }
   return { file, fields };
 }
@@ -74,8 +118,11 @@ export default defineModule({
           security,
         };
       } catch (err) {
-        ctx.log.warn({ err }, 'S/MIME-Verarbeitung fehlgeschlagen');
-        return { ...msg, smime: kind, security: { error: `S/MIME-Verarbeitung fehlgeschlagen: ${(err as Error).message}` } };
+        ctx.log.warn({ err, stderr: err instanceof OpenSslError ? err.stderr : undefined }, 'S/MIME-Verarbeitung fehlgeschlagen');
+        // Nur bereinigte Gründe an den Client (OpenSslError: ohne Pfade; AppError: eigene Texte) – keine Interna
+        // wie Programmpfade, temporäre Verzeichnisse oder Fehler des Anbieters
+        const reason = err instanceof OpenSslError || err instanceof AppError ? `: ${(err as Error).message}` : ' (Details im Serverprotokoll)';
+        return { ...msg, smime: kind, security: { error: `S/MIME-Verarbeitung fehlgeschlagen${reason}` } };
       }
     });
 
@@ -105,13 +152,17 @@ export default defineModule({
       id: 'smime-encrypt',
       order: 20,
       applies: (m) => !!m.smime?.encrypt,
-      transform: (c, raw) =>
-        encryptMessage(
+      transform: (c, raw) => {
+        // Bcc-Empfänger stünden im gemeinsamen CMS-Umschlag (RecipientInfo) für alle sichtbar –
+        // MailService.assertSmime lehnt das bereits ab, hier nur zur Sicherheit
+        if (c.message.bcc?.length) throw new BadRequestError('Verschlüsselt senden ist mit Bcc-Empfängern nicht möglich');
+        return encryptMessage(
           c.userId,
           raw,
-          [...(c.message.to ?? []), ...(c.message.cc ?? []), ...(c.message.bcc ?? [])].map((a) => a.address),
+          [...(c.message.to ?? []), ...(c.message.cc ?? [])].map((a) => a.address),
           c.message.from.address,
-        ),
+        );
+      },
     });
   },
 
@@ -129,14 +180,30 @@ export default defineModule({
         const certs = splitPem(text);
         const keyBlock = text.match(/-----BEGIN (?:ENCRYPTED |RSA |EC )?PRIVATE KEY-----[\s\S]+?-----END (?:ENCRYPTED |RSA |EC )?PRIVATE KEY-----/)?.[0];
         if (!keyBlock || !certs[0]) throw new BadRequestError('PEM enthält kein Zertifikat/keinen Schlüssel');
-        const key = crypto.createPrivateKey({ key: keyBlock, passphrase: password || undefined });
-        return smimeStore.add(req.user.id, certs[0], key.export({ type: 'pkcs8', format: 'pem' }).toString(), certs.slice(1).join('\n'));
+        let key: crypto.KeyObject;
+        try {
+          key = crypto.createPrivateKey({ key: keyBlock, passphrase: password || undefined });
+        } catch {
+          throw new BadRequestError('Privater Schlüssel konnte nicht gelesen werden (Passwort falsch?)');
+        }
+        // Das Zertifikat zum Schlüssel suchen (nicht blind das erste – die Kette kann vorn stehen); übrige = Kette.
+        // Ohne passendes Zertifikat wäre der Eintrag unbrauchbar (Signieren/Entschlüsseln schlügen später fehl).
+        const own = certs.find((c) => keyMatchesCert(c, key));
+        if (!own) throw new BadRequestError('Der private Schlüssel passt zu keinem Zertifikat in der Datei');
+        return smimeStore.add(
+          req.user.id,
+          own,
+          key.export({ type: 'pkcs8', format: 'pem' }).toString(),
+          certs.filter((c) => c !== own).join('\n'),
+        );
       }
       try {
         const { certPem, keyPem, chainPem } = await readPkcs12(file.data, password);
         return smimeStore.add(req.user.id, certPem, keyPem, chainPem);
       } catch (err) {
-        throw new BadRequestError((err as Error).message);
+        if (err instanceof CertImportError || err instanceof AppError) throw new BadRequestError(err.message);
+        req.log.warn({ err, stderr: err instanceof OpenSslError ? err.stderr : undefined }, 'S/MIME-Zertifikatsimport fehlgeschlagen');
+        throw new BadRequestError('Die Zertifikatsdatei konnte nicht gelesen werden');
       }
     });
 

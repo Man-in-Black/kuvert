@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import type { ApiScope, ApiTokenCreated, ApiTokenInfo, User } from '@kuvert/shared';
 import { getDb } from './db.js';
 import { uuid } from './crypto.js';
+import { BadRequestError } from './errors.js';
 import { toUser, type UserRow } from './users.js';
 
 interface TokenRow {
@@ -33,6 +34,9 @@ const toInfo = (r: TokenRow): ApiTokenInfo => ({
 
 const lastUsedWrite = new Map<string, number>();
 
+/** Höchstzahl API-Tokens je Benutzer (abgelaufene zählen mit, bis sie gelöscht werden) */
+export const MAX_TOKENS_PER_USER = 50;
+
 export const apiTokens = {
   list(userId: string): ApiTokenInfo[] {
     return (getDb().prepare('SELECT * FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC').all(userId) as TokenRow[]).map(toInfo);
@@ -43,6 +47,10 @@ export const apiTokens = {
   },
 
   create(userId: string, name: string, scopes: ApiScope[], expiresDays?: number | null): ApiTokenCreated {
+    const { n } = getDb().prepare('SELECT COUNT(*) AS n FROM api_tokens WHERE user_id = ?').get(userId) as { n: number };
+    if (n >= MAX_TOKENS_PER_USER) {
+      throw new BadRequestError(`Höchstens ${MAX_TOKENS_PER_USER} API-Tokens je Benutzer – bitte nicht mehr benötigte Tokens löschen`);
+    }
     const id = uuid();
     const prefix = `kvt_${crypto.randomBytes(4).toString('hex')}`;
     const token = `${prefix}_${crypto.randomBytes(24).toString('base64url')}`;
@@ -57,8 +65,17 @@ export const apiTokens = {
     return getDb().prepare('DELETE FROM api_tokens WHERE id = ? AND user_id = ?').run(id, userId).changes > 0;
   },
 
-  deleteAllForUser(userId: string) {
-    getDb().prepare('DELETE FROM api_tokens WHERE user_id = ?').run(userId);
+  /** Widerruft alle Tokens eines Benutzers; liefert die Anzahl */
+  deleteAllForUser(userId: string): number {
+    return getDb().prepare('DELETE FROM api_tokens WHERE user_id = ?').run(userId).changes;
+  },
+
+  /** Token noch gültig und Benutzer nicht gesperrt? – für langlebige Verbindungen (SSE) */
+  isActive(tokenId: string): boolean {
+    const r = getDb()
+      .prepare('SELECT t.expires_at FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.id = ? AND u.disabled = 0')
+      .get(tokenId) as { expires_at: string | null } | undefined;
+    return !!r && (!r.expires_at || r.expires_at >= new Date().toISOString());
   },
 
   /** Prüft ein Token → Benutzer + Scopes (oder undefined) */
@@ -77,6 +94,7 @@ export const apiTokens = {
       lastUsedWrite.set(r.token_id, now);
       getDb().prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(new Date(now).toISOString(), r.token_id);
     }
-    return { user: toUser(r), tokenId: r.token_id, scopes: JSON.parse(r.scopes_json) as ApiScope[] };
+    // Mit SSO verknüpfte Konten: zweiter Faktor/Passwort liegen beim Anbieter (wie bei SSO-Sitzungen)
+    return { user: toUser(r, { sso: !!r.sso_subject }), tokenId: r.token_id, scopes: JSON.parse(r.scopes_json) as ApiScope[] };
   },
 };

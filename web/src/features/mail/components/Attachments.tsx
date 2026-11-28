@@ -8,7 +8,7 @@ import { formatSize } from '@/lib/utils';
 import { IconButton } from '@/components/ui';
 import { StoragePickerDialog } from '@/features/files/StorageBrowser';
 import { useExtensions } from '@/modules/context';
-import { attachmentUrl, type MessageRef } from '../api';
+import { attachmentUrl, pathId, type MessageRef } from '../api';
 import { AttachmentPreview, previewKind, type PreviewFile } from './AttachmentPreview';
 
 function iconFor(ct: string, name: string) {
@@ -37,7 +37,7 @@ export function AttachmentList({ attachments, msgRef }: { attachments: Attachmen
 
   const saveToCloud = async (accountId: string, folderId: string | null, a: AttachmentInfo) => {
     try {
-      const item = await api<StorageItem>(`/storage/accounts/${accountId}/save-attachment`, {
+      const item = await api<StorageItem>(`/storage/accounts/${pathId(accountId)}/save-attachment`, {
         method: 'POST',
         body: { folderId, mail: { accountId: msgRef.accountId, folderId: msgRef.folderId, messageId: msgRef.id, attachmentId: a.id } },
       });

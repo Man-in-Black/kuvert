@@ -30,7 +30,22 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
 }
 
+/**
+ * Pfadsegmente „.“/„..“ (auch %2e-kodiert) löst der Browser auf – eine ID aus Fremddaten (Link, Nachricht) könnte
+ * so eine andere API-Route treffen. encodeURIComponent lässt „..“ unverändert, deshalb zentral ablehnen.
+ * Der URL-Parser entfernt außerdem Tab/LF/CR stillschweigend („.\t.“ wird zu „..“) und behandelt „\“ wie „/“ –
+ * solche Pfade deshalb ganz ablehnen bzw. auch an „\“ teilen.
+ */
+function assertNoDotSegments(path: string) {
+  if (/[\t\n\r]/.test(path)) throw new Error(`Ungültiger API-Pfad: ${path}`);
+  const p = path.split(/[?#]/)[0] ?? '';
+  for (const seg of p.split(/[/\\]/)) {
+    if (/^(?:\.|%2e){1,2}$/i.test(seg)) throw new Error(`Ungültiger API-Pfad: ${path}`);
+  }
+}
+
 export function apiUrl(path: string, query?: Query): string {
+  assertNoDotSegments(path);
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
   const s = qs.toString();

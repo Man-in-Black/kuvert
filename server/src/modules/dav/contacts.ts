@@ -8,7 +8,7 @@ import { AuthError, NotFoundError } from '../../core/errors.js';
 import type { AccountContext } from '../../core/module.js';
 import type { ContactsProvider } from '../../core/providers.js';
 import { contactMatches } from '../../core/contact-search.js';
-import { DavSession, ensureOk, mapDavError } from './session.js';
+import { DavSession, ensureOk, fetchObjectsChunked, mapDavError, objectUrlsOf } from './session.js';
 import { buildVCard, newContactUid, parseVCards, vcardToContact, vcardUid, type VProp } from './vcard.js';
 
 const BOOK_TTL = 5 * 60_000;
@@ -56,6 +56,15 @@ export class DavContactsProvider implements ContactsProvider {
     }));
   }
 
+  /** IDs aus Anfragen sind URLs → nur Adressen dieses Kontos zulassen */
+  private book(id: string): Promise<string> {
+    return this.session.assertCollection('carddav', id);
+  }
+
+  private card(bookId: string, url: string): Promise<string> {
+    return this.session.assertObject('carddav', bookId, url);
+  }
+
   private toCached(obj: { url: string; etag?: string; data?: unknown }, bookId: string): CachedCard | undefined {
     if (!obj.data) return undefined;
     const props = parseVCards(String(obj.data))[0];
@@ -68,14 +77,28 @@ export class DavContactsProvider implements ContactsProvider {
     if (!force && cached && Date.now() - cached.at < CARD_TTL) return cached.items;
     let p = this.loading.get(bookId);
     if (!p) {
-      p = this.call((c) => c.fetchVCards({ addressBook: { url: bookId } }))
+      // Eintrag synchron (vor dem ersten await) setzen – gleichzeitige Anfragen teilen sich so denselben Ladevorgang.
+      // Die Adressprüfung (book) läuft mit in der Promise; scheitert sie oder das Laden, fällt der Eintrag wieder weg.
+      // Erst nur die vCard-URLs (REPORT mit getetag, klein), dann die Inhalte in Teilen: Große Adressbücher
+      // überschritten in einer einzigen multiget-Antwort die Größengrenze für DAV-Antworten
+      const loading: Promise<CachedCard[]> = this.book(bookId)
+        .then(() =>
+          this.call(async (c) => {
+            const refs = await c.addressBookQuery({ url: bookId, props: { 'd:getetag': {} }, depth: '1' });
+            const urls = objectUrlsOf(refs, bookId);
+            return fetchObjectsChunked(urls, (chunk) => c.fetchVCards({ addressBook: { url: bookId }, objectUrls: chunk }), 'Das Adressbuch');
+          }),
+        )
         .then((objs) => {
           const items = objs.map((o) => this.toCached(o, bookId)).filter((x): x is CachedCard => !!x);
           items.sort((a, b) => a.contact.displayName.localeCompare(b.contact.displayName, 'de'));
           this.cards.set(bookId, { at: Date.now(), items });
           return items;
         })
-        .finally(() => this.loading.delete(bookId));
+        .finally(() => {
+          if (this.loading.get(bookId) === loading) this.loading.delete(bookId);
+        });
+      p = loading;
       this.loading.set(bookId, p);
     }
     return p;
@@ -100,6 +123,7 @@ export class DavContactsProvider implements ContactsProvider {
   }
 
   private async fetchOne(bookId: string, url: string): Promise<CachedCard> {
+    await this.card(bookId, url);
     const objs = await this.call((c) => c.fetchVCards({ addressBook: { url: bookId }, objectUrls: [url] }));
     const cached = objs.map((o) => this.toCached(o, bookId)).find(Boolean);
     if (!cached) throw new NotFoundError('Kontakt');
@@ -107,6 +131,7 @@ export class DavContactsProvider implements ContactsProvider {
   }
 
   async createContact(addressBookId: string, input: ContactInput): Promise<Contact> {
+    await this.book(addressBookId);
     const uid = newContactUid();
     const vcf = buildVCard(input, { uid });
     const filename = `${uid}.vcf`;
@@ -137,6 +162,7 @@ export class DavContactsProvider implements ContactsProvider {
   }
 
   async deleteContact(addressBookId: string, contactId: string): Promise<void> {
+    await this.card(addressBookId, contactId);
     await this.call(async (c) => ensureOk(await c.deleteVCard({ vCard: { url: contactId } }), 'Kontakt löschen'));
     this.cards.delete(addressBookId);
   }

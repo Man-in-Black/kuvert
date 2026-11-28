@@ -6,6 +6,7 @@ import type { AccountInfo, AccountTypeInfo } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { qk, useAppInfo } from '@/lib/queries';
 import { cn } from '@/lib/utils';
+import { startOAuthRedirect } from '@/lib/oauth-flow';
 import { Button, Modal, Spinner } from '@/components/ui';
 import { DynamicForm, initialValues, normalizeValues, type FormValues } from '../DynamicForm';
 import { HelpBox } from '../ui';
@@ -43,7 +44,7 @@ export function AddAccountDialog({ open, onClose }: { open: boolean; onClose: ()
   const choose = (t: AccountTypeInfo) => {
     if (t.auth === 'oauth') {
       if (!t.configured) return;
-      window.location.href = `/api/accounts/oauth/${encodeURIComponent(t.type)}/start`;
+      startOAuthRedirect(`/api/accounts/oauth/${encodeURIComponent(t.type)}/start`);
       return;
     }
     setSelected(t);
@@ -166,7 +167,7 @@ export function AddAccountDialog({ open, onClose }: { open: boolean; onClose: ()
                   <div className="mt-2 flex flex-wrap gap-2">
                     <Button
                       size="sm"
-                      onClick={() => (window.location.href = `/api/accounts/oauth/${encodeURIComponent(t.type)}/consent?returnTo=${encodeURIComponent('/settings/accounts')}`)}
+                      onClick={() => startOAuthRedirect(`/api/accounts/oauth/${encodeURIComponent(t.type)}/consent?returnTo=${encodeURIComponent('/settings/accounts')}`)}
                     >
                       Als Administrator zustimmen
                     </Button>

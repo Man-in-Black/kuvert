@@ -112,14 +112,14 @@ const envDefaults: ServiceConfig = {
   ai: {
     enabled: env('AI_ENABLED', env('OLLAMA_ENABLED', 'true')) !== 'false',
     backend: env('AI_BACKEND', 'ollama') as 'ollama' | 'openai',
-    baseUrl: env('AI_BASE_URL', env('OLLAMA_URL', 'http://ollama:11434')).replace(/\/+$/, ''),
+    baseUrl: env('AI_BASE_URL', env('OLLAMA_URL', 'http://ollama:11434')).replace(/(?<!\/)\/+$/, ''),
     apiKey: env('AI_API_KEY'),
     model: env('AI_MODEL', env('OLLAMA_MODEL', 'llama3.1:8b')),
     temperature: Number(env('AI_TEMPERATURE', '0.4')),
   },
   search: {
     enabled: env('SEARCH_ENABLED', 'true') !== 'false',
-    url: env('MEILI_URL').replace(/\/+$/, ''),
+    url: env('MEILI_URL').replace(/(?<!\/)\/+$/, ''),
     apiKey: env('MEILI_MASTER_KEY', env('MEILI_API_KEY')),
     indexBodies: env('SEARCH_INDEX_BODIES', 'true') !== 'false',
     maxAgeDays: Number(env('SEARCH_MAX_AGE_DAYS', '0')),
@@ -128,7 +128,7 @@ const envDefaults: ServiceConfig = {
   },
   places: {
     osmEnabled: env('PLACES_OSM_ENABLED', 'true') !== 'false',
-    photonUrl: env('PHOTON_URL', 'https://photon.komoot.io').replace(/\/+$/, ''),
+    photonUrl: env('PHOTON_URL', 'https://photon.komoot.io').replace(/(?<!\/)\/+$/, ''),
   },
   sso: {
     enabled: env('OIDC_ENABLED', 'false') === 'true',
@@ -160,7 +160,33 @@ function merged<K extends keyof ServiceConfig>(key: K): ServiceConfig[K] {
   return result as ServiceConfig[K];
 }
 
-const publicUrl = env('PUBLIC_URL', `http://localhost:${env('PORT', '8080')}`).replace(/\/+$/, '');
+const publicUrl = env('PUBLIC_URL', `http://localhost:${env('PORT', '8080')}`).replace(/(?<!\/)\/+$/, '');
+
+/**
+ * TRUST_PROXY: welchen vorgeschalteten Proxys X-Forwarded-For/-Proto geglaubt wird.
+ * Leer (Standard) = nur Loopback (127.0.0.0/8, ::1) – nginx/Caddy auf demselben Host ohne Docker.
+ * Bewusst NICHT pauschal private Netze: Clients im Büro-LAN (10/8, 192.168/16 …) könnten ihre IP sonst per
+ * X-Forwarded-For fälschen (Rate-Limits, Anmeldesperren, Audit-Log), und bei Docker kommt jede Verbindung über
+ * docker-proxy vom Gateway des Docker-Netzes (z. B. 172.18.0.1) – auch die direkten aus dem Internet (IPv6).
+ * Proxy auf dem Host vor Docker → TRUST_PROXY=<Gateway-IP> bzw. 172.16.0.0/12 und den Port nur lokal veröffentlichen.
+ * false = keinem, true = jedem, Zahl = Anzahl Proxy-Hops, sonst kommagetrennte IPs/CIDR-Netze
+ * (Kürzel loopback, linklocal, uniquelocal wie bei proxy-addr).
+ */
+function trustProxy(): boolean | string[] | ((addr: string, hop: number) => boolean) {
+  const v = env('TRUST_PROXY').trim();
+  if (!v) return ['loopback'];
+  if (v.toLowerCase() === 'false') return false;
+  if (v.toLowerCase() === 'true') return true;
+  if (/^\d+$/.test(v)) {
+    // Die ersten n Hops (vom Server aus gesehen) sind Proxys – wie Fastifys trustProxy: <Zahl>
+    const hops = Number(v);
+    return (_addr, hop) => hop < hops;
+  }
+  return v
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 export const config = {
   appName: env('APP_NAME', 'Kuvert'),
@@ -169,12 +195,19 @@ export const config = {
   host: env('HOST', '0.0.0.0'),
   publicUrl,
   secureCookies: publicUrl.startsWith('https://'),
+  /** Vertrauenswürdige Reverse Proxys (bestimmt req.ip für Rate-Limits, Sitzungen und Audit-Log) */
+  trustProxy: trustProxy(),
   dataDir,
   appSecret: persistentSecret('APP_SECRET', 'app-secret.key', () => crypto.randomBytes(48).toString('base64url')),
   logLevel: env('LOG_LEVEL', 'info'),
   /** Statische Dateien des Web-Clients (Produktion) */
   webDist: path.resolve(env('WEB_DIST', path.join(process.cwd(), '../web/dist'))),
   allowRegistration: env('ALLOW_REGISTRATION', 'false') === 'true',
+  /** Standard für die Richtlinie „interne Ziele“ (kommagetrennt: Hosts, IPs, CIDR-Netze) */
+  internalTargets: env('INTERNAL_TARGETS')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean),
   sessionDays: Number(env('SESSION_DAYS', '30')),
   /** Nur diese Module laden (leer = alle) */
   enabledModules: list('KUVERT_MODULES'),

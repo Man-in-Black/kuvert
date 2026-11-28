@@ -8,8 +8,7 @@ import { SendHorizontal, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { callState } from './store';
 import { CHAT_MAX_LENGTH, type CallChatMessage, type ChatSync } from './chat-sync';
-
-const GUEST_PREFIX = 'guest:';
+import { GUEST_PREFIX, GuestBadge, plainName } from './names';
 const time = (at: number) => new Date(at).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
 
 /** Nur http(s)-Links werden klickbar, alles andere bleibt Text */
@@ -83,7 +82,7 @@ export function CallChatPanel({ chat }: { chat: ChatSync }) {
           </p>
         )}
         {messages.map((m, i) => (
-          <Bubble key={m.id} m={m} mine={m.from === localParticipant.identity} grouped={isGrouped(messages[i - 1], m)} />
+          <Bubble key={`${m.from}\u0000${m.id}`} m={m} mine={m.from === localParticipant.identity} grouped={isGrouped(messages[i - 1], m)} />
         ))}
       </div>
 
@@ -125,16 +124,19 @@ export function CallChatPanel({ chat }: { chat: ChatSync }) {
 }
 
 /** Aufeinanderfolgende Nachrichten derselben Person innerhalb von 3 Minuten zusammenfassen */
-const isGrouped = (prev: CallChatMessage | undefined, m: CallChatMessage) => !!prev && prev.from === m.from && m.at - prev.at < 3 * 60_000;
+const isGrouped = (prev: CallChatMessage | undefined, m: CallChatMessage) =>
+  !!prev && prev.from === m.from && prev.via === m.via && m.at - prev.at < 3 * 60_000;
 
 function Bubble({ m, mine, grouped }: { m: CallChatMessage; mine: boolean; grouped: boolean }) {
-  const guest = m.from.startsWith(GUEST_PREFIX);
+  // Gäste ohne Konto (Identität) bzw. Gastkonten (der Server hängt „(Gast)“ an den Namen im Token an)
+  const guest = m.from.startsWith(GUEST_PREFIX) || /\(Gast\)\s*$/.test(m.name);
   return (
     <div className={cn('flex flex-col', mine ? 'items-end' : 'items-start', grouped && '!mt-0.5')}>
       {!grouped && (
         <span className="mb-0.5 px-1 text-[11px] text-white/50">
-          {mine ? 'Du' : m.name}
-          {guest && !mine && !m.name.endsWith('(Gast)') ? ' (Gast)' : ''} · {time(m.at)}
+          {guest && !mine && <GuestBadge className="mr-1 align-[1px]" />}
+          {mine ? 'Du' : plainName(m.name, 'Unbekannt')} · {time(m.at)}
+          {m.via && <span title="Absender nicht überprüfbar"> · aus Verlauf von {m.via}</span>}
         </span>
       )}
       <div

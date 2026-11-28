@@ -14,10 +14,14 @@ import type { ThreeCxIncomingCall } from '@kuvert/shared';
 import { within } from '../../core/contact-search.js';
 import { AppError } from '../../core/errors.js';
 import type { ModuleContext } from '../../core/module.js';
+import { users } from '../../core/users.js';
 import { pushStore } from '../notifications/push.js';
 import { lookupCaller, warmCallerIndex, type CallerInfo } from './caller.js';
 import type { CcParticipant, CcWsMessage, ThreeCxClient } from './client.js';
 import { adminConfig, extensions } from './store.js';
+
+/** Gastkonto? Gäste bekommen keine Anruf-Meldungen und keinen Push */
+const isGuestAccount = (userId: string) => !!users.row(userId)?.is_guest;
 
 const POLL_MS = 3_000;
 const DEBOUNCE_MS = 250;
@@ -140,14 +144,16 @@ export class CallMonitor {
       this.renewTimer.unref();
     });
     ws.addEventListener('message', (e) => {
-      let msg: CcWsMessage;
+      // Fehler in diesem Listener würden als uncaughtException den Prozess beenden → vollständig abgesichert
       try {
-        msg = JSON.parse(String(e.data)) as CcWsMessage;
+        const msg = JSON.parse(String(e.data)) as CcWsMessage | null;
+        if (!msg || typeof msg !== 'object') return;
+        const entity = typeof msg.event?.entity === 'string' ? msg.event.entity : '';
+        const m = /^\/callcontrol\/([^/]+)\/participants(?:\/|$)/.exec(entity);
+        if (m) this.refreshSoon(decodeURIComponent(m[1]!));
       } catch {
-        return;
+        /* ungültige Nachricht ignorieren */
       }
-      const m = /^\/callcontrol\/([^/]+)\/participants(?:\/|$)/.exec(msg.event?.entity ?? '');
-      if (m) this.refreshSoon(decodeURIComponent(m[1]!));
     });
     ws.addEventListener('close', () => {
       if (this.ws !== ws) return;
@@ -283,7 +289,9 @@ export class CallMonitor {
     t.userIds = extensions
       .all()
       .filter((r) => r.extension === dn && r.notify_calls)
-      .map((r) => r.user_id);
+      .map((r) => r.user_id)
+      // Gastkonten erfahren nie etwas über Telefonate (auch bei versehentlicher Zuordnung)
+      .filter((userId) => !isGuestAccount(userId));
     if (!t.userIds.length) return t;
     t.notify = true;
     const internal = /extension/i.test(p.party_dn_type ?? '') || (!!number && digits(number).length > 0 && digits(number).length <= 5);
@@ -332,6 +340,7 @@ export class CallMonitor {
   }
 
   private send(userId: string, call: ThreeCxIncomingCall) {
+    if (isGuestAccount(userId)) return;
     this.ctx.bus.publish(userId, { type: 'threecx.call', call: { ...call } });
     if (call.state !== 'ringing' && call.state !== 'missed') return;
     if (!this.ctx.registry.modules.some((m) => m.id === 'notifications') || !pushStore.hasSubscriptions(userId)) return;

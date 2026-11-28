@@ -102,6 +102,21 @@ location / {
 
 `$connection_upgrade` braucht im `http`-Block: `map $http_upgrade $connection_upgrade { default upgrade; '' close; }`.
 
+**`TRUST_PROXY`:** Kuvert glaubt `X-Forwarded-For`/`-Proto` standardmäßig nur Proxys auf **Loopback** (127.0.0.1/::1,
+also nginx/Caddy auf demselben Host ohne Docker). Private Netze werden bewusst nicht automatisch vertraut: Clients im
+Büro-LAN könnten ihre IP sonst fälschen, und bei Docker kommen Verbindungen über docker-proxy vom Docker-Gateway.
+
+- **Docker + nginx/Caddy auf dem Host** (wie im Beispiel oben): Die Verbindung kommt über docker-proxy vom Gateway des
+  Docker-Netzes, z. B. `172.17.0.1` oder `172.18.0.1` (`docker network inspect kuvert_default` → *Gateway*). Dann
+  `TRUST_PROXY=172.18.0.1` (bzw. `172.16.0.0/12`) setzen **und** den Port nur lokal veröffentlichen
+  (`"127.0.0.1:8080:8080"` in `docker-compose.yml`) – sonst könnte jeder, der Port 8080 direkt erreicht, seine IP fälschen.
+- **Proxy als Container im selben Docker-Netz:** dessen IP bzw. das Docker-Netz eintragen.
+- **Proxy unter einer öffentlichen Adresse:** diese eintragen (`TRUST_PROXY=203.0.113.10`); ohne Proxy `TRUST_PROXY=false`.
+
+Ist `TRUST_PROXY` falsch gesetzt, sieht Kuvert nur die IP des Proxys, und Rate-Limits und Anmeldesperren pro IP treffen
+**alle Benutzer gemeinsam** – Kuvert meldet das einmalig im Log („Reverse Proxy erkannt …“). Nie `TRUST_PROXY=true`
+setzen, wenn der Port zusätzlich direkt erreichbar ist.
+
 Caddy: `kuvert.example.com { reverse_proxy 127.0.0.1:8080 { flush_interval -1 } }` (WebSockets ohne weitere Angaben)
 
 ---
@@ -284,6 +299,15 @@ oder per Mehrfachauswahl → „Mit KI einordnen“.
   nur noch per SSO erreichbar; Administratoren behalten die Passwort-Anmeldung (mit 2FA) als Notzugang. Der zweite
   Faktor liegt bei SSO-Anmeldungen beim Anbieter, die 2FA-Pflicht in Kuvert gilt dann nur für Passwort-Anmeldungen.
   API-Tokens und Gast-Links für Meetings funktionieren unabhängig davon weiter.
+  Automatisch verknüpft wird per E-Mail nur, wenn die Adresse des Kuvert-Kontos von der Administration stammt (nicht
+  selbst gewählt) und der Anbieter sie nicht als unbestätigt meldet; per SSO neu angelegte Konten gelten nur mit
+  `email_verified = true` als bestätigt.
+  **Nach dem Update prüfen:** Ältere Konten, deren Adresse der Benutzer selbst gewählt hat, erkennt Kuvert nur aus dem
+  Audit-Log (Registrierung, Gast-Beitritt, Adressänderung im Profil – Aufbewahrung 365 Tage). Länger zurückliegende
+  Fälle sind nicht markiert und würden bei einer SSO-Anmeldung mit derselben Adresse verknüpft. Deshalb unter
+  *Admin → Benutzer* (Filter „SSO noch nicht verknüpft“) die Konten ohne SSO-Verknüpfung durchsehen; im Bearbeiten-Dialog
+  zeigt Kuvert „E-Mail vom Benutzer selbst gewählt“ an. Wer eine fremde Adresse eingetragen haben könnte, bekommt eine
+  von der Administration gesetzte Adresse (oder das Konto wird vor dem Einschalten von SSO verknüpft bzw. geprüft).
 - **Audit-Log:** Anmeldungen (auch fehlgeschlagene), 2FA-Änderungen, Admin-Aktionen, Tokens und Konten werden
   protokolliert (Aufbewahrung 365 Tage).
 - **Module:** Unter *Admin → Module* lassen sich Module ein- und ausschalten (z. B. Chat, Anrufe, KI-Triage, 3CX).
@@ -299,10 +323,16 @@ curl -H "Authorization: Bearer kvt_…" https://kuvert.example.com/api/accounts
 curl -H "Authorization: Bearer kvt_…" "https://kuvert.example.com/api/mail/unified?limit=20"
 ```
 
-- Scopes: `read` (GET), `write` (ändernde Aufrufe, z. B. Mail senden), `admin` (`/api/admin/*`, nur für Admins).
+- Scopes: `read` (GET), `write` (ändernde Aufrufe, z. B. Mail senden), `admin` (`/api/admin/*` und die Admin-Funktionen
+  der Module, nur für Admins).
 - Vollständige, interaktive Dokumentation: **`/api/docs`** (OpenAPI 3, JSON unter `/api/docs/json`).
 - **Webhooks** senden Ereignisse (`mail.new`, `calendar.reminder`, `send.status` …) als JSON-POST.
-  Prüfung der Echtheit: `X-Kuvert-Signature: sha256=<HMAC-SHA256(secret, body)>`.
+  Prüfung der Echtheit: `X-Kuvert-Timestamp` (Unix-Sekunden) und
+  `X-Kuvert-Signature-V2: sha256=<HMAC-SHA256(secret, "<timestamp>.<body>")>` – HMAC über Zeitstempel, Punkt und den
+  unveränderten Body berechnen, zeitkonstant vergleichen und Zeitstempel älter als 5 Minuten ablehnen (Schutz vor
+  Wiedereinspielen). Der alte Header `X-Kuvert-Signature: sha256=<HMAC-SHA256(secret, body)>` wird zur Kompatibilität
+  weiter mitgesendet. Webhooks folgen keinen Weiterleitungen; Ziele in internen Netzen sind gesperrt, sofern die
+  Administration sie nicht unter *Richtlinien → Interne Ziele* freigibt (oder per `INTERNAL_TARGETS`).
 
 ## mailcow, Mail-Archiver & Paperless
 
@@ -355,7 +385,10 @@ Direktanrufe enden nach 45 s ohne Antwort; wer nicht dabei war, sieht „Verpass
 - *Gast-Link* für Personen ohne Kuvert-Konto: Der Gast öffnet `https://<kuvert>/join/…` im Browser, gibt seinen Namen ein
   und klopft an. Wer aus Kuvert im Anruf ist, sieht „… möchte beitreten“ und lässt zu oder lehnt ab. Gäste haben Ton,
   Video, Bildschirmfreigabe und Whiteboard, aber keinen Zugriff auf Chat oder Kuvert und lassen sich jederzeit entfernen.
-  Der Link gilt bis zum Ende des Anrufs und lässt sich vorher widerrufen.
+  Der Link gilt bis zum Ende des Anrufs und lässt sich vorher widerrufen. Gäste und Gastkonten tragen im Anruf ein
+  Abzeichen „Gast“ vor dem selbst gewählten Namen (unsichtbare und Steuerzeichen entfernt Kuvert). Je IP-Adresse dürfen
+  höchstens drei Anfragen gleichzeitig auf Einlass in denselben Anruf warten – hinter einem Reverse Proxy daher
+  `TRUST_PROXY` passend setzen, sonst teilen sich alle Gäste die Adresse des Proxys.
 - **Kalender:** Im Termin-Editor legt „Kuvert-Anruf hinzufügen“ ein Meeting mit festem Link an und trägt ihn in
   Beschreibung (und Ort) ein – so bekommen ihn auch externe Eingeladene. Angemeldete treten über den Link direkt bei,
   Gäste klopfen an und warten, bis jemand aus Kuvert im Meeting ist und sie hereinlässt.
@@ -378,6 +411,48 @@ eigene Domain und kein Zertifikat, der Reverse Proxy muss aber **WebSockets** we
 Für die Medien müssen **TCP 7881 und UDP 7882** von außen erreichbar sein. Alternativ lässt sich unter
 *Admin → Anrufe* eine eigene LiveKit-Adresse für Browser eintragen. Dort auch: Verbindungstest, Bildschirmfreigabe und
 Whiteboard an/aus. Anrufe gibt es nur in Kuvert-Unterhaltungen; Mattermost/Talk/Teams telefonieren weiter im Dienst.
+
+**Webhook (empfohlen):** Kuvert gleicht laufende Anrufe alle paar Sekunden mit LiveKit ab und wirft dabei Personen
+hinaus, die nicht (mehr) dazugehören (aus der Gruppe entfernt, gesperrt, entfernte Gäste). LiveKit gibt verbundenen
+Teilnehmern aber selbst frische Tokens aus – wer hinausgeworfen wurde, könnte sich damit bis zum nächsten Abgleich
+erneut einwählen (Kuvert gleicht solche Anrufe dann im Sekundentakt ab). Mit dem Webhook meldet LiveKit jeden Beitritt
+sofort, und Kuvert entfernt Unberechtigte umgehend. In der LiveKit-Konfiguration (`livekit.yaml` bzw. `LIVEKIT_CONFIG`
+im Docker-Stack) ergänzen:
+
+```yaml
+webhook:
+  api_key: kuvert                # derselbe Schlüssel wie unter keys: bzw. LIVEKIT_API_KEY
+  urls:
+    - https://kuvert.example.com/api/meet/livekit/webhook   # im selben Docker-Netz: http://kuvert:8080/api/meet/livekit/webhook
+```
+
+Kuvert prüft die Signatur (JWT mit dem API-Secret, SHA-256 des Inhalts) und nimmt nur `application/webhook+json` an.
+
+**Räume nur durch Kuvert (empfohlen):** Kuvert legt den LiveKit-Raum vor jedem Beitritt selbst an (`CreateRoom`) und
+schließt ihn am Ende des Anrufs. Mit `room.auto_create: false` lässt LiveKit niemanden mehr in einen Raum, den Kuvert
+nicht angelegt hat – wer nach dem Ende (oder nach dem Entfernen) noch ein von LiveKit erneuertes Token hat, kann den
+Raum damit nicht neu eröffnen. Im Docker-Stack ist das voreingestellt; in einer eigenen `livekit.yaml` ergänzen:
+
+```yaml
+room:
+  auto_create: false
+```
+
+Unabhängig davon räumt Kuvert auf: Laufende Anrufe kennt Kuvert nur im Speicher. Räume mit dem Präfix `kuvert-`,
+zu denen kein Anruf läuft (nach einem Neustart von Kuvert oder von LiveKit neu angelegt), schließt Kuvert beim
+Abgleich jede Minute (erstmals 20 s nach dem Start – ein Neustart beendet also laufende Anrufe) und – mit Webhook –
+sofort beim Anlegen bzw. ersten Beitritt. Ein LiveKit-Server gehört deshalb zu genau **einer** Kuvert-Instanz.
+
+**Begrenzungen:** Die Weiterleitung unter `/api/meet/lk` prüft das LiveKit-Token vorab (Signatur, Ablauf, Kuvert-Raum).
+Verbindungen **ohne** gültiges Token sind je Client-Adresse (IPv6: je /64-Netz) auf 20 gleichzeitige begrenzt
+(`LIVEKIT_PROXY_MAX_PER_IP`), Verbindungen **mit** gültigem Token großzügig auf 500 je Adresse
+(`LIVEKIT_PROXY_MAX_PER_IP_VALID`) und 5 je Teilnehmer – Teilnehmende hinter einer gemeinsamen IP (Büro-NAT) bzw.
+einem Reverse Proxy ohne passendes `TRUST_PROXY` sperren sich so nicht gegenseitig aus (`0` = keine Grenze). Der Aufbau
+zu LiveKit bricht nach 10 s ab; `/api/meet/lk/rtc/validate` ist je Adresse auf 60 Abrufe pro Minute begrenzt.
+Anklopfen: höchstens 20 Wartende je Anruf/Meeting, davon 10 je Adresse (IPv6 je /64), und 60 neue Anfragen pro Minute
+je Anruf/Meeting. Starten bzw. Beitreten ist je Benutzer auf 20 pro Minute begrenzt; erneutes Klingeln derselben
+Person in derselben Unterhaltung höchstens alle 30 s (ein Anruf innerhalb dieser Zeit startet ohne Klingeln und
+ohne „verpasst“). Meetings: höchstens 20 neue pro Minute und 500 je Benutzer.
 
 ## Suche
 
@@ -465,7 +540,25 @@ gemeinsamer Posteingang, Suche, Benachrichtigungen, S/MIME usw. funktionieren da
 - Mail-HTML wird mit DOMPurify bereinigt und in einem Sandbox-iframe ohne Skripte mit eigener CSP angezeigt;
   externe Bilder/Tracking-Pixel standardmäßig blockiert
 - Anhänge werden nur für unkritische Typen inline ausgeliefert (`nosniff`, CSP-Sandbox)
-- Login-Rate-Limit, OAuth mit PKCE und State
+- Login-Rate-Limit je IP und je E-Mail-Adresse; Kontosperre nach 10 Fehlversuchen (Passwort oder 2FA) in 15 Minuten,
+  mit wachsender Wartezeit (1 Minute, dann doppelt so lang, höchstens 1 Stunde); Erfolg setzt den Zähler zurück
+- Keine Aussperrung durch Fremde (OWASP „Device Cookies“): Nach erfolgreicher Anmeldung bekommt der Browser ein
+  signiertes Geräte-Cookie; Anmeldungen von so bekannten Geräten zählen nur auf das Gerät, nicht auf das Konto oder die
+  E-Mail-Adresse. Die Administration kann eine Sperre im Benutzermenü aufheben („Anmeldesperre aufheben“)
+- Passwort-/2FA-Prüfungen in der Sitzung (Passwort/E-Mail ändern, 2FA abschalten – verlangt zusätzlich einen Code –,
+  Wiederherstellungscodes) sind je Konto und je IP begrenzt
+- Sitzungs-IDs nur als SHA-256-Hash gespeichert; Abmelden, Sperren oder Widerruf beenden auch offene Echtzeit-Verbindungen
+- 2FA einrichten und API-Tokens anlegen verlangen das aktuelle Passwort (außer in SSO-Sitzungen verknüpfter Konten) –
+  eine übernommene Sitzung reicht nicht, um sich dauerhaft festzusetzen
+- 2FA aktivieren beendet alle anderen Sitzungen; Passwort-Reset durch die Administration widerruft auch die API-Tokens,
+  die eigene Passwortänderung auf Wunsch ebenfalls (Standard)
+- SSO-Verknüpfung per E-Mail nur für Adressen, die die Administration gesetzt oder ausdrücklich bestätigt hat (nicht
+  nach Selbstregistrierung, Gast-Beitritt oder Änderung im Profil)
+- Geänderte Dienst-Adressen (KI, Suchindex, SSO-Issuer) übernehmen gespeicherte Geheimnisse nicht – sie müssen neu
+  eingegeben werden; das Geheimnis aus der `.env` geht nur an die Adresse aus der `.env`
+- Offene Uploads je Benutzer begrenzt (500 MB, Gäste 100 MB; mindestens `UPLOAD_MAX_MB`), Upload-Route 60/min je IP
+- Sicherheits-Header (CSP, `nosniff`, `frame-ancestors`/`X-Frame-Options`, HSTS bei HTTPS, `no-store` für die API)
+- OAuth mit PKCE und State
 
 ---
 
@@ -501,8 +594,9 @@ Alle Variablen mit Erklärung: [`.env.example`](.env.example). Die wichtigsten:
 | `AI_BACKEND` / `AI_BASE_URL` / `AI_MODEL` | KI-Assistent (Vorgabe, auch im Admin-Bereich einstellbar) |
 | `AI_TRIAGE_CONCURRENCY` / `AI_TRIAGE_RETENTION_DAYS` | KI-Triage: gleichzeitige Einordnungen (Standard 1), Aufbewahrung in Tagen (Standard 180) |
 | `KUVERT_MODULES` / `KUVERT_DISABLED_MODULES` | Module ein-/ausschalten (haben Vorrang vor *Admin → Module*) |
-| `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | Anrufe im Chat über LiveKit (Vorgabe, auch unter *Admin → Anrufe*); `LIVEKIT_PUBLIC_URL` optional |
+| `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | Anrufe im Chat über LiveKit (Vorgabe, auch unter *Admin → Anrufe*); `LIVEKIT_PUBLIC_URL` optional; `LIVEKIT_PROXY_MAX_PER_IP` / `LIVEKIT_PROXY_MAX_PER_IP_VALID` = gleichzeitige Signalisierungs-Verbindungen je Client-Adresse ohne bzw. mit gültigem Token (Vorgabe 20 bzw. 500, `0` = unbegrenzt) |
 | `CHAT_BRIDGES` | `false` schaltet die Anbindung von Mattermost/Nextcloud Talk/Teams im Chat ab |
+| `TRUST_PROXY` | Vertrauenswürdige Reverse Proxys (leer = nur Loopback, `false` = keine, Zahl = Hops, oder Proxy-IPs/CIDR, z. B. Docker-Gateway `172.18.0.1`), siehe oben |
 | `ALLOW_REGISTRATION` | Selbstregistrierung erlauben |
 
 ---

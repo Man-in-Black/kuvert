@@ -5,6 +5,7 @@
 import DOMPurify from 'dompurify';
 import { escapeHtml } from '@/lib/utils';
 import { EMOJI_FONT_FACES, EMOJI_FONT_STACK, wrapEmoji } from '@/lib/emoji-font';
+import { BLOCKED_IMAGE_ATTR, stripRemoteResources, type RemoteStripOptions } from '@/components/editor/remote-content';
 
 const FORBID_TAGS = ['script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'form', 'input', 'button', 'select', 'textarea', 'base', 'meta', 'link', 'noscript', 'portal'];
 const FORBID_ATTR = ['action', 'formaction', 'srcdoc', 'ping'];
@@ -39,21 +40,71 @@ export function sanitizeDocument(html: string): Document {
   return new DOMParser().parseFromString(String(clean), 'text/html');
 }
 
-/** Bereinigt ein HTML-Fragment (für Zitate, KI-Ausgaben …) */
+/**
+ * Bereinigt ein HTML-Fragment (für Zitate, KI-Ausgaben …). Fremde Inhalte dürfen das interne
+ * Platzhalter-Attribut des Editors (BLOCKED_IMAGE_ATTR) nicht mitbringen – es würde dort als
+ * Bildadresse gelten (s. parseImageSrc in components/editor/extensions.ts).
+ */
 export function sanitizeFragment(html: string): string {
   ensureHooks();
   return String(
     DOMPurify.sanitize(html, {
       FORBID_TAGS: [...FORBID_TAGS, 'style'],
-      FORBID_ATTR,
+      FORBID_ATTR: [...FORBID_ATTR, BLOCKED_IMAGE_ATTR],
       ALLOW_DATA_ATTR: true,
     }),
   );
 }
 
+const AI_TAGS = ['p', 'br', 'ul', 'ol', 'li', 'strong', 'em', 'b', 'i', 'u', 'a', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'code', 'pre', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption'];
+const AI_HREF = /^(?:https?:\/\/|mailto:)/i;
+
+/**
+ * Enger Sanitizer für KI-Ausgaben, die in die App-DOM oder in den Composer gelangen.
+ * Die KI verarbeitet fremde Mailinhalte (Prompt-Injection) – daher nur einfache
+ * Textauszeichnung: keine Bilder (Tracking/Exfiltration über URLs), kein style/class/id
+ * (Überlagerung der App-Oberfläche), Links nur http(s) und mailto.
+ */
+export function sanitizeAiHtml(html: string): string {
+  ensureHooks();
+  const body = DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: AI_TAGS,
+    ALLOWED_ATTR: ['href', 'colspan', 'rowspan'],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+    // Kein ALLOWED_URI_REGEXP: DOMPurify prüft damit auch Nicht-URL-Attribute (colspan="2" fiele weg) –
+    // href wird stattdessen unten streng geprüft
+    RETURN_DOM: true,
+  }) as unknown as HTMLElement;
+  body.querySelectorAll('a').forEach((a) => {
+    const href = (a.getAttribute('href') ?? '').trim();
+    if (!AI_HREF.test(href)) {
+      a.removeAttribute('href');
+      a.removeAttribute('target');
+      a.removeAttribute('rel');
+    }
+  });
+  return body.innerHTML;
+}
+
 /** Enthält das HTML externe Ressourcen (Bilder, Hintergründe, CSS-URLs)? */
 export function hasRemoteContent(html: string): boolean {
   return /(src|background|poster)\s*=\s*["']?\s*(https?:)?\/\/|url\(\s*["']?\s*(https?:)?\/\//i.test(html);
+}
+
+/**
+ * Entfernt externe Bilder/Hintergründe/Stile aus (bereits bereinigtem) HTML – für Inhalte, die in den
+ * Editor (App-DOM, keine iframe-CSP) übernommen werden, solange „Externe Inhalte blockieren“ gilt.
+ * Jede URL wird so aufgelöst, wie der Browser es täte (s. stripRemoteResources); erlaubt bleiben nur
+ * data:, cid:, blob: und die eigene Origin. Bilder werden durch einen Textplatzhalter ersetzt.
+ */
+export function stripRemoteContent(html: string, keepImage?: RemoteStripOptions['keepImage']): { html: string; removed: number } {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const removed = stripRemoteResources(doc.body, { images: 'placeholder', keepImage });
+  // Internes Platzhalter-Attribut des Editors aus übernommenen Inhalten entfernen (auch mit lokaler Adresse)
+  const marked = doc.body.querySelectorAll(`[${BLOCKED_IMAGE_ATTR}]`);
+  marked.forEach((el) => el.removeAttribute(BLOCKED_IMAGE_ATTR));
+  return { html: removed || marked.length ? doc.body.innerHTML : html, removed };
 }
 
 export interface MailDocOptions {

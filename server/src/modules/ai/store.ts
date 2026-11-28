@@ -4,6 +4,12 @@
  */
 import type { AiChatContext, AiChatRecord, AiChatStoredMessage, AiChatSummary } from '@kuvert/shared';
 import { getDb } from '../../core/db.js';
+import { AppError } from '../../core/errors.js';
+
+/** Mengengrenzen je Benutzer (gespeicherte Chats liegen in der gemeinsamen Datenbank) */
+export const MAX_CHATS_PER_USER = 500;
+export const MAX_CHAT_BYTES = 10 * 1024 * 1024;
+export const MAX_CHAT_TOTAL_BYTES = 100 * 1024 * 1024;
 
 export const migrations = [
   {
@@ -26,6 +32,16 @@ export const migrations = [
       );
       CREATE INDEX ai_chats_user ON ai_chats(user_id, updated_at);
       CREATE INDEX ai_chats_key ON ai_chats(user_id, context_key);
+    `,
+  },
+  {
+    // Gespeicherte Größe je Chat (für die Mengengrenze je Benutzer, ohne bei jedem Speichern alles zu lesen)
+    id: 'ai-002-chat-size',
+    sql: `
+      ALTER TABLE ai_chats ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;
+      UPDATE ai_chats SET size_bytes = length(CAST(messages_json AS BLOB)) + COALESCE(length(CAST(context_json AS BLOB)), 0)
+        + COALESCE(length(CAST(reply_ref_json AS BLOB)), 0) + COALESCE(length(CAST(context_key AS BLOB)), 0)
+        + length(CAST(title AS BLOB)) + COALESCE(length(CAST(model AS BLOB)), 0);
     `,
   },
 ];
@@ -102,44 +118,72 @@ export const chatStore = {
     return r ? toRecord(r) : null;
   },
 
-  /** Anlegen oder ersetzen; false, wenn die ID einem anderen Benutzer gehört */
+  /**
+   * Anlegen oder ersetzen; null, wenn die ID einem anderen Benutzer gehört. Wirft 413, wenn der Chat bzw. alle
+   * Chats des Benutzers die Mengengrenzen überschreiten würden (Anzahl, Größe je Chat, Gesamtgröße).
+   */
   upsert(userId: string, id: string, c: ChatInput): AiChatRecord | null {
     const db = getDb();
-    const existing = db.prepare('SELECT user_id, created_at, title, title_manual FROM ai_chats WHERE id = ?').get(id) as
-      | { user_id: string; created_at: string; title: string; title_manual: number }
-      | undefined;
-    if (existing && existing.user_id !== userId) return null;
-    const now = new Date().toISOString();
-    // Vom Benutzer vergebener Titel bleibt, auch wenn der Client einen automatischen schickt
-    const manual = !!existing?.title_manual && !c.titleManual;
-    const title = manual ? existing!.title : c.title;
-    db.prepare(
-      `INSERT INTO ai_chats (id, user_id, title, title_manual, context_key, context_json, reply_ref_json, search_mailbox, model, messages_json, message_count, created_at, updated_at)
-       VALUES (@id, @userId, @title, @titleManual, @contextKey, @context, @replyRef, @search, @model, @messages, @count, @createdAt, @now)
-       ON CONFLICT(id) DO UPDATE SET
-         title = excluded.title, title_manual = excluded.title_manual, context_key = excluded.context_key,
-         context_json = excluded.context_json, reply_ref_json = excluded.reply_ref_json, search_mailbox = excluded.search_mailbox,
-         model = excluded.model, messages_json = excluded.messages_json, message_count = excluded.message_count, updated_at = excluded.updated_at`,
-    ).run({
-      id,
-      userId,
-      title,
-      titleManual: manual || c.titleManual ? 1 : 0,
-      contextKey: c.contextKey ?? null,
-      context: c.context ? JSON.stringify(c.context) : null,
-      replyRef: c.replyRef ? JSON.stringify(c.replyRef) : null,
-      search: c.searchMailbox ? 1 : 0,
-      model: c.model ?? null,
-      messages: JSON.stringify(c.messages),
-      count: c.messages.length,
-      createdAt: existing?.created_at ?? now,
-      now,
-    });
-    return this.get(userId, id);
+    const saved = db.transaction((): boolean => {
+      const existing = db.prepare('SELECT user_id, created_at, title, title_manual, size_bytes FROM ai_chats WHERE id = ?').get(id) as
+        | { user_id: string; created_at: string; title: string; title_manual: number; size_bytes: number }
+        | undefined;
+      if (existing && existing.user_id !== userId) return false;
+      const now = new Date().toISOString();
+      // Vom Benutzer vergebener Titel bleibt, auch wenn der Client einen automatischen schickt
+      const manual = !!existing?.title_manual && !c.titleManual;
+      const title = manual ? existing!.title : c.title;
+      const row = {
+        id,
+        userId,
+        title,
+        titleManual: manual || c.titleManual ? 1 : 0,
+        contextKey: c.contextKey ?? null,
+        context: c.context ? JSON.stringify(c.context) : null,
+        replyRef: c.replyRef ? JSON.stringify(c.replyRef) : null,
+        search: c.searchMailbox ? 1 : 0,
+        model: c.model ?? null,
+        messages: JSON.stringify(c.messages),
+        count: c.messages.length,
+        createdAt: existing?.created_at ?? now,
+        now,
+        size: 0,
+      };
+      row.size = [row.title, row.contextKey, row.context, row.replyRef, row.model, row.messages].reduce((n, v) => n + (v ? Buffer.byteLength(v) : 0), 0);
+      if (row.size > MAX_CHAT_BYTES) {
+        throw new AppError(413, 'ai_chat_too_large', `Der Chat ist zu groß zum Speichern (über ${MAX_CHAT_BYTES / 1024 / 1024} MB) – bitte einen neuen Chat beginnen`);
+      }
+      const usage = db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes), 0) AS bytes FROM ai_chats WHERE user_id = ?').get(userId) as { n: number; bytes: number };
+      if (!existing && usage.n >= MAX_CHATS_PER_USER) {
+        throw new AppError(413, 'ai_chat_quota', `Höchstens ${MAX_CHATS_PER_USER} gespeicherte KI-Chats – bitte ältere Chats löschen`);
+      }
+      if (usage.bytes - (existing?.size_bytes ?? 0) + row.size > MAX_CHAT_TOTAL_BYTES) {
+        throw new AppError(413, 'ai_chat_quota', `Gespeicherte KI-Chats belegen mehr als ${MAX_CHAT_TOTAL_BYTES / 1024 / 1024} MB – bitte ältere Chats löschen`);
+      }
+      db.prepare(
+        `INSERT INTO ai_chats (id, user_id, title, title_manual, context_key, context_json, reply_ref_json, search_mailbox, model, messages_json, message_count, size_bytes, created_at, updated_at)
+         VALUES (@id, @userId, @title, @titleManual, @contextKey, @context, @replyRef, @search, @model, @messages, @count, @size, @createdAt, @now)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title, title_manual = excluded.title_manual, context_key = excluded.context_key,
+           context_json = excluded.context_json, reply_ref_json = excluded.reply_ref_json, search_mailbox = excluded.search_mailbox,
+           model = excluded.model, messages_json = excluded.messages_json, message_count = excluded.message_count,
+           size_bytes = excluded.size_bytes, updated_at = excluded.updated_at`,
+      ).run(row);
+      return true;
+    })();
+    return saved ? this.get(userId, id) : null;
   },
 
   rename(userId: string, id: string, title: string): boolean {
-    return getDb().prepare('UPDATE ai_chats SET title = ?, title_manual = 1 WHERE id = ? AND user_id = ?').run(title, id, userId).changes > 0;
+    // Größe mitführen (Titel ist höchstens 200 Zeichen – die Gesamtgrenze bleibt davon praktisch unberührt)
+    return (
+      getDb()
+        .prepare(
+          `UPDATE ai_chats SET size_bytes = size_bytes - length(CAST(title AS BLOB)) + length(CAST(@title AS BLOB)), title = @title, title_manual = 1
+            WHERE id = @id AND user_id = @userId`,
+        )
+        .run({ title, id, userId }).changes > 0
+    );
   },
 
   remove(userId: string, id: string): boolean {

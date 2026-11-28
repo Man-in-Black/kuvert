@@ -14,16 +14,32 @@ import { allModules } from '../modules/index.js';
 import { policies } from '../core/policies.js';
 import { userGroups } from '../core/groups.js';
 import { apiTokens } from '../core/tokens.js';
-import { sessions, users } from '../core/users.js';
+import { loginGuard, sessions, users } from '../core/users.js';
 import { systemSettings } from '../core/system-settings.js';
 import { testSso } from '../core/sso.js';
+import { webhooks } from '../core/webhooks.js';
 import { createBackend } from '../modules/ai/backends.js';
+import { syncUserBridges } from '../modules/chat/bridges/manager.js';
 import { parse } from './util.js';
 
 const startedAt = Date.now();
 
+/**
+ * Admin-Sonderrechte für diese Anfrage? Administrator UND (Browser-Sitzung oder API-Token mit Scope "admin").
+ * Für Stellen, an denen Admins mehr dürfen als andere (fremde Einladungen/Meetings, Stammdaten …) – ein
+ * read/write-Token eines Admins soll dort nur die Rechte eines normalen Benutzers haben.
+ */
+export function isAdminReq(req: FastifyRequest): boolean {
+  if (!req.user?.isAdmin) return false;
+  return req.auth?.type !== 'token' || req.auth.scopes.includes('admin');
+}
+
+/** Admin-Rechte; per API-Token zusätzlich Scope "admin" (auch für Admin-Routen der Module außerhalb von /api/admin) */
 export function requireAdmin(req: FastifyRequest) {
   if (!req.user?.isAdmin) throw new AppError(403, 'forbidden', 'Nur für Administratoren');
+  if (req.auth?.type === 'token' && !req.auth.scopes.includes('admin')) {
+    throw new AppError(403, 'insufficient_scope', 'Token benötigt den Scope "admin"');
+  }
 }
 
 function dirSize(dir: string): number {
@@ -82,9 +98,9 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
   app.post('/api/admin/users', async (req) => {
     const body = parse(
       z.object({
-        email: z.string().email(),
+        email: z.string().max(254).email(),
         name: z.string().min(1).max(200),
-        password: z.string().min(8),
+        password: z.string().min(8).max(1024),
         isAdmin: z.boolean().optional(),
         mustChangePassword: z.boolean().optional(),
         isGuest: z.boolean().optional(),
@@ -107,7 +123,7 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
     const body = parse(
       z.object({
         name: z.string().min(1).max(200).optional(),
-        email: z.string().email().optional(),
+        email: z.string().max(254).email().optional(),
         isAdmin: z.boolean().optional(),
         disabled: z.boolean().optional(),
         isGuest: z.boolean().optional(),
@@ -118,9 +134,50 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
       throw new BadRequestError('Eigenes Konto kann nicht deaktiviert oder herabgestuft werden');
     }
     guardLastAdmin(req.params.id, body.isAdmin === false || body.disabled === true || body.isGuest === true);
-    const user = users.update(req.params.id, body);
-    audit.log('admin.user_updated', { req, userId: req.params.id, details: body });
+    // Von der Administration GEÄNDERTE Adresse gilt als bestätigt (SSO-Verknüpfung per E-Mail wieder möglich).
+    // users.update setzt das Flag nur zurück, wenn sich die Adresse tatsächlich ändert (ohne Groß-/Kleinschreibung) –
+    // ein Speichern mit unveränderter Adresse bestätigt eine selbst gewählte Adresse nicht.
+    const before = users.require(req.params.id);
+    const wasDisabled = !!before.disabled;
+    const wasGuest = !!before.is_guest;
+    const user = users.update(req.params.id, { ...body, emailSelfSet: body.email ? false : undefined });
+    let revoked: { tokensRevoked: number; webhooksDeactivated: number } | undefined;
+    // Herabstufen zum Gast wirkt wie Sperren für alles, was Gäste nicht dürfen (Mail, Konten, API, Webhooks)
+    const demotedToGuest = !wasGuest && !!user.isGuest;
+    if ((body.disabled && !wasDisabled) || demotedToGuest) {
+      // Sperren bzw. Herabstufen = Zugang entziehen: Sitzungen (users.update), API-Tokens und Webhooks; Verbindungen
+      // seiner Konten (IMAP IDLE, Caches) schließen – die Hintergrunddienste überspringen gesperrte Benutzer und Gäste
+      // (listAllEnabled). Die Konten selbst bleiben erhalten (Hochstufen zum Benutzer stellt sie wieder her).
+      revoked = {
+        tokensRevoked: apiTokens.deleteAllForUser(req.params.id),
+        webhooksDeactivated: webhooks.deactivateAllForUser(req.params.id),
+      };
+      for (const acc of ctx.accounts.list(req.params.id)) await ctx.accounts.invalidate(acc.id);
+    }
+    // Chat-Anbindungen (Mattermost, Talk, Teams): beim Sperren/Herabstufen anhalten, beim Entsperren/Hochstufen wieder starten
+    if (body.disabled !== undefined || body.isGuest !== undefined) syncUserBridges(req.params.id);
+    audit.log('admin.user_updated', { req, userId: req.params.id, details: { ...body, ...revoked, ...(demotedToGuest ? { demotedToGuest } : {}) } });
     return user;
+  });
+
+  /**
+   * Selbst gewählte E-Mail-Adresse (Registrierung, Gast-Beitritt, Profil) ausdrücklich als bestätigt markieren –
+   * danach darf eine SSO-Anmeldung mit dieser Adresse das Konto übernehmen. Nur nach Prüfung der Adresse!
+   */
+  app.post<{ Params: { id: string } }>('/api/admin/users/:id/confirm-email', async (req) => {
+    const row = users.require(req.params.id);
+    if (!row.email_self_set) throw new BadRequestError('Die E-Mail-Adresse gilt bereits als bestätigt');
+    users.update(row.id, { confirmEmail: true });
+    audit.log('admin.email_confirmed', { req, userId: row.id, details: { email: row.email } });
+    return { ok: true };
+  });
+
+  /** Anmeldesperre aufheben (Konto, E-Mail-Limit, Geräte und erneute Passwortprüfung) */
+  app.post<{ Params: { id: string } }>('/api/admin/users/:id/unlock-login', async (req) => {
+    const row = users.require(req.params.id);
+    loginGuard.unlockUser(row.id, row.email);
+    audit.log('admin.login_unlocked', { req, userId: row.id });
+    return { ok: true };
   });
 
   app.delete<{ Params: { id: string } }>('/api/admin/users/:id', async (req) => {
@@ -129,15 +186,20 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
     const target = users.require(req.params.id);
     for (const acc of ctx.accounts.list(req.params.id)) await ctx.accounts.delete(req.params.id, acc.id);
     users.delete(req.params.id);
+    // Laufende Chat-Anbindungen des gelöschten Benutzers sofort beenden
+    syncUserBridges(req.params.id);
     audit.log('admin.user_deleted', { req, userId: null, details: { email: target.email } });
     return { ok: true };
   });
 
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/password', async (req) => {
-    const body = parse(z.object({ password: z.string().min(8), mustChange: z.boolean().default(true) }), req.body);
+    const body = parse(z.object({ password: z.string().min(8).max(1024), mustChange: z.boolean().default(true) }), req.body);
     users.require(req.params.id);
     await users.setPassword(req.params.id, body.password, { mustChange: body.mustChange });
-    audit.log('admin.password_reset', { req, userId: req.params.id });
+    // Neues Passwort = Zugang neu vergeben: auch API-Tokens des Benutzers widerrufen
+    const tokensRevoked = apiTokens.deleteAllForUser(req.params.id);
+    const webhooksDeactivated = webhooks.deactivateAllForUser(req.params.id);
+    audit.log('admin.password_reset', { req, userId: req.params.id, details: { tokensRevoked, webhooksDeactivated } });
     return { ok: true };
   });
 
@@ -148,20 +210,29 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
     return { ok: true };
   });
 
-  /** SSO-Verknüpfung lösen: der nächste SSO-Login ordnet wieder über die E-Mail-Adresse zu */
+  /**
+   * SSO-Verknüpfung lösen: der nächste SSO-Login ordnet wieder über die E-Mail-Adresse zu.
+   * Wie beim Zurücksetzen des Passworts wird der Zugang neu vergeben: alle Sitzungen (nicht nur die per SSO
+   * entstandenen), API-Tokens und Webhooks des Benutzers werden widerrufen bzw. abgeschaltet – wer über die alte
+   * Identität angemeldet war oder sich per Token festgesetzt hat, bleibt sonst drin. Löst die Administration die
+   * eigene Verknüpfung, bleibt nur die aktuelle Sitzung bestehen.
+   */
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/unlink-sso', async (req) => {
     const row = users.require(req.params.id);
     if (!row.sso_subject) throw new BadRequestError('Der Benutzer ist nicht mit SSO verknüpft');
     users.linkSso(row.id, null);
-    sessions.revokeSso(row.id);
-    audit.log('admin.sso_unlinked', { req, userId: row.id });
-    return { ok: true };
+    sessions.revokeAll(row.id, row.id === req.user.id && req.auth.type === 'session' ? req.auth.sessionId : undefined);
+    const tokensRevoked = apiTokens.deleteAllForUser(row.id);
+    const webhooksDeactivated = webhooks.deactivateAllForUser(row.id);
+    audit.log('admin.sso_unlinked', { req, userId: row.id, details: { tokensRevoked, webhooksDeactivated } });
+    return { ok: true, tokensRevoked, webhooksDeactivated };
   });
 
   app.post<{ Params: { id: string } }>('/api/admin/users/:id/logout', async (req) => {
     sessions.revokeAll(req.params.id);
-    apiTokens.deleteAllForUser(req.params.id);
-    audit.log('admin.sessions_revoked', { req, userId: req.params.id });
+    const tokensRevoked = apiTokens.deleteAllForUser(req.params.id);
+    const webhooksDeactivated = webhooks.deactivateAllForUser(req.params.id);
+    audit.log('admin.sessions_revoked', { req, userId: req.params.id, details: { tokensRevoked, webhooksDeactivated } });
     return { ok: true };
   });
 
@@ -210,10 +281,11 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
         allowRegistration: z.boolean().optional(),
         require2fa: z.boolean().optional(),
         sessionDays: z.number().int().min(1).max(365).optional(),
-        allowedAccountTypes: z.array(z.string()).optional(),
+        allowedAccountTypes: z.array(z.string().max(100)).max(200).optional(),
         maxAccountsPerUser: z.number().int().min(0).max(1000).optional(),
         usersCanCreateApiTokens: z.boolean().optional(),
         usersCanInviteGuests: z.boolean().optional(),
+        internalTargets: z.array(z.string().trim().min(1).max(255)).max(200).optional(),
       }),
       req.body,
     );
@@ -273,22 +345,23 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
   app.get('/api/admin/services', async () => systemSettings.view());
 
   app.put('/api/admin/services', async (req) => {
-    const fieldValue = z.union([z.string(), z.number(), z.boolean(), z.null()]).optional();
+    const fieldValue = z.union([z.string().max(20_000), z.number(), z.boolean(), z.null()]).optional();
+    const fields = z.record(z.string().max(100), fieldValue);
     const body = parse(
       z.object({
-        microsoft: z.record(z.string(), fieldValue).optional(),
-        google: z.record(z.string(), fieldValue).optional(),
-        ai: z.record(z.string(), fieldValue).optional(),
-        search: z.record(z.string(), fieldValue).optional(),
-        places: z.record(z.string(), fieldValue).optional(),
-        sso: z.record(z.string(), fieldValue).optional(),
+        microsoft: fields.optional(),
+        google: fields.optional(),
+        ai: fields.optional(),
+        search: fields.optional(),
+        places: fields.optional(),
+        sso: fields.optional(),
       }),
       req.body,
     );
     const changed = systemSettings.update(body);
     // Neue Zugangsdaten → zwischengespeicherte Provider neu aufbauen
     if (changed.some((c) => c.startsWith('microsoft.') || c.startsWith('google.'))) {
-      for (const acc of ctx.accounts.listAllEnabled()) {
+      for (const acc of ctx.accounts.listAllEnabled({ includeDisabledUsers: true })) {
         if (acc.type === 'microsoft' || acc.type === 'google') await ctx.accounts.invalidate(acc.id);
       }
     }
@@ -305,17 +378,27 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
     }
   });
 
-  /** KI-Verbindung testen – optional mit noch nicht gespeicherten Werten */
+  /**
+   * KI-Verbindung testen – optional mit noch nicht gespeicherten Werten.
+   * Der gespeicherte API-Schlüssel geht nur an die gespeicherte Adresse: Wer eine andere URL testet, muss den
+   * Schlüssel mitschicken – sonst ließe er sich (z. B. mit einem übernommenen Admin-Token) an einen eigenen Server ausleiten.
+   */
   app.post('/api/admin/services/ai/test', async (req) => {
     const body = parse(
-      z.object({ backend: z.enum(['ollama', 'openai']).optional(), baseUrl: z.string().optional(), apiKey: z.string().optional() }),
+      z.object({ backend: z.enum(['ollama', 'openai']).optional(), baseUrl: z.string().max(2000).optional(), apiKey: z.string().max(2000).optional() }),
       req.body ?? {},
     );
     const current = config.ai;
+    const baseUrl = (body.baseUrl?.trim() || current.baseUrl).replace(/(?<!\/)\/+$/, '');
+    if (!/^https?:\/\/[^\s]+$/.test(baseUrl)) throw new BadRequestError('Bitte eine gültige http(s)-URL angeben');
+    const sameUrl = baseUrl === current.baseUrl.replace(/(?<!\/)\/+$/, '');
+    if (!body.apiKey && current.apiKey && !sameUrl) {
+      throw new BadRequestError('Für eine andere Adresse bitte den API-Schlüssel erneut eingeben – der gespeicherte wird nur an die gespeicherte Adresse gesendet');
+    }
     const backend = createBackend({
       backend: body.backend ?? current.backend,
-      baseUrl: (body.baseUrl || current.baseUrl).replace(/\/+$/, ''),
-      apiKey: body.apiKey || current.apiKey,
+      baseUrl,
+      apiKey: body.apiKey || (sameUrl ? current.apiKey : ''),
     });
     try {
       const details = await backend.listModels();
@@ -329,8 +412,8 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
 
   app.get<{ Querystring: { limit?: string; offset?: string; userId?: string; action?: string } }>('/api/admin/audit', async (req) =>
     audit.list({
-      limit: Number(req.query.limit ?? 100) || 100,
-      offset: Number(req.query.offset ?? 0) || 0,
+      limit: Math.min(1000, Math.max(1, Math.trunc(Number(req.query.limit ?? 100)) || 100)),
+      offset: Math.max(0, Math.trunc(Number(req.query.offset ?? 0)) || 0),
       userId: req.query.userId || undefined,
       action: req.query.action || undefined,
     }),

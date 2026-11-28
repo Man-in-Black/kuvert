@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { AlertTriangle, BadgeCheck, FileKey2, KeyRound, Trash2, Upload, UserRound } from 'lucide-react';
 import type { SmimeCertInfo } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
+import { pathId } from '@/features/mail/api';
 import { cn } from '@/lib/utils';
 import { Badge, Button, EmptyState, Field, IconButton, Input, Spinner, useConfirm } from '@/components/ui';
 import { Card, HelpBox, SectionHeader, formatDate } from '@/features/settings/ui';
@@ -71,7 +72,7 @@ function OwnCertificates() {
     if (!(await confirm(<>Zertifikat für <strong>{c.email}</strong> inklusive privatem Schlüssel löschen? Verschlüsselte Nachrichten an dieses Zertifikat können danach nicht mehr gelesen werden.</>, { danger: true })))
       return;
     try {
-      await api(`/smime/certs/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+      await api(`/smime/certs/${pathId(c.id)}`, { method: 'DELETE' });
       qc.invalidateQueries({ queryKey: ['smime'] });
     } catch (err) {
       toast.error(errorMessage(err));
@@ -165,7 +166,7 @@ function RecipientCertificates() {
 
   const remove = async (email: string) => {
     try {
-      await api(`/smime/contacts/${encodeURIComponent(email)}`, { method: 'DELETE' });
+      await api(`/smime/contacts/${pathId(email)}`, { method: 'DELETE' });
       qc.invalidateQueries({ queryKey: ['smime', 'contacts'] });
     } catch (err) {
       toast.error(errorMessage(err));

@@ -16,6 +16,7 @@ import { cn, displayAddress, formatListDate } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { Spinner, useConfirm } from '@/components/ui';
 import { markdownToHtml } from '@/features/chat/markdown';
+import { sanitizeAiHtml } from '@/features/mail/sanitize';
 import { useMailActions } from '@/features/mail/actions';
 import { fetchMessage } from '@/features/mail/api';
 import { useMailAccounts } from '@/features/mail/hooks';
@@ -413,7 +414,7 @@ function AssistantMessage({
                 try {
                   // Bei gespeicherten Chats ist nur die Referenz bekannt → Mail nachladen
                   const detail = replyTo.detail ?? (await fetchMessage(replyTo.ref));
-                  actions.reply(detail, replyTo.ref, 'reply', markdownToHtml(text));
+                  actions.reply(detail, replyTo.ref, 'reply', sanitizeAiHtml(markdownToHtml(text)));
                 } catch (err) {
                   toast.error(`Mail nicht gefunden: ${errorMessage(err)}`);
                 }
@@ -423,7 +424,7 @@ function AssistantMessage({
             </MsgAction>
           )}
           {done && !replyTo && (
-            <MsgAction icon={<PenSquare className="h-3.5 w-3.5" />} onClick={() => openCompose({ html: markdownToHtml(text) })}>
+            <MsgAction icon={<PenSquare className="h-3.5 w-3.5" />} onClick={() => openCompose({ html: sanitizeAiHtml(markdownToHtml(text)) })}>
               Als E-Mail
             </MsgAction>
           )}

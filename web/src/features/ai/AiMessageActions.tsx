@@ -9,9 +9,11 @@ import { Button, Dropdown, IconButton } from '@/components/ui';
 import type { MessageExtensionProps } from '@/features/mail/extension-types';
 import { useMailActions } from '@/features/mail/actions';
 import { htmlToPlain } from '@/features/mail/sanitize';
+import { isEncryptedMessage } from '@/features/mail/components/MessageBody';
 import { AiResultModal, useAiDefaults } from './AiResultModal';
 import { InstructionDialog } from './InstructionDialog';
 import { openAiChat } from './chat-store';
+import { useEncryptedAiGuard } from './encrypted-guard';
 
 const TITLES: Partial<Record<AiAction, string>> = {
   summarize: 'Zusammenfassung',
@@ -24,14 +26,28 @@ export function AiMessageActions({ accountId, folderId, message }: MessageExtens
   const actions = useMailActions();
   const [request, setRequest] = useState<AiRequest | null>(null);
   const [askReply, setAskReply] = useState(false);
+  // Entschlüsselte Nachricht: nur nach ausdrücklicher Bestätigung an den KI-Dienst
+  const guard = useEncryptedAiGuard();
+  const encrypted = isEncryptedMessage(message);
 
   const mailText = () => {
     const body = message.text || (message.html ? htmlToPlain(message.html) : '');
     return `Von: ${message.from?.name ?? ''} <${message.from?.address ?? ''}>\nBetreff: ${message.subject}\nDatum: ${message.date}\n\n${body}`.slice(0, 16_000);
   };
 
-  const run = (action: AiAction, instruction?: string) =>
+  const run = async (action: AiAction, instruction?: string) => {
+    if (!(await guard.allow(encrypted))) return;
     setRequest({ action, text: mailText(), instruction, language: defaults.language, model: defaults.model, html: true });
+  };
+
+  const openChat = async () => {
+    if (!(await guard.allow(encrypted, { stored: true }))) return;
+    openAiChat({
+      key: `message|${accountId}|${folderId}|${message.id}`,
+      context: { kind: 'message', title: message.subject, text: mailText() },
+      replyTo: { detail: message, ref: { accountId, folderId, id: message.id } },
+    });
+  };
 
   return (
     <>
@@ -42,28 +58,21 @@ export function AiMessageActions({ accountId, folderId, message }: MessageExtens
           </IconButton>
         }
         items={[
-          { label: 'Zusammenfassen', onClick: () => run('summarize') },
+          { label: 'Zusammenfassen', onClick: () => void run('summarize') },
           { label: 'Antwort vorschlagen …', onClick: () => setAskReply(true) },
-          { label: 'Aufgaben & Termine erkennen', onClick: () => run('extract_tasks') },
+          { label: 'Aufgaben & Termine erkennen', onClick: () => void run('extract_tasks') },
           { divider: true, label: '' },
-          {
-            label: 'Im KI-Chat fragen …',
-            onClick: () =>
-              openAiChat({
-                key: `message|${accountId}|${folderId}|${message.id}`,
-                context: { kind: 'message', title: message.subject, text: mailText() },
-                replyTo: { detail: message, ref: { accountId, folderId, id: message.id } },
-              }),
-          },
+          { label: 'Im KI-Chat fragen …', onClick: () => void openChat() },
         ]}
       />
+      {guard.dialog}
       <InstructionDialog
         open={askReply}
         kind="instruction"
         title="Antwort vorschlagen"
         placeholder="Optional: Worauf soll die Antwort hinauslaufen? z. B. „höflich absagen“ oder „Termin bestätigen“"
         onClose={() => setAskReply(false)}
-        onSubmit={(v) => run('reply', v || undefined)}
+        onSubmit={(v) => void run('reply', v || undefined)}
       />
       <AiResultModal
         open={!!request}

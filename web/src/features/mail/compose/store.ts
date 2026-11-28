@@ -40,6 +40,18 @@ export interface ComposerInit {
   plainText?: boolean;
   /** Inhalt enthält ungespeicherte Änderungen */
   dirty?: boolean;
+  /**
+   * Externe Bildadressen im Inhalt, die der Editor anzeigen darf (eigene Entwürfe, Wechsel ins
+   * eigene Fenster). Alle anderen externen Bilder verwirft der Mail-Editor (s. trustRemoteImages).
+   */
+  trustedImages?: string[];
+  /** Original war verschlüsselt: Signieren vorbelegen, sobald ein eigenes Zertifikat feststeht */
+  presetSmimeSign?: boolean;
+  /**
+   * Inhalt stammt aus einer verschlüsselten Nachricht (z. B. „Als Entwurf bearbeiten“) – wie bei
+   * init.original: unverschlüsselt senden nur nach ausdrücklicher Bestätigung
+   */
+  encryptedSource?: boolean;
 }
 
 export interface ComposerEntry {

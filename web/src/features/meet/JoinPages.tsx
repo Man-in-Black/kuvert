@@ -3,13 +3,15 @@
  *  - GuestJoinPage: ohne Anmeldung. Name eingeben, anklopfen, im Wartebereich warten, bis jemand aus
  *    Kuvert zulässt – dann dasselbe Anruf-Fenster wie in Kuvert (ohne Chat und ohne Einladen).
  *  - MemberJoinPage: angemeldet. Direkt als Kuvert-Benutzer beitreten (z. B. Meeting aus dem Kalender).
+ *    Gastkonten klopfen dagegen wie Gäste ohne Konto an (der Server lässt sie nicht direkt hinein), ebenso
+ *    Benutzer, die über den Gast-Link eines Anrufs in eine Unterhaltung wollen, der sie nicht angehören.
  */
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { toast, Toaster } from 'sonner';
 import { Clock, Video } from 'lucide-react';
-import type { MeetKnockResult, MeetLinkInfo, MeetLobbyStatus } from '@kuvert/shared';
+import { cleanDisplayName, DISPLAY_NAME_MAX, type MeetKnockResult, type MeetLinkInfo, type MeetLobbyStatus } from '@kuvert/shared';
 import { api, ApiError, errorMessage } from '@/lib/api';
 import { useAppInfo } from '@/lib/queries';
 import { Button, Checkbox, Field, Input, Spinner } from '@/components/ui';
@@ -82,15 +84,20 @@ type GuestPhase =
   | { kind: 'left'; ended: boolean }
   | { kind: 'denied' };
 
-export default function GuestJoinPage({ token }: { token: string }) {
+/**
+ * `member`: angemeldet in der Kuvert-Oberfläche (Gastkonto bzw. ohne direkten Zugang zum Anruf) – das
+ * Anruf-Fenster zeigt dort <CallHost>,
+ * Anmelden und eigener Toaster entfallen.
+ */
+export default function GuestJoinPage({ token, member }: { token: string; member?: { name: string } }) {
   const { data: info, error, isLoading } = useLinkInfo(token);
   const [showLogin, setShowLogin] = useState(false);
   const { data: appInfo } = useAppInfo();
   const [name, setName] = useState(() => {
     try {
-      return localStorage.getItem(NAME_KEY) ?? '';
+      return localStorage.getItem(NAME_KEY) ?? member?.name ?? '';
     } catch {
-      return '';
+      return member?.name ?? '';
     }
   });
   const [video, setVideo] = useState(false);
@@ -115,7 +122,7 @@ export default function GuestJoinPage({ token }: { token: string }) {
     let stopped = false;
     const tick = async () => {
       try {
-        const s = await api<MeetLobbyStatus>(`/meet/lobby/${requestId}`, { query: { secret } });
+        const s = await api<MeetLobbyStatus>(`/meet/lobby/${encodeURIComponent(requestId)}`, { query: { secret } });
         if (stopped) return;
         if (s.status === 'admitted' && s.join) {
           startCall(s.join, { video });
@@ -134,7 +141,7 @@ export default function GuestJoinPage({ token }: { token: string }) {
     // Seite geschlossen: Anfrage zurückziehen
     const onHide = () => {
       try {
-        void fetch(`/api/meet/lobby/${requestId}/leave?secret=${encodeURIComponent(secret)}`, {
+        void fetch(`/api/meet/lobby/${encodeURIComponent(requestId)}/leave?secret=${encodeURIComponent(secret)}`, {
           method: 'POST',
           keepalive: true,
           headers: { 'X-Requested-With': 'kuvert' },
@@ -153,7 +160,17 @@ export default function GuestJoinPage({ token }: { token: string }) {
 
   if (showLogin) return <LoginPage setup={false} allowRegistration={false} sso={appInfo?.sso ?? null} />;
 
-  const toaster = <Toaster richColors closeButton position="bottom-right" toastOptions={{ className: 'rounded-xl! shadow-pop! font-sans!' }} />;
+  const toaster = member ? null : (
+    <Toaster richColors closeButton position="bottom-right" toastOptions={{ className: 'rounded-xl! shadow-pop! font-sans!' }} />
+  );
+
+  if (call && member) {
+    return (
+      <Card>
+        <p className="text-sm text-muted">Du bist gerade in einem Anruf.</p>
+      </Card>
+    );
+  }
 
   if (call) {
     return (
@@ -182,7 +199,8 @@ export default function GuestJoinPage({ token }: { token: string }) {
   if (error || !info) return <LinkError error={error} />;
 
   const knock = async () => {
-    const n = name.trim();
+    // Wie der Server: nur sichtbare Zeichen (der Server prüft selbst noch einmal)
+    const n = cleanDisplayName(name);
     if (!n) return;
     setSending(true);
     try {
@@ -202,7 +220,7 @@ export default function GuestJoinPage({ token }: { token: string }) {
   };
 
   const cancelWaiting = (req: MeetKnockResult) => {
-    void api(`/meet/lobby/${req.requestId}/leave`, { method: 'POST', query: { secret: req.secret } }).catch(() => undefined);
+    void api(`/meet/lobby/${encodeURIComponent(req.requestId)}/leave`, { method: 'POST', query: { secret: req.secret } }).catch(() => undefined);
     setPhase({ kind: 'form' });
   };
 
@@ -242,7 +260,7 @@ export default function GuestJoinPage({ token }: { token: string }) {
           }}
         >
           <Field label="Dein Name">
-            <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={60} autoFocus autoComplete="name" required />
+            <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={DISPLAY_NAME_MAX} autoFocus autoComplete="name" required />
           </Field>
           <Checkbox checked={video} onChange={setVideo} label="Mit Kamera beitreten" />
           <Button variant="primary" type="submit" className="w-full" loading={sending} disabled={!name.trim()}>
@@ -254,7 +272,7 @@ export default function GuestJoinPage({ token }: { token: string }) {
           </p>
         </form>
       )}
-      {phase.kind === 'form' && (
+      {phase.kind === 'form' && !member && (
         <button type="button" onClick={() => setShowLogin(true)} className="mt-5 text-xs text-primary hover:underline">
           Ich habe ein Kuvert-Konto – anmelden
         </button>
@@ -271,7 +289,13 @@ export function MemberJoinPage() {
   const { data: info, error, isLoading } = useLinkInfo(token);
   const [video, setVideo] = useState(false);
   const [joining, setJoining] = useState(false);
+  // Server verlangt Anklopfen (Gast-Link einer Unterhaltung, der man nicht angehört)
+  const [mustKnock, setMustKnock] = useState(false);
   const call = useActiveCall();
+  const me = useAppInfo().data?.user;
+
+  // Gastkonten bzw. ohne direkten Zugang: anklopfen wie Gäste ohne Konto
+  if (me && (me.isGuest || mustKnock)) return <GuestJoinPage token={token} member={{ name: me.name }} />;
 
   if (isLoading) {
     return (
@@ -296,7 +320,7 @@ export function MemberJoinPage() {
             loading={joining}
             onClick={async () => {
               setJoining(true);
-              await joinByLink(token, { video });
+              await joinByLink(token, { video, onMustKnock: () => setMustKnock(true) });
               setJoining(false);
             }}
           >

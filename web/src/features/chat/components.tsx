@@ -3,8 +3,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { createPortal } from 'react-dom';
 import { Check, Search, Users } from 'lucide-react';
 import type { ChatConversation, ChatPresence, ChatUser } from '@kuvert/shared';
-import { Avatar, Badge, Input } from '@/components/ui';
+import { Avatar, Input } from '@/components/ui';
 import { cn, colorFromString } from '@/lib/utils';
+import { GuestBadge } from '@/components/GuestBadge';
 import { otherMember } from './api';
 
 /* ───────────────────────────── Avatare ───────────────────────────── */
@@ -242,10 +243,12 @@ export function UserPicker({
               >
                 <UserAvatar user={u} size={34} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium">{u.name}</span>
+                  <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium">
+                    {u.guest && <GuestBadge />}
+                    <span className="min-w-0 truncate">{u.name}</span>
+                  </span>
                   <span className="block truncate text-xs text-muted">{[u.jobTitle, u.department].filter(Boolean).join(' · ') || u.email}</span>
                 </span>
-                {u.guest && <Badge tone="warning">Gast</Badge>}
                 {multi && (
                   <span
                     className={cn(

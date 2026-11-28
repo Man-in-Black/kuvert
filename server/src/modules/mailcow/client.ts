@@ -55,7 +55,7 @@ export class MailcowClient {
   ) {}
 
   private url(path: string) {
-    return `${this.baseUrl.replace(/\/+$/, '')}/api/v1/${path.replace(/^\/+/, '')}`;
+    return `${this.baseUrl.replace(/(?<!\/)\/+$/, '')}/api/v1/${path.replace(/^\/+/, '')}`;
   }
 
   private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> {

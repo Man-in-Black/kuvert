@@ -5,7 +5,7 @@ import type { SecurityInfo } from '@kuvert/shared';
 import { config } from '../../config.js';
 import { BadRequestError } from '../../core/errors.js';
 import { headerLines, splitHeaderBody } from '../../core/mime.js';
-import { certDetails, openssl, OpenSslError, splitPem } from './openssl.js';
+import { certDetails, openssl, OpenSslError, opensslReason, splitPem } from './openssl.js';
 import { smimeStore } from './store.js';
 
 /** Trennt eine Nachricht in äußere Header (From, To, …) und die innere MIME-Entität (Content-*). */
@@ -164,18 +164,27 @@ export async function processIncoming(userId: string, raw: Buffer, fromAddress?:
         security.error = `Signatur mathematisch gültig, aber Zertifikat nicht vertrauenswürdig: ${untrustedReason}${issuer ? ` (ausgestellt von ${issuer})` : ''}`;
       }
       if (first && d) {
-        security.signer = d.emails[0] ?? fromAddress;
+        security.signer = d.emails[0];
         security.signerCertSubject = d.subject;
-        if (fromAddress && d.emails.length && !d.emails.includes(fromAddress.toLowerCase())) {
+        const from = fromAddress?.trim().toLowerCase();
+        if (!d.emails.length) {
+          // Ohne Adresse im Zertifikat ist nicht belegt, dass der Absender signiert hat
+          security.signatureValid = false;
+          security.trusted = false;
+          const cn = d.subject.match(/(?:^|, )CN=([^,]+)/)?.[1];
+          const hint = `Zertifikat${cn ? ` (${cn})` : ''} enthält keine E-Mail-Adresse – der Absender${fromAddress ? ` ${fromAddress}` : ''} ist nicht bestätigt`;
+          security.error = security.error ? `${hint}. ${security.error}` : hint;
+        } else if (from && !d.emails.includes(from)) {
           security.signatureValid = false;
           delete security.trusted;
           security.error = `Zertifikat gehört zu ${d.emails.join(', ')}, nicht zum Absender ${fromAddress}`;
-        }
-        // Zertifikat für künftige verschlüsselte Antworten merken
-        try {
-          smimeStore.saveContact(userId, first, fromAddress);
-        } catch {
-          /* ignorieren */
+        } else if (from && security.signatureValid && security.trusted) {
+          // Nur geprüfte Zertifikate für künftige verschlüsselte Antworten merken – und nur unter der Absenderadresse
+          try {
+            smimeStore.learnContact(userId, first, from);
+          } catch {
+            /* ignorieren */
+          }
         }
       }
       const out = result?.outputs['out.eml'];
@@ -220,7 +229,8 @@ export function verifyFailureReason(err: unknown): string {
   if (errors.some((e) => /SignerInfo_verify$/i.test(e.fn))) return 'Signaturwert passt nicht zum Zertifikat';
   const first = errors[0];
   if (first) return `${first.reason} (${first.fn})`;
-  return stderr.split('\n').find((l) => l.trim()) ?? 'unbekannter Fehler';
+  // Ohne erkennbare Fehlerzeile: bereinigte erste Zeile (keine Pfade des Arbeitsverzeichnisses)
+  return (err instanceof OpenSslError ? err.message : opensslReason(stderr)) || 'unbekannter Fehler';
 }
 
 let caCache: string | undefined;

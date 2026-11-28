@@ -28,14 +28,21 @@ export function encodeMessageRef(r: MessageLinkRef): string {
   return [r.accountId, r.folderId, r.id].map(b64url).join('.');
 }
 
-export function decodeMessageRef(s: string | null): MessageLinkRef | null {
+/**
+ * Nachrichten-Referenz aus einem Link. Der Link kann von außen kommen (Benachrichtigung, geteilte URL):
+ * mit `ownAccounts` werden nur Referenzen auf eigene Konten angenommen – die Konto-ID landet in
+ * API-Pfaden.
+ */
+export function decodeMessageRef(s: string | null, ownAccounts?: { has(accountId: string): boolean }): MessageLinkRef | null {
   if (!s) return null;
   const [a, f, i] = s.split('.').map(fromB64url);
-  return a && f && i ? { accountId: a, folderId: f, id: i } : null;
+  if (!a || !f || !i) return null;
+  if (ownAccounts && !ownAccounts.has(a)) return null;
+  return { accountId: a, folderId: f, id: i };
 }
 
 export function folderUrl(accountId: string, folderId: string): string {
-  return `/mail/f/${accountId}/${b64url(folderId)}`;
+  return `/mail/f/${encodeURIComponent(accountId)}/${b64url(folderId)}`;
 }
 
 /** Link, der den Ordner öffnet und die Nachricht anzeigt */

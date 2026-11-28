@@ -28,6 +28,9 @@ import { decryptJson, encryptJson } from '../../../core/crypto.js';
 import { getDb } from '../../../core/db.js';
 import { BadRequestError, NotFoundError } from '../../../core/errors.js';
 
+/** Höchstgröße heruntergeladener Chat-Dateien (Talk, Mattermost); JSON-Antworten bleiben beim Standard von safeFetch (5 MB) */
+export const CHAT_FILE_MAX_BYTES = 50 * 1024 * 1024;
+
 /* ───────────────────────────── IDs ───────────────────────────── */
 
 export const EXT_PREFIX = 'x~';
@@ -306,7 +309,7 @@ export abstract class BridgeBase {
   }
 
   avatarUrl(remote: string): string {
-    return `/api/chat/ext/avatar/${extId(this.conn.id, remote)}`;
+    return `/api/chat/ext/avatar/${encodeURIComponent(extId(this.conn.id, remote))}`;
   }
 
   source(context?: string | null, webUrl?: string | null, callUrl?: string | null) {

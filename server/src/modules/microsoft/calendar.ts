@@ -198,7 +198,9 @@ export class GraphCalendarProvider implements CalendarProvider {
         type: a.type === 'optional' ? 'optional' : a.type === 'resource' ? 'resource' : 'required',
       }));
     const showAs = SHOW_AS.includes(e.showAs as ShowAs) ? (e.showAs as ShowAs) : 'busy';
-    const nativeUrl = e.onlineMeeting?.joinUrl || e.onlineMeetingUrl || undefined;
+    // Nur http(s)-Links übernehmen (Termine kommen auch von Externen – kein javascript: o. Ä. im Client)
+    const httpUrl = (v: string | null | undefined) => (v && /^https?:\/\//i.test(v.trim()) ? v.trim() : undefined);
+    const nativeUrl = httpUrl(e.onlineMeeting?.joinUrl) || httpUrl(e.onlineMeetingUrl) || undefined;
     const bodyUrl = nativeUrl ? undefined : teamsLinkFromBody(e.body?.content);
     return {
       id: e.id,

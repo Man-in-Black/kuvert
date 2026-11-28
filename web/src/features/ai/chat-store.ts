@@ -7,7 +7,7 @@ import { useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
 import type { AiChatContext, AiChatEvent, AiChatRecord, AiChatRequest, AiChatSource, MessageDetail } from '@kuvert/shared';
 import { ApiError, api, apiUrl, errorMessage } from '@/lib/api';
-import type { MessageRef } from '@/features/mail/api';
+import { pathId, type MessageRef } from '@/features/mail/api';
 import { closeSidePanelIf, openSidePanel } from '@/layout/side-panel-store';
 
 /** ID des KI-Chats in der Seitenleiste rechts */
@@ -129,7 +129,7 @@ async function save(session: AiChatSession) {
   const body = JSON.stringify(toPayload(session));
   if (lastSaved.get(session.id) === body) return;
   try {
-    await api(`/ai/chats/${session.id}`, { method: 'PUT', body: JSON.parse(body) });
+    await api(`/ai/chats/${pathId(session.id)}`, { method: 'PUT', body: JSON.parse(body) });
     lastSaved.set(session.id, body);
     saveErrorShown = false;
     state = { ...state, historyVersion: state.historyVersion + 1 };
@@ -222,7 +222,7 @@ export async function loadAiChat(id: string) {
   leaveSession();
   set({ loading: true });
   try {
-    const r = await api<AiChatRecord>(`/ai/chats/${id}`);
+    const r = await api<AiChatRecord>(`/ai/chats/${pathId(id)}`);
     set({ session: fromRecord(r), model: r.model ?? state.model });
   } catch (err) {
     toast.error(errorMessage(err));
@@ -242,7 +242,7 @@ export async function deleteAiChat(id: string) {
   }
   lastSaved.delete(id);
   try {
-    await api(`/ai/chats/${id}`, { method: 'DELETE' });
+    await api(`/ai/chats/${pathId(id)}`, { method: 'DELETE' });
   } catch (err) {
     toast.error(errorMessage(err));
   }
@@ -269,7 +269,7 @@ export async function renameAiChat(id: string, title: string) {
   const t = title.trim();
   if (!t) return;
   try {
-    await api(`/ai/chats/${id}`, { method: 'PATCH', body: { title: t } });
+    await api(`/ai/chats/${pathId(id)}`, { method: 'PATCH', body: { title: t } });
     if (state.session.id === id) {
       const session = { ...state.session, title: t, titleManual: true };
       lastSaved.set(id, JSON.stringify(toPayload(session)));

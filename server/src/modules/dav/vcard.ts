@@ -60,13 +60,33 @@ function parseLine(line: string): VProp | undefined {
     // vCard 2.1: nackte Parameter ("TEL;WORK;VOICE:") gelten als TYPE
     const key = (eq < 0 ? 'TYPE' : p.slice(0, eq)).toUpperCase();
     const val = eq < 0 ? p : p.slice(eq + 1);
-    const values = val
-      .split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)
-      .map((v) => v.replace(/^"|"$/g, ''))
-      .filter(Boolean);
-    (params[key] ??= []).push(...values);
+    const list = (params[key] ??= []);
+    // Kein push(...values): bei sehr vielen Werten sprengt die Argumentliste den Stack
+    for (const v of splitParamValues(val)) {
+      const unquoted = v.replace(/^"|"$/g, '');
+      if (unquoted) list.push(unquoted);
+    }
   }
   return { group, name, params, raw };
+}
+
+/**
+ * Trennt einen Parameterwert an Kommas außerhalb von Anführungszeichen. Linear – die frühere
+ * Lookahead-Regex zählte ab jedem Komma die Anführungszeichen bis zum Ende (100 000 Kommas ≈ 4 s).
+ */
+function splitParamValues(val: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuote = false;
+  for (const c of val) {
+    if (c === '"') inQuote = !inQuote;
+    if (c === ',' && !inQuote) {
+      out.push(cur);
+      cur = '';
+    } else cur += c;
+  }
+  out.push(cur);
+  return out;
 }
 
 export function unescapeValue(v: string): string {
@@ -91,9 +111,13 @@ function splitStructured(raw: string): string[] {
   return out;
 }
 
+/** Höchstgröße eines vCard-Objekts (Zeichen, inkl. eingebettetem Foto) – größere werden ignoriert */
+const MAX_VCARD_CHARS = 2_000_000;
+
 /** Zerlegt Text mit einer oder mehreren vCards in Eigenschaftslisten. */
 export function parseVCards(text: string): VProp[][] {
   const cards: VProp[][] = [];
+  if (text.length > MAX_VCARD_CHARS) return cards;
   let current: VProp[] | null = null;
   for (const line of unfold(text)) {
     const p = parseLine(line);
@@ -138,13 +162,19 @@ function decodeValue(p: VProp): string {
   return unescapeValue(p.raw);
 }
 
+/** Foto: nur http(s)-Adressen und eingebettete Bilder (data:image/…) – andere Schemata nicht durchreichen */
 function photoUrl(p: VProp): string | undefined {
   const raw = p.raw.trim();
-  if (/^(https?:|data:)/i.test(raw)) return raw.length < 300_000 ? raw : undefined;
+  if (raw.length >= 300_000) return undefined;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^data:image\/[a-z0-9.+-]+(;[a-z0-9=._+-]+)*(;base64)?,/i.test(raw)) return raw;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return undefined;
   const enc = (p.params.ENCODING?.[0] ?? '').toLowerCase();
-  if ((enc === 'b' || enc === 'base64') && raw.length < 300_000) {
+  if (enc === 'b' || enc === 'base64') {
     const type = (p.params.TYPE?.[0] ?? 'jpeg').toLowerCase().replace(/^image\//, '');
-    return `data:image/${type};base64,${raw.replace(/\s+/g, '')}`;
+    if (!/^[a-z0-9.+-]{1,30}$/.test(type)) return undefined;
+    const data = raw.replace(/\s+/g, '');
+    return /^[A-Za-z0-9+/=]*$/.test(data) ? `data:image/${type};base64,${data}` : undefined;
   }
   return undefined;
 }

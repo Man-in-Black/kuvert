@@ -49,6 +49,8 @@ function isValidZone(tz: string): boolean {
 /** Normalisiert einen TZID-Parameter zu einer gültigen IANA-Zone (oder undefined). */
 export function normalizeTzid(tzid: unknown): string | undefined {
   if (typeof tzid !== 'string' || !tzid.trim()) return undefined;
+  // Echte Zonen-IDs sind kurz; der Regex unten ist bei sehr langen Eingaben quadratisch (Fremddaten aus ICS)
+  if (tzid.length > 200) return undefined;
   const t = tzid.trim().replace(/^"|"$/g, '');
   if (WINDOWS_ZONES[t]) return WINDOWS_ZONES[t];
   if (isValidZone(t)) return t;

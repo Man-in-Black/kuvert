@@ -7,6 +7,8 @@ import type { QueryClient } from '@tanstack/react-query';
 import type { ServerEvent } from '@kuvert/shared';
 
 type Handler = (e: ServerEvent) => void;
+/** = qk.app (lib/queries) – nicht importiert, um keine Abhängigkeit queries → api → … zurück zu erzeugen */
+const APP_QUERY_KEY = ['app'] as const;
 const handlers = new Set<Handler>();
 let source: EventSource | null = null;
 let retry = 0;
@@ -87,8 +89,15 @@ export function useServerEvent<T extends ServerEvent['type']>(
 
 /** Standard-Invalidierung von Query-Caches bei Ereignissen. Query-Keys siehe Feature-Module. */
 export function installQueryInvalidation(qc: QueryClient) {
+  let connectedBefore = false;
   return onServerEvent((e) => {
     switch (e.type) {
+      case 'hello':
+        // Neu verbunden (nach Netz-/Serverausfall, Ruhezustand …): App-Info neu laden – inzwischen kann die Sitzung
+        // abgelaufen bzw. widerrufen sein oder in einem anderen Tab ein anderer Benutzer angemeldet (AuthGate prüft)
+        if (connectedBefore) void qc.invalidateQueries({ queryKey: APP_QUERY_KEY });
+        connectedBefore = true;
+        break;
       case 'mail.new':
       case 'mail.changed':
         qc.invalidateQueries({ queryKey: ['mail'] });
@@ -130,6 +139,47 @@ export function notifyOtherWindows(queryKey: readonly unknown[]) {
   } catch {
     /* egal */
   }
+}
+
+/** Abmelden an andere Fenster/Tabs (Verfassen-/Lesefenster, weitere Tabs) melden – dort Speicher leeren und neu laden */
+export function announceLogout() {
+  try {
+    syncChannel()?.postMessage({ type: 'logout' });
+  } catch {
+    /* egal */
+  }
+}
+
+/** Erfolgreiche Anmeldung an andere Fenster/Tabs melden – dort wird neu geladen, wenn sie einen anderen Benutzer zeigen */
+export function announceLogin(userId: string) {
+  try {
+    syncChannel()?.postMessage({ type: 'login', userId });
+  } catch {
+    /* egal */
+  }
+}
+
+/** Reagiert auf announceLogin() aus anderen Fenstern; liefert die Abmeldung vom Kanal */
+export function onLoginElsewhere(fn: (userId: string) => void): () => void {
+  const ch = syncChannel();
+  if (!ch) return () => {};
+  const onMessage = (e: MessageEvent) => {
+    const d = e.data as { type?: string; userId?: unknown } | null;
+    if (d?.type === 'login' && typeof d.userId === 'string' && d.userId) fn(d.userId);
+  };
+  ch.addEventListener('message', onMessage);
+  return () => ch.removeEventListener('message', onMessage);
+}
+
+/** Reagiert auf announceLogout() aus anderen Fenstern; liefert die Abmeldung vom Kanal */
+export function onLogoutElsewhere(fn: () => void): () => void {
+  const ch = syncChannel();
+  if (!ch) return () => {};
+  const onMessage = (e: MessageEvent) => {
+    if ((e.data as { type?: string } | null)?.type === 'logout') fn();
+  };
+  ch.addEventListener('message', onMessage);
+  return () => ch.removeEventListener('message', onMessage);
 }
 
 /** Reagiert auf notifyOtherWindows() aus anderen Fenstern (kurz gebündelt). */

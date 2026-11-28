@@ -53,7 +53,7 @@ export function NotificationsSection() {
     setPushBusy(true);
     try {
       if (on) {
-        await subscribePush(app?.vapidPublicKey);
+        await subscribePush(app?.vapidPublicKey, app?.user?.id);
         setSubscribed(true);
         setPerm(permission());
         toast.success('Push-Benachrichtigungen für dieses Gerät aktiviert');

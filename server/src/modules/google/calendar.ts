@@ -80,7 +80,14 @@ function isMovedInstance(e: GEvent): boolean {
   return new Date(orig).getTime() !== new Date(cur).getTime();
 }
 
-const looksLikeHtml = (s: string) => /<\/?[a-z][\s\S]*>/i.test(s);
+/**
+ * Enthält die Beschreibung ein Tag („<x“ bzw. „</x“ mit „>“ dahinter)? Gleiche Bedeutung wie /<\/?[a-z][\s\S]*>/i,
+ * aber linear – der Regex sucht bei vielen „<a“ ohne „>“ je Fundstelle bis zum Ende (quadratisch, fremde Termine).
+ */
+const looksLikeHtml = (s: string) => {
+  const m = /<\/?[a-z]/i.exec(s);
+  return !!m && s.lastIndexOf('>') >= m.index + m[0].length;
+};
 
 /** Von Google nicht abgebildete „Anzeigen als“-Stufen, die Kuvert am Termin mitführt */
 const SHOW_AS_PROP = 'kuvertShowAs';
@@ -156,7 +163,8 @@ export class GoogleCalendarProvider implements CalendarProvider {
         type: a.resource ? 'resource' : a.optional ? 'optional' : 'required',
       })),
       organizer: e.organizer?.email ? { name: e.organizer.displayName, address: e.organizer.email } : undefined,
-      onlineMeetingUrl: e.hangoutLink ?? video,
+      // Nur http(s)-Links übernehmen (Termine kommen auch von Externen)
+      onlineMeetingUrl: [e.hangoutLink, video].find((v): v is string => typeof v === 'string' && /^https?:\/\//i.test(v)),
       onlineMeetingProvider: e.hangoutLink || video ? (e.conferenceData?.conferenceSolution?.name ?? 'Google Meet') : undefined,
       status: e.status,
       showAs: googleShowAs(e),

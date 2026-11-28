@@ -8,6 +8,7 @@
  */
 import type { ChatAttachment } from '@kuvert/shared';
 import { HttpError, NotFoundError } from '../../../core/errors.js';
+import { safeFetch } from '../../../core/safe-fetch.js';
 import type { BinaryFile } from './common.js';
 
 const GIF_HOSTS = /^(?:[a-z0-9-]+\.)*(?:giphy\.com|tenor\.com|tenor\.googleapis\.com)$/i;
@@ -39,7 +40,9 @@ export async function fetchGif(src: string): Promise<{ data: Buffer; contentType
   let url = src;
   for (let hop = 0; hop < 4; hop++) {
     if (!isGifUrl(url)) break;
-    const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(30_000), headers: { Accept: 'image/*' } });
+    // safeFetch: auch die Anbieter-Hosts nur über öffentliche Adressen (DNS liegt nicht in unserer Hand)
+    const res = await safeFetch(url, { redirect: 'manual', signal: AbortSignal.timeout(30_000), headers: { Accept: 'image/*' }, maxBytes: MAX_GIF_BYTES });
+    if ((res.status >= 300 && res.status < 400) || !res.ok) await res.body?.cancel().catch(() => undefined);
     if (res.status >= 300 && res.status < 400) {
       const next = res.headers.get('location');
       if (!next) break;
@@ -81,7 +84,11 @@ export async function gifFile(ref: string): Promise<BinaryFile | null> {
   return { filename: typeof f.n === 'string' ? f.n : 'GIF.gif', contentType, data };
 }
 
-const MD_IMAGE = /!\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)(?:\s+"[^"\n]*")?\)/g;
+// Begrenzte Quantoren: Mit unbegrenztem [^\]\n]* suchte jeder „![“-Start bis zum Textende → quadratisch (ReDoS über
+// eingehende Nachrichten fremder Mattermost-/Talk-Teilnehmer)
+const MD_IMAGE = /!\[([^\]\n]{0,300})\]\((https?:\/\/[^\s)]{1,2048})(?:[ \t]+"[^"\n]{0,300}")?\)/g;
+/** Eingehende Nachrichten fremder Dienste werden nur bis zu dieser Länge verarbeitet (wie Teams) */
+export const BRIDGE_TEXT_MAX = 64 * 1024;
 
 /**
  * Markdown-Bilder ![Titel](https://…) aus dem Text holen: GIFs erlaubter Anbieter werden
@@ -109,7 +116,7 @@ export function extractMarkdownImages(body: string, fileId: (ref: string) => str
   if (!attachments.length) return { body: out, attachments };
   return {
     body: out
-      .replace(/[ \t]+\n/g, '\n')
+      .replace(/(?<![ \t])[ \t]+\n/g, '\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim(),
     attachments,

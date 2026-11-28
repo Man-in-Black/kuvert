@@ -14,9 +14,11 @@ import { useMailActions } from '@/features/mail/actions';
 import { fetchMessage, mailKeys, toRef } from '@/features/mail/api';
 import { useOwnAddresses } from '@/features/mail/hooks';
 import { htmlToPlain } from '@/features/mail/sanitize';
+import { isEncryptedMessage } from '@/features/mail/components/MessageBody';
 import { AiResultModal, useAiDefaults } from './AiResultModal';
 import { InstructionDialog } from './InstructionDialog';
 import { openAiChat } from './chat-store';
+import { useEncryptedAiGuard } from './encrypted-guard';
 
 /** Der Server kürzt den Text auf 16 000 Zeichen – ältere Nachrichten fallen zuerst weg */
 const TOTAL_BUDGET = 15_000;
@@ -78,12 +80,15 @@ export function AiConversationActions({ messages }: ConversationExtensionProps) 
   const [replyTo, setReplyTo] = useState<MessageDetail | null>(null);
   const [askReply, setAskReply] = useState(false);
   const [loading, setLoading] = useState(false);
+  // Entschlüsselte Nachrichten im Verlauf: nur nach ausdrücklicher Bestätigung an den KI-Dienst
+  const guard = useEncryptedAiGuard();
 
   /** Verlauf als Kontext in den KI-Chat; "Als Antwort" zielt auf die letzte fremde Nachricht */
   const openChat = async () => {
     setLoading(true);
     try {
       const details = await loadDetails(qc, messages);
+      if (!(await guard.allow(details.some(isEncryptedMessage), { stored: true }))) return;
       const sorted = [...details].sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
       const target = sorted.find((d) => !own.has(d.from?.address?.toLowerCase() ?? '')) ?? sorted[0]!;
       const oldest = sorted[sorted.length - 1]!;
@@ -103,6 +108,7 @@ export function AiConversationActions({ messages }: ConversationExtensionProps) 
     setLoading(true);
     try {
       const details = await loadDetails(qc, messages);
+      if (!(await guard.allow(details.some(isEncryptedMessage)))) return;
       const text = threadText(details, own);
       if (action === 'reply') {
         // Antwort auf die neueste Nachricht, die nicht von mir ist
@@ -136,6 +142,7 @@ export function AiConversationActions({ messages }: ConversationExtensionProps) 
           { label: 'Im KI-Chat fragen …', onClick: () => void openChat() },
         ]}
       />
+      {guard.dialog}
       <InstructionDialog
         open={askReply}
         kind="instruction"

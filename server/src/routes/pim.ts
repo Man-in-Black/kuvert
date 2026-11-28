@@ -12,6 +12,7 @@ import { autocompletePlaces, placeDetails } from '../core/places.js';
 import { SOURCE_BOOK_ID, type ContactSource } from '../core/hooks.js';
 import type { AccountRecord, ModuleContext } from '../core/module.js';
 import { uploads } from '../core/uploads.js';
+import { isSafeRrule } from '../modules/dav/ical.js';
 import { parse, sendFile, settleByAccount } from './util.js';
 
 type AccParams = { Params: { accountId: string } };
@@ -23,6 +24,16 @@ const attendee = z.object({
   type: z.enum(['required', 'optional', 'resource']).optional(),
 });
 
+/**
+ * Serienregel (RRULE-Wert): nur Regeln, die ical.js sicher entfalten kann – unerfüllbare Regeln
+ * (z. B. FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30) ließen den Server beim Lesen endlos rechnen.
+ */
+const recurrence = z
+  .string()
+  .max(500)
+  .transform((s) => s.trim().replace(/^RRULE:/i, '').toUpperCase())
+  .refine((s) => !s || isSafeRrule(s), 'Ungültige oder nicht unterstützte Serienregel');
+
 const eventInput = z.object({
   title: z.string().default(''),
   description: z.string().optional(),
@@ -33,7 +44,7 @@ const eventInput = z.object({
   allDay: z.boolean().optional(),
   timeZone: z.string().optional(),
   attendees: z.array(attendee).optional(),
-  recurrence: z.string().nullable().optional(),
+  recurrence: recurrence.nullable().optional(),
   reminderMinutes: z.number().nullable().optional(),
   onlineMeeting: z.boolean().optional(),
   showAs: z.enum(['free', 'busy', 'tentative', 'oof', 'workingElsewhere']).optional(),
@@ -420,9 +431,8 @@ export async function pimRoutes(app: FastifyInstance, ctx: ModuleContext) {
       }),
       req.body,
     );
-    const file = await accounts
-      .require(req.user.id, body.mail.accountId, 'mail')
-      .getAttachment(body.mail.folderId, body.mail.messageId, body.mail.attachmentId);
+    // Über die Anhang-Resolver (S/MIME: „smime:…“ entschlüsselter Nachrichten); prüft die Kontozugehörigkeit
+    const file = await ctx.mail.getAttachment(req.user.id, body.mail.accountId, body.mail.folderId, body.mail.messageId, body.mail.attachmentId);
     return accounts.require(req.user.id, req.params.accountId, 'storage').upload(body.folderId, file.filename, file.data, file.contentType);
   });
 }

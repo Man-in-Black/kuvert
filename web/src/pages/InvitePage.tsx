@@ -32,7 +32,7 @@ function Card({ children }: { children: ReactNode }) {
 
 /** Nach dem Beitritt: Seite neu laden, damit die passende Oberfläche (ggf. nur Chat) startet */
 function goToChat(conversationId: string | null) {
-  window.location.replace(conversationId ? `/chat/${conversationId}` : '/chat');
+  window.location.replace(conversationId ? `/chat/${encodeURIComponent(conversationId)}` : '/chat');
 }
 
 export function InvitePage({ token, user, sso }: { token: string; user: User | null; sso: SsoInfo | null }) {

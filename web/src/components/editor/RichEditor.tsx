@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { errorMessage, uploadFile } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { buildExtensions } from './extensions';
+import type { TrustedImages } from './remote-content';
 import { EditorToolbar } from './Toolbar';
 import './editor.css';
 
@@ -36,6 +37,15 @@ export interface RichEditorProps {
   onFilesDropped?: (files: File[]) => void;
   /** Werkzeugleiste ausblenden */
   hideToolbar?: boolean;
+  /**
+   * Externe Bilder (http/https anderer Server) anzeigen. Standard: ja (eigene Inhalte wie Signaturen,
+   * Vorlagen). Der Mail-Editor setzt false: dann nur eigene Uploads, data:, cid: und per
+   * in `trustedImages` freigegebene Adressen – im App-DOM greift keine CSP. Andere externe Bilder
+   * erscheinen als Platzhalter (s. releaseBlockedImages).
+   */
+  allowRemoteImages?: boolean;
+  /** Freigegebene externe Bilder dieser Editor-Instanz (muss über die Lebensdauer gleich bleiben) */
+  trustedImages?: TrustedImages;
 }
 
 function readAsDataUrl(file: File): Promise<string> {
@@ -60,6 +70,8 @@ export function RichEditor({
   imageMode,
   onFilesDropped,
   hideToolbar,
+  allowRemoteImages = true,
+  trustedImages,
 }: RichEditorProps) {
   const lastEmitted = useRef<string>(value);
   const onChangeRef = useRef(onChange);
@@ -78,7 +90,7 @@ export function RichEditor({
     for (const f of files) {
       try {
         const src =
-          modeRef.current === 'dataurl' ? await readAsDataUrl(f) : `/api/uploads/${(await uploadFile(f, f.name)).id}?inline=1`;
+          modeRef.current === 'dataurl' ? await readAsDataUrl(f) : `/api/uploads/${encodeURIComponent((await uploadFile(f, f.name)).id)}?inline=1`;
         const chain = ed.chain().focus();
         if (pos !== undefined) chain.insertContentAt(pos, { type: 'image', attrs: { src, alt: f.name } }).run();
         else chain.setImage({ src, alt: f.name }).run();
@@ -90,7 +102,10 @@ export function RichEditor({
   const insertImagesRef = useRef(insertImages);
   insertImagesRef.current = insertImages;
 
-  const extensions = useMemo(() => buildExtensions(placeholder), [placeholder]);
+  const extensions = useMemo(
+    () => buildExtensions(placeholder, { allowRemoteImages, trustedImages }),
+    [placeholder, allowRemoteImages, trustedImages],
+  );
 
   const editor = useEditor({
     extensions,

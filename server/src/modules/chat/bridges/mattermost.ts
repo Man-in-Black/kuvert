@@ -23,9 +23,11 @@ import {
 import { randomId } from '../../../core/crypto.js';
 import { AppError, AuthError, BadRequestError, HttpError, NotFoundError } from '../../../core/errors.js';
 import { apiFetch, type RequestOptions } from '../../../core/http.js';
+import { assertHostAllowed, safeFetch, safeLookup } from '../../../core/safe-fetch.js';
 import {
   BridgeBase,
   backoffMs,
+  CHAT_FILE_MAX_BYTES,
   emojiFromName,
   extId,
   msToIso,
@@ -35,7 +37,7 @@ import {
   type ChatBridge,
   type ConnectionRecord,
 } from './common.js';
-import { extractMarkdownImages, keepMarkdownGifs } from './gif.js';
+import { BRIDGE_TEXT_MAX, extractMarkdownImages, keepMarkdownGifs } from './gif.js';
 
 /* ───────────────────────────── Typen der API ───────────────────────────── */
 
@@ -180,9 +182,24 @@ function mmPresence(status: string | undefined): ChatPresence {
 
 /** Mattermost-Markdown der Anhänge → Chat-Markdown (Emoji-Kürzel, Überschriften als Fettschrift) */
 function mmText(s: string): string {
+  // Zeilenweise und linear: Der frühere Regex /^…#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm brauchte bei langen
+  // Leerzeichenfolgen kubische Zeit (ReDoS über Nachrichtenanhänge fremder Mattermost-Benutzer)
   return replaceShortcodes(s)
     .replace(/\r\n?/g, '\n')
-    .replace(/^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm, '**$1**');
+    .split('\n')
+    .map((line) => {
+      const head = /^[ \t]{0,3}#{1,6}[ \t]+/.exec(line);
+      if (!head) return line;
+      const rest = line.slice(head[0].length);
+      const isBlank = (c: string | undefined) => c === ' ' || c === '\t';
+      let end = rest.length;
+      while (end > 0 && isBlank(rest[end - 1])) end--;
+      while (end > 0 && rest[end - 1] === '#') end--;
+      while (end > 0 && isBlank(rest[end - 1])) end--;
+      const text = rest.slice(0, end);
+      return text ? `**${text}**` : line;
+    })
+    .join('\n');
 }
 
 /** Farbe eines Anhangs: good/warning/danger oder Hex-Wert */
@@ -202,7 +219,7 @@ export function normalizeMattermostUrl(v: string): string {
   if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
   try {
     const u = new URL(s);
-    return `${u.origin}${u.pathname.replace(/\/(api\/v4|login|[\w-]+\/channels)(\/.*)?$/i, '').replace(/\/+$/, '')}`;
+    return `${u.origin}${u.pathname.replace(/\/(api\/v4|login|[\w-]+\/channels)(\/.*)?$/i, '').replace(/(?<!\/)\/+$/, '')}`;
   } catch {
     throw new BadRequestError('Mattermost-Adresse ist ungültig');
   }
@@ -212,20 +229,23 @@ export function normalizeMattermostUrl(v: string): string {
 async function login(baseUrl: string, loginId: string, password: string): Promise<{ token: string; user: MmUser }> {
   let res: Response;
   try {
-    res = await fetch(`${baseUrl}/api/v4/users/login`, {
+    res = await safeFetch(`${baseUrl}/api/v4/users/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
       body: JSON.stringify({ login_id: loginId, password }),
       signal: AbortSignal.timeout(20_000),
     });
   } catch (err) {
+    if (err instanceof AppError) throw err;
     throw new AppError(502, 'mattermost_unreachable', `Mattermost nicht erreichbar: ${(err as Error).message}`);
   }
   const body = (await res.json().catch(() => ({}))) as MmUser & { message?: string; id?: string };
   if (!res.ok) {
     if (body?.id === 'mfa.validate_token.authenticate.app_error' || /mfa/i.test(body?.message ?? ''))
       throw new BadRequestError('Für dieses Konto ist Zwei-Faktor-Anmeldung aktiv – bitte ein persönliches Zugriffstoken verwenden');
-    throw new BadRequestError(`Mattermost-Anmeldung fehlgeschlagen: ${body?.message ?? res.status}`);
+    // Keine Antwortinhalte weiterreichen (vom Benutzer eingetragenes Ziel) – nur Status
+    if (res.status === 401) throw new BadRequestError('Mattermost-Anmeldung fehlgeschlagen – Benutzername oder Passwort falsch');
+    throw new BadRequestError(`Mattermost-Anmeldung fehlgeschlagen (HTTP ${res.status})`);
   }
   const token = res.headers.get('token');
   if (!token) throw new BadRequestError('Mattermost hat kein Sitzungstoken geliefert');
@@ -245,7 +265,7 @@ export async function setupMattermost(input: { baseUrl: string; username?: strin
   if (input.token?.trim()) {
     secrets.token = input.token.trim();
     try {
-      const res = await apiFetch(`${baseUrl}/api/v4/users/me`, { token: secrets.token, retries: 1, timeoutMs: 20_000, noAuthError: true });
+      const res = await apiFetch(`${baseUrl}/api/v4/users/me`, { token: secrets.token, retries: 1, timeoutMs: 20_000, noAuthError: true, restricted: true });
       user = (await res.json()) as MmUser;
     } catch (err) {
       if (err instanceof AppError && err.status === 401) throw new BadRequestError('Zugriffstoken wird von Mattermost nicht akzeptiert');
@@ -260,6 +280,39 @@ export async function setupMattermost(input: { baseUrl: string; username?: strin
     secrets.session = r.token;
   }
   return { baseUrl, username: user.username, displayName: mmDisplayName(user), remoteUserId: user.id, secrets };
+}
+
+/**
+ * SSRF-Schutz für den WebSocket: assertHostAllowed prüft den Host nur VOR dem Verbinden – das globale
+ * WebSocket (undici) löst danach selbst erneut auf, ein DNS-Rebinding könnte dort eine interne Adresse
+ * unterschieben. Deshalb bekommt der WebSocket einen eigenen undici-Dispatcher, der beim Verbindungsaufbau
+ * safeLookup nutzt (geprüft wird also die Adresse, zu der tatsächlich verbunden wird; TLS/SNI bleiben
+ * unverändert). Das Paket `undici` ist keine eigene Abhängigkeit – dessen Agent-Klasse stammt vom globalen
+ * Dispatcher, den Node für fetch/WebSocket mitbringt. Ist der durch etwas anderes ersetzt (z. B. Proxy-Agent),
+ * bleibt es bei der Vorabprüfung (Restrisiko: DNS-Rebinding zwischen Prüfung und Verbindung).
+ * IP-Literale umgehen lookup, sie prüft assertHostAllowed vorab endgültig.
+ * Der Dispatcher begrenzt außerdem die Nachrichtengröße (`webSocket.maxPayloadSize`, undici ≥ 7.x in Node 24).
+ */
+type WsDispatcher = NonNullable<Exclude<ConstructorParameters<typeof WebSocket>[1], string | string[] | undefined>['dispatcher']>;
+let wsDispatcher: WsDispatcher | null | undefined;
+/** Höchstgröße einer WebSocket-Nachricht von Mattermost (Ereignisse sind wenige KB groß) */
+const WS_MAX_PAYLOAD = 4 * 1024 * 1024;
+let wsFallbackWarned = false;
+function safeWsDispatcher(): WsDispatcher | null {
+  if (wsDispatcher !== undefined) return wsDispatcher;
+  wsDispatcher = null;
+  try {
+    void globalThis.WebSocket; // lädt undici und setzt den globalen Dispatcher
+    const global = (globalThis as Record<symbol, unknown>)[Symbol.for('undici.globalDispatcher.1')] as { constructor?: unknown } | undefined;
+    const Agent = global?.constructor as (new (opts: unknown) => WsDispatcher) | undefined;
+    if (typeof Agent === 'function' && Agent.name === 'Agent') {
+      // Nachrichten über 4 MB verwirft undici (Verbindung wird geschlossen und neu aufgebaut) – Standard wäre 128 MB
+      wsDispatcher = new Agent({ connect: { lookup: safeLookup }, webSocket: { maxPayloadSize: WS_MAX_PAYLOAD } });
+    }
+  } catch {
+    wsDispatcher = null;
+  }
+  return wsDispatcher;
 }
 
 /* ───────────────────────────── Brücke ───────────────────────────── */
@@ -322,7 +375,8 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
   private async request(path: string, opts: RequestOptions = {}): Promise<Response> {
     // Plugin-Routen (Calls) liegen außerhalb von /api/v4
     const url = path.startsWith('/plugins/') ? `${this.base}${path}` : `${this.base}/api/v4${path}`;
-    const run = () => apiFetch(url, { retries: 2, timeoutMs: 30_000, ...opts, token: this.token(), noAuthError: true });
+    // Adresse trägt der Benutzer ein → interne Ziele gesperrt (SSRF-Schutz)
+    const run = () => apiFetch(url, { retries: 2, timeoutMs: 30_000, ...opts, token: this.token(), noAuthError: true, restricted: true });
     try {
       return await run();
     } catch (err) {
@@ -611,7 +665,7 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
         ? {
             id: this.msgId(root.channel_id, root.id),
             senderId: this.uid(root.user_id),
-            body: root.delete_at ? '' : root.type === 'custom_calls' ? '📞 Anruf' : (replaceShortcodes(root.message).trim() || cardsText(this.cards(root))).slice(0, 280),
+            body: root.delete_at ? '' : root.type === 'custom_calls' ? '📞 Anruf' : (replaceShortcodes(String(root.message ?? '').slice(0, 2000)).trim() || cardsText(this.cards(root))).slice(0, 280),
             deleted: root.delete_at > 0,
             hasAttachments: !!root.file_ids?.length,
           }
@@ -622,7 +676,7 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
     const bot = webhook || isTrue(p.props?.from_bot) || !!this.users.get(p.user_id)?.is_bot;
     const cards = deleted || system || call ? [] : this.cards(p);
     // GIF-Auswahl von Mattermost fügt ![Titel](https://media.giphy.com/…) ein → als Bild-Anhang
-    const content = deleted || system || call ? { body: '', attachments: [] } : extractMarkdownImages(replaceShortcodes(p.message), (ref) => this.fileId(ref));
+    const content = deleted || system || call ? { body: '', attachments: [] } : extractMarkdownImages(replaceShortcodes(String(p.message ?? '').slice(0, BRIDGE_TEXT_MAX)), (ref) => this.fileId(ref));
     const username = this.conn.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const mention = !system && !call && new RegExp(`@(${username}|all|channel|here)(?![\\w.-])`, 'i').test(p.message);
     return {
@@ -846,21 +900,26 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
     const form = new FormData();
     form.append('channel_id', channelId);
     for (const f of files) form.append('files', new Blob([new Uint8Array(f.data)], { type: f.contentType }), f.filename);
+    // safeFetch erwartet einen fertigen Body → Multipart einmal erzeugen
+    const req = new Request('http://localhost/', { method: 'POST', body: form });
+    const multipart = Buffer.from(await req.arrayBuffer());
+    const contentType = req.headers.get('content-type') ?? 'multipart/form-data';
     const doFetch = () =>
-      fetch(`${this.base}/api/v4/files`, {
+      safeFetch(`${this.base}/api/v4/files`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${this.token()}` },
-        body: form,
+        headers: { Authorization: `Bearer ${this.token()}`, 'Content-Type': contentType },
+        body: multipart,
         signal: AbortSignal.timeout(120_000),
       });
     let res = await doFetch();
     if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined);
       await this.renewSession();
       res = await doFetch();
     }
     if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { message?: string };
-      throw new HttpError(res.status, `Datei-Upload zu Mattermost fehlgeschlagen: ${err.message ?? res.status}`);
+      await res.body?.cancel().catch(() => undefined);
+      throw new HttpError(res.status, `Datei-Upload zu Mattermost fehlgeschlagen (HTTP ${res.status})`);
     }
     const body = (await res.json()) as { file_infos: { id: string }[] };
     return body.file_infos.map((f) => f.id);
@@ -952,7 +1011,7 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
 
   async file(ref: string, inline: boolean): Promise<BinaryFile> {
     const info = await this.api<MmFile>(`/files/${encodeURIComponent(ref)}/info`);
-    const res = await this.request(`/files/${encodeURIComponent(ref)}`, { query: inline ? undefined : { download: 1 } });
+    const res = await this.request(`/files/${encodeURIComponent(ref)}`, { query: inline ? undefined : { download: 1 }, maxBytes: CHAT_FILE_MAX_BYTES });
     return { filename: info.name, contentType: info.mime_type || res.headers.get('content-type') || 'application/octet-stream', data: Buffer.from(await res.arrayBuffer()) };
   }
 
@@ -1051,10 +1110,34 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
 
   private connect() {
     if (this.stopped) return;
+    // SSRF-Schutz: Ziel vor jedem (Neu-)Aufbau des WebSockets prüfen
+    let host: string;
+    try {
+      host = new URL(this.base).hostname;
+    } catch {
+      this.scheduleReconnect('Ungültige Mattermost-Adresse');
+      return;
+    }
+    assertHostAllowed(host).then(
+      () => this.openSocket(),
+      (err: Error) => {
+        this.host.setStatus('error', err.message);
+        this.scheduleReconnect(err.message);
+      },
+    );
+  }
+
+  private openSocket() {
+    if (this.stopped) return;
     const url = `${this.base.replace(/^http/i, 'ws')}/api/v4/websocket`;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(url);
+      const dispatcher = safeWsDispatcher();
+      if (!dispatcher && !wsFallbackWarned) {
+        wsFallbackWarned = true;
+        this.host.log.warn('Mattermost-WebSocket: kein eigener Dispatcher möglich – Ziel nur vorab geprüft');
+      }
+      ws = dispatcher ? new WebSocket(url, { dispatcher }) : new WebSocket(url);
     } catch (err) {
       this.scheduleReconnect((err as Error).message);
       return;
@@ -1074,13 +1157,18 @@ export class MattermostBridge extends BridgeBase implements ChatBridge {
     });
     ws.addEventListener('message', (ev) => {
       this.lastFrame = Date.now();
-      let msg: { event?: string; data?: Record<string, any>; broadcast?: Record<string, any> };
+      // Fremder Server: jede Nachricht kann beliebig sein (null, Zahl, Array …). Fehler hier würden als
+      // uncaughtException den ganzen Prozess beenden – deshalb vollständig abgesichert.
       try {
-        msg = JSON.parse(String(ev.data));
-      } catch {
-        return;
+        const msg: unknown = JSON.parse(String(ev.data));
+        if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+        const { event, data, broadcast } = msg as { event?: unknown; data?: unknown; broadcast?: unknown };
+        if (typeof event !== 'string') return;
+        const obj = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, any>) : {});
+        void this.onEvent(event, obj(data), obj(broadcast)).catch((err) => this.host.log.debug({ err }, 'Mattermost-Ereignis'));
+      } catch (err) {
+        this.host.log.debug({ err }, 'Ungültige Mattermost-Nachricht');
       }
-      if (msg.event) void this.onEvent(msg.event, msg.data ?? {}, msg.broadcast ?? {}).catch((err) => this.host.log.debug({ err }, 'Mattermost-Ereignis'));
     });
     ws.addEventListener('close', () => {
       if (this.ws === ws) this.ws = null;

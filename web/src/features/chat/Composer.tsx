@@ -154,7 +154,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     for (const p of picked.slice(0, Math.max(room, 0))) {
       const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       setPending((list) => [...list, { key, name: p.item.name, size: p.item.size ?? 0, progress: 0, cloud: true }]);
-      api<UploadInfo>(`/storage/accounts/${p.accountId}/attach`, { method: 'POST', body: { itemId: p.item.id } })
+      api<UploadInfo>(`/storage/accounts/${encodeURIComponent(p.accountId)}/attach`, { method: 'POST', body: { itemId: p.item.id } })
         .then((upload) => setPending((list) => list.map((x) => (x.key === key ? { ...x, upload, size: upload.size, progress: 100 } : x))))
         .catch((err) => setPending((list) => list.map((x) => (x.key === key ? { ...x, error: errorMessage(err) } : x))));
     }
@@ -165,7 +165,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const insertCloudLinks = async (picked: StoragePickResult[]) => {
     for (const p of picked) {
       try {
-        const link = await api<ShareLink>(`/storage/accounts/${p.accountId}/share`, { method: 'POST', body: { itemId: p.item.id } });
+        const link = await api<ShareLink>(`/storage/accounts/${encodeURIComponent(p.accountId)}/share`, { method: 'POST', body: { itemId: p.item.id } });
         const ed = editorRef.current?.editor;
         if (!ed || ed.isDestroyed) return;
         ed.chain()

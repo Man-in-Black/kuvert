@@ -3,9 +3,10 @@ import { BrowserRouter, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
 import '@fontsource-variable/inter';
-import type { UserSettings } from '@kuvert/shared';
+import type { AppInfo, UserSettings } from '@kuvert/shared';
 import { ApiError, setUnauthorizedHandler } from '@/lib/api';
-import { connectEvents, disconnectEvents, installCrossWindowSync, installQueryInvalidation } from '@/lib/events';
+import { announceLogin, connectEvents, disconnectEvents, installCrossWindowSync, installQueryInvalidation, onLoginElsewhere, onLogoutElsewhere } from '@/lib/events';
+import { clearUserStorage, hadUser, logoutFromElsewhere, pageUser, userSwitched } from '@/lib/logout-cleanup';
 import { qk, useAppInfo, useSettings } from '@/lib/queries';
 import { useApplyTheme } from '@/lib/theme';
 import { ModulesProvider } from '@/modules/context';
@@ -62,8 +63,45 @@ function AuthGate() {
   const { data: app, isLoading, error } = useAppInfo();
 
   useEffect(() => {
-    setUnauthorizedHandler(() => qc.invalidateQueries({ queryKey: qk.app }));
+    // Sitzung beendet (abgemeldet, widerrufen, gesperrt): Inhalte der bisherigen Person nicht im Cache bzw. Speicher
+    // stehen lassen – nur die App-Info bleibt (sie entscheidet, ob die Anmeldeseite erscheint) und wird neu geladen.
+    // Modul-Zustände (offene Entwürfe) bleiben bewusst im Speicher, solange sich DIESELBE Person wieder anmeldet;
+    // meldet sich eine andere an, lädt der Tab neu (userSwitched unten).
+    setUnauthorizedHandler(() => {
+      clearUserStorage();
+      qc.removeQueries({ predicate: (q) => q.queryKey[0] !== qk.app[0] });
+      void qc.invalidateQueries({ queryKey: qk.app });
+    });
   }, [qc]);
+
+  // Abmelden in einem anderen Tab/Fenster (gleiche Sitzung): hier ebenfalls Speicher leeren und neu laden
+  useEffect(() => onLogoutElsewhere(() => logoutFromElsewhere(qc)), [qc]);
+
+  // Anmeldung (Passwort, 2FA, SSO, Einladung …) an andere Tabs/Fenster melden: Das Sitzungs-Cookie gilt für alle Tabs –
+  // zeigt ein Tab noch Daten eines ANDEREN Benutzers, lädt er neu; ohne bzw. mit abgelaufener Anmeldung lädt er die App-Info
+  const userId = app?.user?.id ?? null;
+  useEffect(() => {
+    if (userId) announceLogin(userId);
+  }, [userId]);
+  useEffect(
+    () =>
+      onLoginElsewhere((id) => {
+        const shown = pageUser();
+        if (shown && shown !== id) return window.location.reload();
+        if (qc.getQueryData<AppInfo>(qk.app)?.user?.id !== id) void qc.invalidateQueries({ queryKey: qk.app });
+      }),
+    [qc],
+  );
+
+  // Aus dem Back-Forward-Cache zurückgeholte Seite (z. B. „Zurück“ nach dem Abmelden) zeigte sonst den eingefrorenen
+  // Stand der vorherigen Sitzung samt Modul-Zuständen → neu laden, sobald hier schon jemand angemeldet war
+  useEffect(() => {
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted && hadUser()) window.location.reload();
+    };
+    window.addEventListener('pageshow', onShow);
+    return () => window.removeEventListener('pageshow', onShow);
+  }, []);
 
   if (isLoading) {
     return (
@@ -119,6 +157,9 @@ function AuthGate() {
       </>
     );
   }
+  // Anderer Benutzer als bisher in diesem Tab (z. B. Anmeldung nach abgelaufener Sitzung, Einladungs-/Gast-Anmeldung):
+  // hart neu laden, damit keine Modul-Zustände der vorherigen Person (Verfassen-Fenster, KI-Chat …) sichtbar werden
+  if (userSwitched(app.user.id)) return <Reloading />;
   if (app.user.mustChangePassword) {
     return (
       <>
@@ -144,6 +185,19 @@ function AuthGate() {
     );
   }
   return <LoggedIn />;
+}
+
+/** Platzhalter, während der Tab neu lädt */
+function Reloading() {
+  useEffect(() => window.location.reload(), []);
+  return (
+    <>
+      <PublicTheme />
+      <div className="flex h-full flex-col items-center justify-center gap-4">
+        <BrandMark className="h-12 w-12 animate-pulse" />
+      </div>
+    </>
+  );
 }
 
 function LoggedIn() {

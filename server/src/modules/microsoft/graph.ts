@@ -2,13 +2,100 @@
  * Schlanker Microsoft-Graph-Client: Token-Verwaltung, Paging, JSON-Batching,
  * Hilfsfunktionen für Postfach-Pfade und kodierte IDs.
  */
-import { apiBuffer, apiFetch, apiJson, type RequestOptions } from '../../core/http.js';
-import { HttpError } from '../../core/errors.js';
+import { config } from '../../config.js';
+import { apiFetch, apiJson, type RequestOptions } from '../../core/http.js';
+import { AppError, BadRequestError, HttpError } from '../../core/errors.js';
+import { ResponseTooLargeError } from '../../core/safe-fetch.js';
 import type { AccountContext } from '../../core/module.js';
+import { removeTagBlocks } from '../../core/mime.js';
 import { createTokenManager } from '../../core/oauth.js';
 import { msOAuthClient, msRefreshScopes } from './oauth.js';
 
 export const GRAPH = 'https://graph.microsoft.com/v1.0';
+
+/** Gehört die absolute Adresse zu Microsoft Graph? (genaues Präfix, keine Zugangsdaten/Ports in der URL) */
+export function isGraphUrl(url: string): boolean {
+  if (!url.startsWith('https://graph.microsoft.com/')) return false;
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && u.host === 'graph.microsoft.com' && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Höchstgröße gepufferter Downloads (OneDrive-Dateien, Rohnachrichten, Anhänge): 2× Upload-Limit, mindestens
+ * 64 MB. Graph/OneDrive sind feste Ziele (nicht „restricted“) – die maxBytes-Grenze von safeFetch greift dort
+ * nicht, deshalb begrenzt das Modul selbst (Größe vorab aus den Metadaten und beim Lesen).
+ */
+export const DOWNLOAD_MAX_BYTES = Math.max(64, config.uploadMaxMb * 2) * 1024 * 1024;
+/** Frist fürs Lesen eines Downloads (apiFetch begrenzt nur die Zeit bis zu den Kopfzeilen) */
+const READ_DEADLINE_MS = 5 * 60_000;
+/** Abbruch, wenn so lange gar keine Daten kommen */
+const READ_STALL_MS = 60_000;
+
+/** Fehler, wenn die Metadaten schon eine zu große Datei melden */
+export class FileTooLargeError extends AppError {
+  constructor(maxBytes: number) {
+    super(413, 'file_too_large', `Datei ist zu groß zum Herunterladen (über ${Math.round(maxBytes / 1024 / 1024)} MB)`);
+  }
+}
+
+/** Prüft eine aus den Metadaten bekannte Größe gegen die Grenze */
+export function assertDownloadSize(size: number | string | undefined | null, maxBytes = DOWNLOAD_MAX_BYTES): void {
+  const n = Number(size);
+  if (size !== undefined && size !== null && size !== '' && Number.isFinite(n) && n > maxBytes) throw new FileTooLargeError(maxBytes);
+}
+
+/**
+ * Liest den Rumpf mit Größen- und Zeitgrenze in einen Buffer. Content-Length wird vorab geprüft, beim Lesen wird
+ * mitgezählt und bei Überschreitung, Ablauf der Frist oder Stillstand abgebrochen (Verbindung wird verworfen).
+ */
+export async function readLimited(res: Response, maxBytes = DOWNLOAD_MAX_BYTES, deadlineMs = READ_DEADLINE_MS): Promise<Buffer> {
+  const host = (() => {
+    try {
+      return new URL(res.url).host || 'Microsoft';
+    } catch {
+      return 'Microsoft';
+    }
+  })();
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new ResponseTooLargeError(host, maxBytes);
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timedOut = false;
+  const cancel = () => {
+    timedOut = true;
+    reader.cancel().catch(() => undefined);
+  };
+  const deadline = setTimeout(cancel, deadlineMs);
+  let stall = setTimeout(cancel, READ_STALL_MS);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (timedOut) throw new HttpError(504, `Zeitüberschreitung beim Herunterladen von ${host}`);
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(host, maxBytes);
+      }
+      chunks.push(value);
+      clearTimeout(stall);
+      stall = setTimeout(cancel, READ_STALL_MS);
+    }
+  } finally {
+    clearTimeout(deadline);
+    clearTimeout(stall);
+  }
+  return Buffer.concat(chunks, total);
+}
 
 export interface GraphOptions extends Omit<RequestOptions, 'token' | 'query'> {
   /** Zusätzliche Prefer-Werte, z. B. 'outlook.timezone="UTC"' */
@@ -87,8 +174,13 @@ export class GraphClient {
 
   readonly token = (): Promise<string> => this.tm.getAccessToken();
 
+  /** Absolute Adressen (z. B. @odata.nextLink, Cursor aus dem Client) nur, wenn sie zu Graph gehören – das Token geht mit */
   url(path: string): string {
-    return /^https?:\/\//i.test(path) ? path : `${GRAPH}${path}`;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(path)) {
+      if (!isGraphUrl(path)) throw new BadRequestError('Ungültige Microsoft-Graph-Adresse');
+      return path;
+    }
+    return `${GRAPH}${path}`;
   }
 
   private opts(o: GraphOptions = {}): RequestOptions {
@@ -104,8 +196,14 @@ export class GraphClient {
     return apiFetch(this.url(path), this.opts(o));
   }
 
-  buffer(path: string, o?: GraphOptions) {
-    return apiBuffer(this.url(path), this.opts(o));
+  /** Lädt binäre Inhalte begrenzt (o.maxBytes, Standard DOWNLOAD_MAX_BYTES) in den Speicher */
+  async buffer(path: string, o: GraphOptions = {}): Promise<{ data: Buffer; contentType: string; headers: Headers }> {
+    const res = await apiFetch(this.url(path), this.opts(o));
+    return {
+      data: await readLimited(res, o.maxBytes ?? DOWNLOAD_MAX_BYTES, Math.max(o.timeoutMs ?? 0, READ_DEADLINE_MS)),
+      contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+      headers: res.headers,
+    };
   }
 
   async page<T = any>(path: string, o?: GraphOptions): Promise<{ items: T[]; next?: string }> {
@@ -235,11 +333,10 @@ export function addDays(date: string, days: number): string {
 }
 
 export function stripHtml(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
+  return removeTagBlocks(html, ['style'])
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
+    .replace(/<[^<>]+>/g, '') // [^<>] statt [^>]: sonst quadratisch bei vielen „<“ ohne „>“
     .replace(/&nbsp;/g, ' ')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')

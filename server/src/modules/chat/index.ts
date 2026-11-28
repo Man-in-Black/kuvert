@@ -10,6 +10,7 @@
  * Abschalten: KUVERT_DISABLED_MODULES=chat · nur die Anbindungen: CHAT_BRIDGES=false
  */
 import { z } from 'zod';
+import type { FastifyRequest } from 'fastify';
 import {
   DEFAULT_CHAT_SETTINGS,
   mentionHandle,
@@ -31,35 +32,51 @@ import { passwordLoginAllowed } from '../../core/sso.js';
 import { policies } from '../../core/policies.js';
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError, NotFoundError } from '../../core/errors.js';
+import { byNet } from '../../core/ip.js';
 import { defineModule, type ModuleContext } from '../../core/module.js';
 import { uploads } from '../../core/uploads.js';
 import { sessions, users } from '../../core/users.js';
+import { isAdminReq } from '../../routes/admin.js';
 import { parse, sendFile } from '../../routes/util.js';
 import { pushStore } from '../notifications/push.js';
 import { bridgeMigrations, extPrefs, isExternalId, parseExtId, previewText as extPreview } from './bridges/common.js';
 import { gifFile } from './bridges/gif.js';
-import { BridgeManager } from './bridges/manager.js';
+import { BridgeManager, requireBridgeUser } from './bridges/manager.js';
+import { callHooks } from './calls.js';
 import { MAX_ATTACHMENTS, MAX_BODY, PAGE_SIZE, chatInvites, chatStore, migrations } from './store.js';
+
+/**
+ * Rate-Limits angemeldeter Routen je Benutzer statt je Netz: Hinter NAT teilen sich sonst viele Benutzer ein Limit,
+ * und wer viele Adressen hat, umgeht es. Das Limit greift als Routen-Hook nach der Anmeldung (req.user gesetzt);
+ * ohne Benutzer (sollte nicht vorkommen) je Client-Netz.
+ */
+const byUser = (req: FastifyRequest) => (req.user?.id ? `u:${req.user.id}` : byNet(req));
+const userLimit = (max: number) => ({ rateLimit: { max, timeWindow: '1 minute', keyGenerator: byUser } });
 
 let ctxRef: ModuleContext | null = null;
 let manager: BridgeManager | null = null;
 
 const bridgesEnabled = () => process.env.CHAT_BRIDGES !== 'false';
 
-function bridges(): BridgeManager {
+/**
+ * Brücken-Manager für Anfragen eines Benutzers. Gäste (auch zum Gast herabgestufte Konten) und gesperrte Konten
+ * erhalten 403 – vor allem anderen, damit keine externe ID und keine connectionId mehr an eine Brücke gelangt.
+ */
+function bridges(userId: string): BridgeManager {
+  requireBridgeUser(userId);
   if (!manager) throw new AppError(503, 'chat_bridges_disabled', 'Die Anbindung von Mattermost/Nextcloud Talk/Teams ist nicht aktiv');
   return manager;
 }
 
 /** Externe Unterhaltung: Brücke + entfernte ID */
 function extConv(userId: string, id: string) {
-  const bridge = bridges().forId(userId, id);
+  const bridge = bridges(userId).forId(userId, id);
   return { bridge, remote: parseExtId(id, 1).parts[0]! };
 }
 
 /** Externe Nachricht: Brücke + entfernte Unterhaltung/Nachricht */
 function extMsg(userId: string, id: string) {
-  const bridge = bridges().forId(userId, id);
+  const bridge = bridges(userId).forId(userId, id);
   const [conv, msg] = parseExtId(id, 2).parts as [string, string];
   return { bridge, conv, msg, conversationId: bridge.convId(conv) };
 }
@@ -74,6 +91,11 @@ function chatSettings(userId: string): ChatSettings {
 }
 
 function publishTo(userIds: Iterable<string>, event: ServerEvent) {
+  // Systemnachrichten (Anruf-Karte) je Empfänger aufbereiten – Gastkonten sehen nicht alle Teilnehmenden
+  if ((event.type === 'chat.message' || event.type === 'chat.message.updated') && event.message.kind === 'system') {
+    for (const id of userIds) ctxRef!.bus.publish(id, { ...event, message: chatStore.messageFor(event.message, id) });
+    return;
+  }
   for (const id of userIds) ctxRef!.bus.publish(id, event);
 }
 
@@ -108,6 +130,8 @@ async function pushNewMessage(message: ChatMessage) {
   if (!ctx.registry.modules.some((m) => m.id === 'notifications')) return;
   const conv = chatStore.conversationRow(message.conversationId);
   const sender = users.get(message.senderId);
+  // Gäste wählen ihren Namen selbst → im Push-Text (ohne Abzeichen) als „Gast: …“ kennzeichnen
+  const senderName = sender ? (sender.isGuest ? `Gast: ${sender.name}` : sender.name) : undefined;
   for (const userId of chatStore.memberIds(message.conversationId)) {
     if (userId === message.senderId) continue;
     const member = chatStore.member(message.conversationId, userId);
@@ -117,9 +141,9 @@ async function pushNewMessage(message: ChatMessage) {
     if (!pushStore.hasSubscriptions(userId)) continue;
     try {
       await pushStore.send(userId, {
-        title: conv.kind === 'group' ? `${sender?.name ?? 'Jemand'} in ${conv.name ?? 'Gruppe'}` : (sender?.name ?? 'Neue Chatnachricht'),
+        title: conv.kind === 'group' ? `${senderName ?? 'Jemand'} in ${conv.name ?? 'Gruppe'}` : (senderName ?? 'Neue Chatnachricht'),
         body: previewText(message),
-        url: `/chat/${message.conversationId}`,
+        url: `/chat/${encodeURIComponent(message.conversationId)}`,
         tag: `chat-${message.conversationId}`,
       });
     } catch (err) {
@@ -142,7 +166,7 @@ async function pushExternal(userId: string, message: ChatMessage, info: { kind: 
     await pushStore.send(userId, {
       title: info.kind === 'group' ? `${info.sender} in ${info.title}` : info.sender,
       body: extPreview(message),
-      url: `/chat/${message.conversationId}`,
+      url: `/chat/${encodeURIComponent(message.conversationId)}`,
       tag: `chat-${message.conversationId}`,
     });
   } catch (err) {
@@ -164,7 +188,7 @@ async function pushRing(userId: string, conversationId: string, info: ChatRing) 
             title: info.direct ? `📞 ${info.caller} ruft an` : `📞 ${info.caller} startet einen Anruf in ${info.title}`,
             body: 'Zum Beitreten öffnen',
           }),
-      url: `/chat/${conversationId}`,
+      url: `/chat/${encodeURIComponent(conversationId)}`,
       // Gleicher Tag: "Verpasst" ersetzt auf dem Gerät die Klingel-Benachrichtigung
       tag: `chat-call-${conversationId}`,
     });
@@ -173,7 +197,17 @@ async function pushRing(userId: string, conversationId: string, info: ChatRing) 
   }
 }
 
-/** Online-Status an alle verbundenen Benutzer melden (Abmelden leicht verzögert, damit Reloads nicht flackern) */
+/** Verbundene Benutzer, die userId sehen dürfen (Gäste erfahren nur etwas über ihre Kontakte) */
+function presenceRecipients(userId: string): string[] {
+  const guest = (id: string) => !!users.row(id)?.is_guest;
+  // Interne sehen sich immer gegenseitig (schneller Weg); sonst wie im Verzeichnis prüfen
+  const internal = !guest(userId);
+  return ctxRef!.bus
+    .onlineUserIds()
+    .filter((id) => id !== userId && ((internal && !guest(id)) || chatStore.visibleUserIds(id).has(userId)));
+}
+
+/** Online-Status an alle verbundenen Benutzer melden, die die Person sehen dürfen (Abmelden leicht verzögert, damit Reloads nicht flackern) */
 function onConnection(userId: string, online: boolean) {
   const ctx = ctxRef!;
   manager?.presence(userId, online);
@@ -184,13 +218,13 @@ function onConnection(userId: string, online: boolean) {
       offlineTimers.delete(userId);
       return; // war nie "offline" gemeldet
     }
-    publishTo(ctx.bus.onlineUserIds().filter((id) => id !== userId), { type: 'chat.presence', userId, online: true });
+    publishTo(presenceRecipients(userId), { type: 'chat.presence', userId, online: true });
     return;
   }
   const t = setTimeout(() => {
     offlineTimers.delete(userId);
     if (ctx.bus.hasListeners(userId)) return;
-    publishTo(ctx.bus.onlineUserIds(), { type: 'chat.presence', userId, online: false });
+    publishTo(presenceRecipients(userId), { type: 'chat.presence', userId, online: false });
   }, 8_000);
   t.unref();
   offlineTimers.set(userId, t);
@@ -292,20 +326,21 @@ export default defineModule({
 
     app.get('/conversations', async (req): Promise<ChatConversation[]> => {
       const own = chatStore.list(req.user.id);
-      if (!manager) return own;
+      // Gäste: nur eigene interne Unterhaltungen (verbundene Dienste gibt es für sie nicht)
+      if (!manager || req.user.isGuest) return own;
       return [...own, ...(await manager.conversations(req.user.id))];
     });
 
     app.post('/conversations', async (req) => {
       const body = parse(createSchema, req.body);
       if (body.connectionId) {
-        const bridge = bridges().get(req.user.id, body.connectionId);
+        const bridge = bridges(req.user.id).get(req.user.id, body.connectionId);
         const conv =
           body.kind === 'direct'
             ? await bridge.openDirect(bridge.remoteUid(body.userId))
             : await bridge.createGroup(body.name, body.memberIds.map((id) => bridge.remoteUid(id)));
         publishTo([req.user.id], { type: 'chat.conversation', conversationId: conv.id });
-        return bridges().withPrefs(req.user.id, conv);
+        return bridges(req.user.id).withPrefs(req.user.id, conv);
       }
       if (body.kind === 'direct') {
         const { id, created } = chatStore.openDirect(req.user.id, body.userId);
@@ -320,7 +355,7 @@ export default defineModule({
     app.get<IdParams>('/conversations/:id', async (req) => {
       if (isExternalId(req.params.id)) {
         const { bridge, remote } = extConv(req.user.id, req.params.id);
-        return bridges().withPrefs(req.user.id, await bridge.getConversation(remote));
+        return bridges(req.user.id).withPrefs(req.user.id, await bridge.getConversation(remote));
       }
       return chatStore.get(req.params.id, req.user.id);
     });
@@ -357,7 +392,7 @@ export default defineModule({
           publishTo([req.user.id], { type: 'chat.categories', connectionId: bridge.conn.id });
         } else extPrefs.set(req.user.id, req.params.id, body);
         publishTo([req.user.id], { type: 'chat.conversation', conversationId: req.params.id });
-        return bridges().withPrefs(req.user.id, await bridge.getConversation(remote));
+        return bridges(req.user.id).withPrefs(req.user.id, await bridge.getConversation(remote));
       }
       chatStore.setPrefs(req.params.id, req.user.id, body);
       publishTo([req.user.id], { type: 'chat.conversation', conversationId: req.params.id });
@@ -388,6 +423,8 @@ export default defineModule({
       const before = chatStore.memberIds(id);
       const { deleted, message } = chatStore.removeMember(id, req.user.id, userId);
       publishTo([userId], { type: 'chat.conversation', conversationId: id, removed: true });
+      // Laufender Anruf: Entfernte sofort hinauswerfen (ihr LiveKit-Token gilt sonst weiter)
+      callHooks.membersChanged?.(id);
       if (deleted) {
         publishTo(before, { type: 'chat.conversation', conversationId: id, removed: true });
       } else {
@@ -414,17 +451,18 @@ export default defineModule({
       chatStore.requireMember(req.params.id, req.user.id);
       const before = req.query.before ? Number(req.query.before) : undefined;
       const limit = req.query.limit ? Number(req.query.limit) : undefined;
-      return chatStore.messages(req.params.id, {
+      const page = chatStore.messages(req.params.id, {
         before: Number.isFinite(before) ? before : undefined,
         limit: Number.isFinite(limit) ? limit : undefined,
       });
+      return { ...page, items: chatStore.messagesFor(page.items, req.user.id) };
     });
 
-    app.post<IdParams>('/conversations/:id/messages', { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } }, async (req) => {
+    app.post<IdParams>('/conversations/:id/messages', { config: userLimit(120) }, async (req) => {
       const body = parse(sendSchema, req.body);
       if (isExternalId(req.params.id)) {
         const { bridge, remote } = extConv(req.user.id, req.params.id);
-        const text = body.body.replace(/\s+$/, '');
+        const text = body.body.replace(/(?<!\s)\s+$/, '');
         const uploadIds = [...new Set(body.uploadIds ?? [])];
         if (!text.trim() && !uploadIds.length) throw new BadRequestError('Leere Nachricht');
         let replyTo: string | null = null;
@@ -468,7 +506,7 @@ export default defineModule({
     });
 
     /** "… schreibt" an die anderen Mitglieder (Client drosselt auf ca. alle 3 s) */
-    app.post<IdParams>('/conversations/:id/typing', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (req) => {
+    app.post<IdParams>('/conversations/:id/typing', { config: userLimit(60) }, async (req) => {
       if (isExternalId(req.params.id)) {
         const { bridge, remote } = extConv(req.user.id, req.params.id);
         await bridge.typing(remote).catch(() => undefined);
@@ -484,7 +522,7 @@ export default defineModule({
       if (isExternalId(req.params.id)) {
         const { bridge, conv, msg } = extMsg(req.user.id, req.params.id);
         if (!body.body.trim()) throw new BadRequestError('Leere Nachricht – zum Entfernen bitte löschen');
-        const message = await bridge.edit(conv, msg, body.body.replace(/\s+$/, ''));
+        const message = await bridge.edit(conv, msg, body.body.replace(/(?<!\s)\s+$/, ''));
         publishTo([req.user.id], { type: 'chat.message.updated', conversationId: message.conversationId, message });
         return message;
       }
@@ -525,7 +563,7 @@ export default defineModule({
       const q = (req.query.q ?? '').trim();
       if (q.length < 2) return [];
       const own = chatStore.search(req.user.id, q.slice(0, 200));
-      if (!manager) return own;
+      if (!manager || req.user.isGuest) return own;
       const ext = await manager.search(req.user.id, q.slice(0, 200));
       return [...own, ...ext].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 80);
     });
@@ -533,7 +571,7 @@ export default defineModule({
     /* ─────────── Gäste einladen ─────────── */
 
     /** Einladungslink für eine Person ohne Konto (Gruppen-Chat oder Direktnachricht mit mir) */
-    app.post('/invites', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (req): Promise<ChatInviteCreated> => {
+    app.post('/invites', { config: userLimit(30) }, async (req): Promise<ChatInviteCreated> => {
       const body = parse(
         z.object({
           conversationId: z.string().max(100).nullish(),
@@ -545,7 +583,7 @@ export default defineModule({
         req.body ?? {},
       );
       if (req.user.isGuest) throw new AppError(403, 'forbidden', 'Gäste können keine weiteren Personen einladen');
-      if (!req.user.isAdmin && !policies.get().usersCanInviteGuests) throw new AppError(403, 'forbidden', 'Gäste einladen ist in dieser Instanz abgeschaltet');
+      if (!isAdminReq(req) && !policies.get().usersCanInviteGuests) throw new AppError(403, 'forbidden', 'Gäste einladen ist in dieser Instanz abgeschaltet');
       let conversationId: string | null = null;
       if (body.conversationId) {
         notExternal(body.conversationId);
@@ -553,8 +591,8 @@ export default defineModule({
         // Direktnachrichten lassen sich nicht erweitern → Einladung in eine eigene Direktnachricht
         if (chatStore.conversationRow(body.conversationId).kind === 'group') conversationId = body.conversationId;
       }
-      // Sichtbarkeitsgruppen vergibt nur der Admin
-      const groupIds = req.user.isAdmin ? (body.groupIds ?? []) : [];
+      // Sichtbarkeitsgruppen vergibt nur der Admin (per API-Token nur mit Scope "admin")
+      const groupIds = isAdminReq(req) ? (body.groupIds ?? []) : [];
       const direct = body.direct ?? !conversationId;
       const { invite, token } = chatInvites.create({ createdBy: req.user.id, conversationId, direct, groupIds, note: body.note, days: body.days });
       audit.log('chat.guest_invited', { req, details: { inviteId: invite.id, conversationId, direct, groupIds: invite.groupIds, note: invite.note } });
@@ -564,11 +602,11 @@ export default defineModule({
     /** Eigene Einladungen; Admins mit ?all=1 alle */
     app.get<{ Querystring: { all?: string } }>('/invites', async (req): Promise<ChatInvite[]> => {
       if (req.user.isGuest) return [];
-      return chatInvites.list(req.user.isAdmin && req.query.all === '1' ? null : req.user.id);
+      return chatInvites.list(isAdminReq(req) && req.query.all === '1' ? null : req.user.id);
     });
 
     app.delete<IdParams>('/invites/:id', async (req) => {
-      chatInvites.revoke(req.params.id, req.user.id, req.user.isAdmin);
+      chatInvites.revoke(req.params.id, req.user.id, isAdminReq(req));
       audit.log('chat.guest_invite_revoked', { req, details: { inviteId: req.params.id } });
       return { ok: true };
     });
@@ -602,7 +640,8 @@ export default defineModule({
         if (users.byEmail(body.email)) {
           throw new AppError(409, 'exists', 'Für diese E-Mail-Adresse gibt es schon ein Konto – bitte anmelden und die Einladung danach annehmen');
         }
-        const user = await users.create({ ...body, isGuest: true, invitedBy: invite.created_by });
+        // Selbst gewählte, unbestätigte Adresse → nie automatisch mit einer SSO-Identität verknüpfen (auch nach Hochstufung)
+        const user = await users.create({ ...body, isGuest: true, invitedBy: invite.created_by, emailSelfSet: true });
         let res: ReturnType<typeof chatInvites.accept>;
         try {
           res = chatInvites.accept(invite, user.id);
@@ -631,7 +670,7 @@ export default defineModule({
     app.get<IdParams & { Querystring: { inline?: string } }>('/files/:id', async (req, reply) => {
       const inline = req.query.inline === '1';
       if (isExternalId(req.params.id)) {
-        const bridge = bridges().forId(req.user.id, req.params.id);
+        const bridge = bridges(req.user.id).forId(req.user.id, req.params.id);
         const ref = parseExtId(req.params.id, 1).parts[0]!;
         // GIFs aus Giphy/Tenor (Markdown-Bilder in Mattermost/Talk) – gleich für alle Dienste
         return sendFile(reply, (await gifFile(ref)) ?? (await bridge.file(ref, inline)), inline);
@@ -645,34 +684,36 @@ export default defineModule({
     /** Profilbild einer Person eines verbundenen Dienstes */
     app.get<IdParams>('/ext/avatar/:id', async (req, reply) => {
       if (!isExternalId(req.params.id)) throw new NotFoundError('Avatar');
-      const bridge = bridges().forId(req.user.id, req.params.id);
+      const bridge = bridges(req.user.id).forId(req.user.id, req.params.id);
       const file = await bridge.avatar(parseExtId(req.params.id, 1).parts[0]!);
-      return sendFile(reply, file, true);
+      return sendFile(reply, file, true, { cacheSeconds: 3600 });
     });
 
-    app.get('/connections', async (req) => (manager ? manager.list(req.user.id) : []));
+    app.get('/connections', async (req) => (manager && !req.user.isGuest ? manager.list(req.user.id) : []));
 
     /** Abschnitte der Seitenleiste verbundener Dienste (Mattermost: Favoriten, Kanäle, Direktnachrichten, eigene) */
-    app.get('/categories', async (req) => (manager ? manager.categories(req.user.id) : []));
+    app.get('/categories', async (req) => (manager && !req.user.isGuest ? manager.categories(req.user.id) : []));
 
-    app.post('/connections', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req) => {
+    app.post('/connections', { config: userLimit(20) }, async (req) => {
       const body = parse(connectionSchema, req.body);
-      const conn = await bridges().add(req.user.id, body);
+      const conn = await bridges(req.user.id).add(req.user.id, body);
       audit.log('chat.connection_added', { req, details: { type: conn.type, baseUrl: conn.baseUrl, username: conn.username } });
       publishTo([req.user.id], { type: 'chat.connection', connectionId: conn.id, status: conn.status });
       return conn;
     });
 
-    app.patch<IdParams>('/connections/:id', async (req) => {
+    app.patch<IdParams>('/connections/:id', { config: userLimit(20) }, async (req) => {
       const body = parse(z.object({ label: z.string().trim().min(1).max(80) }), req.body);
-      return bridges().rename(req.user.id, req.params.id, body.label);
+      return bridges(req.user.id).rename(req.user.id, req.params.id, body.label);
     });
 
     /** Verbindung neu aufbauen (z. B. nach einer Störung) */
-    app.post<IdParams>('/connections/:id/restart', async (req) => bridges().restart(req.user.id, req.params.id));
+    app.post<IdParams>('/connections/:id/restart', { config: userLimit(20) }, async (req) =>
+      bridges(req.user.id).restart(req.user.id, req.params.id),
+    );
 
     app.delete<IdParams>('/connections/:id', async (req) => {
-      bridges().remove(req.user.id, req.params.id);
+      bridges(req.user.id).remove(req.user.id, req.params.id);
       audit.log('chat.connection_removed', { req, details: { id: req.params.id } });
       publishTo([req.user.id], { type: 'chat.connection', connectionId: req.params.id, status: 'ok' });
       return { ok: true };
@@ -682,7 +723,7 @@ export default defineModule({
     app.get<IdParams & { Querystring: { q?: string } }>('/connections/:id/users', async (req): Promise<ChatUser[]> => {
       const q = (req.query.q ?? '').trim();
       if (q.length < 1) return [];
-      return bridges().get(req.user.id, req.params.id).searchUsers(q.slice(0, 100));
+      return bridges(req.user.id).get(req.user.id, req.params.id).searchUsers(q.slice(0, 100));
     });
   },
 });

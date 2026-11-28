@@ -502,7 +502,7 @@ async function provision(ctx: ModuleContext, job: Job, token: string, tenantId: 
   const tenant = effective === 'tenant' ? tenantId : effective === 'orgs' ? 'organizations' : 'common';
   const previousClientId = config.microsoft.clientId;
   systemSettings.update({ microsoft: { clientId: theApp.appId, clientSecret: secret.secretText, tenant } });
-  for (const acc of ctx.accounts.listAllEnabled()) if (acc.type === 'microsoft') await ctx.accounts.invalidate(acc.id);
+  for (const acc of ctx.accounts.listAllEnabled({ includeDisabledUsers: true })) if (acc.type === 'microsoft') await ctx.accounts.invalidate(acc.id);
 
   // Den beim letzten Mal von Kuvert erzeugten Schlüssel entfernen (wird nicht mehr verwendet)
   let removedOld = false;

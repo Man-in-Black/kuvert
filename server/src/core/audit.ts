@@ -2,6 +2,10 @@ import type { FastifyRequest } from 'fastify';
 import type { AuditEntry } from '@kuvert/shared';
 import { getDb } from './db.js';
 
+/** Ganzzahl in [min, max] – negative LIMIT-Werte hießen in SQLite „unbegrenzt“ */
+const clampInt = (v: number | undefined, fallback: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, Number.isFinite(v) ? Math.trunc(v!) : fallback));
+
 /**
  * Audit-Log für sicherheitsrelevante Vorgänge (Login, 2FA, Admin-Aktionen,
  * API-Tokens, Konten). Einsehbar im Admin-Bereich.
@@ -37,7 +41,7 @@ export const audit = {
          LEFT JOIN users ua ON ua.id = a.actor_id LEFT JOIN users uu ON uu.id = a.user_id
          ${w} ORDER BY a.id DESC LIMIT ? OFFSET ?`,
       )
-      .all(...args, Math.min(q.limit ?? 100, 500), q.offset ?? 0) as {
+      .all(...args, clampInt(q.limit, 100, 1, 1000), clampInt(q.offset, 0, 0, Number.MAX_SAFE_INTEGER)) as {
       id: number;
       created_at: string;
       action: string;

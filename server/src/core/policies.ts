@@ -14,6 +14,7 @@ export const policies = {
       maxAccountsPerUser: 0,
       usersCanCreateApiTokens: true,
       usersCanInviteGuests: true,
+      internalTargets: config.internalTargets,
       ...stored,
     };
   },

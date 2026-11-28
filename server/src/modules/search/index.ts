@@ -126,9 +126,14 @@ export default defineModule({
     app.post('/admin/test', async (req) => {
       requireAdmin(req);
       const body = parse(z.object({ url: z.string().optional(), apiKey: z.string().optional() }), req.body ?? {});
-      const url = (body.url || config.search.url).replace(/\/+$/, '');
+      const url = (body.url || config.search.url).replace(/(?<!\/)\/+$/, '');
       if (!url) return { ok: false, error: 'Keine URL angegeben' };
-      const client = new MeiliClient(url, body.apiKey || config.search.apiKey);
+      // Gespeicherten Schlüssel nur an die gespeicherte URL senden (wie beim Kimai-Token)
+      const sameUrl = url === (config.search.url ?? '').replace(/(?<!\/)\/+$/, '');
+      if (!body.apiKey && !sameUrl && config.search.apiKey) {
+        throw new BadRequestError('Für eine abweichende URL bitte den API-Schlüssel mitschicken – der gespeicherte Schlüssel wird nur an die gespeicherte URL gesendet');
+      }
+      const client = new MeiliClient(url, body.apiKey || (sameUrl ? config.search.apiKey : ''));
       try {
         await client.health();
         const v = await client.version();

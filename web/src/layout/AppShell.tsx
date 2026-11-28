@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { ChevronsLeft, ChevronsRight, MoreHorizontal, Search, X } from 'lucide-react';
 import { useAppInfo } from '@/lib/queries';
@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils';
 import { useModules } from '@/modules/context';
 import type { NavItem, ShellAction } from '@/modules/types';
 import { Avatar, Dropdown, EmptyState, Kbd } from '@/components/ui';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { BrandMark } from '@/pages/AuthLayout';
 import { CommandPalette, openCommandPalette } from './CommandPalette';
 import { RightSidebar } from './RightSidebar';
@@ -21,7 +22,14 @@ const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigat
 export function AppShell() {
   const mods = useModules();
   const { main, system } = useNavItems();
-  const routes = useMemo(() => mods.flatMap((m) => m.routes ?? []), [mods]);
+  // Bezeichnung je Route (aus der Navigation des Moduls) für die Fehleranzeige
+  const routes = useMemo(
+    () =>
+      mods.flatMap((m) =>
+        (m.routes ?? []).map((r) => ({ ...r, label: m.nav?.find((n) => n.path.split('/')[0] === r.path.split('/')[0])?.label })),
+      ),
+    [mods],
+  );
   const services = useMemo(() => mods.flatMap((m) => m.services ?? []), [mods]);
   const [collapsed, setCollapsed] = useState(() => {
     try {
@@ -49,7 +57,17 @@ export function AppShell() {
       <main className="min-h-0 min-w-0 flex-1 pb-[60px] md:pb-0">
         <Routes>
           {routes.map((r) => (
-            <Route key={r.path} path={r.path} element={r.element} />
+            // Eigene Fehlergrenze je Modulroute: ein Renderfehler (z. B. in Kalender oder Dateien) legt nur diesen
+            // Bereich lahm, Navigation und andere Module bleiben bedienbar
+            <Route
+              key={r.path}
+              path={r.path}
+              element={
+                <ErrorBoundary key={r.path} label={r.label ?? 'Bereich'}>
+                  {r.element}
+                </ErrorBoundary>
+              }
+            />
           ))}
           <Route path="/" element={<Navigate to={main[0] ? `/${main[0].path}` : '/settings'} replace />} />
           <Route path="*" element={<EmptyState title="Seite nicht gefunden">Die aufgerufene Seite existiert nicht (mehr).</EmptyState>} />
@@ -57,18 +75,64 @@ export function AppShell() {
       </main>
 
       {/* Seitenleiste rechts (Kalender, Kontakte, Chat, KI-Chat, Telefon …) */}
-      <RightSidebar />
+      <ServiceBoundary label="Seitenleiste">
+        <RightSidebar />
+      </ServiceBoundary>
 
-      <MobileNav main={main} system={system} />
-      <CommandPalette />
+      <ServiceBoundary label="Navigation">
+        <MobileNav main={main} system={system} />
+      </ServiceBoundary>
+      <ServiceBoundary label="Befehlspalette">
+        <CommandPalette />
+      </ServiceBoundary>
 
+      {/* Globale Dienste (Verfassen-Fenster, Anrufe, Chat, Benachrichtigungen …) je mit eigener Fehlergrenze:
+          ein Renderfehler in einem davon legt nicht die ganze Oberfläche lahm */}
       {services.map((S, i) => (
-        <Fragment key={i}>
+        <ServiceBoundary key={i} label={S.displayName || 'Ein Hintergrunddienst'}>
           <S />
-        </Fragment>
+        </ServiceBoundary>
       ))}
     </div>
   );
+}
+
+/* ═════════════════════════════ Fehlergrenze für Dienste ═════════════════════════════ */
+
+/**
+ * Fehlergrenze für unsichtbare bzw. überlagernde Teile der Oberfläche (Dienste, Navigation, Befehlspalette).
+ * Anders als ErrorBoundary (füllt den Bereich) nur ein kleiner Hinweis unten links – sonst schöbe sich die
+ * Fehleranzeige ins Layout. Der Rest der Oberfläche bleibt bedienbar.
+ */
+class ServiceBoundary extends Component<{ label: string; children: ReactNode }, { error: Error | null; hidden: boolean }> {
+  state: { error: Error | null; hidden: boolean } = { error: null, hidden: false };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { error: error instanceof Error ? error : new Error(String(error)), hidden: false };
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    console.error(`[Kuvert] Fehler im Dienst ${this.props.label}:`, error, info.componentStack);
+  }
+
+  render() {
+    const { error, hidden } = this.state;
+    if (!error) return this.props.children;
+    if (hidden) return null;
+    return (
+      <div role="alert" className="fixed bottom-[72px] left-3 z-[1000] flex max-w-sm items-start gap-2 rounded-lg bg-surface px-3 py-2 text-xs text-fg shadow-lg ring-1 ring-border md:bottom-3">
+        <span className="min-w-0 flex-1">
+          <span className="font-medium">{this.props.label}</span> ist ausgefallen: <span className="text-muted">{error.message}</span>
+        </span>
+        <button type="button" onClick={() => this.setState({ error: null })} className="shrink-0 font-medium text-primary hover:underline">
+          Erneut versuchen
+        </button>
+        <button type="button" onClick={() => this.setState({ hidden: true })} className="shrink-0 text-muted hover:text-fg" aria-label="Hinweis ausblenden">
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  }
 }
 
 /* ═════════════════════════════ Seitenleiste (Desktop) ═════════════════════════════ */

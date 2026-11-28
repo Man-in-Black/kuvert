@@ -15,8 +15,10 @@ export interface MeetJoinResult {
   token: string;
   /** Als Gast (ohne Kuvert-Konto) im Anruf */
   guest: boolean;
-  /** Darf Gäste und weitere Personen einladen und Gäste zulassen (Kuvert-Benutzer im Anruf) */
+  /** Darf weitere Personen einladen (Kuvert-Benutzer im Anruf) */
   canInvite: boolean;
+  /** Darf Anklopfende zulassen/abweisen, Gäste entfernen und den Gast-Link sehen (nicht für Gastkonten) */
+  canManageGuests: boolean;
   /** Darf den Anruf für alle beenden (wer ihn gestartet bzw. das Meeting angelegt hat) */
   canEndForAll: boolean;
   /** Gäste sind erlaubt (Admin-Einstellung) */
@@ -91,6 +93,37 @@ export interface MeetMeeting {
   createdAt: string;
   /** Spontanes Meeting: verfällt zu diesem Zeitpunkt (ISO); null = bleibt (z. B. Kalendertermin) */
   expiresAt: string | null;
+}
+
+/** Höchstlänge selbst gewählter Namen im Anruf (Gäste) */
+export const DISPLAY_NAME_MAX = 60;
+
+/**
+ * Unsichtbare bzw. leere Zeichen, die Unicode trotzdem als Buchstabe oder Zeichen mit Akzent führt:
+ * Hangul-Füllzeichen (U+115F, U+1160, U+3164, U+FFA0), Combining Grapheme Joiner (U+034F),
+ * Khmer-Vokale ohne Form (U+17B4/5), mongolische Variantenwähler (U+180B–U+180F), Variantenwähler
+ * (U+FE00–U+FE0F, U+E0100–U+E01EF).
+ */
+const INVISIBLE_LETTERS = /[\u115f\u1160\u3164\uffa0\u034f\u17b4\u17b5\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu;
+
+/**
+ * Anzeigenamen bereinigen (Gäste im Anruf): nur Buchstaben, Zeichen mit Akzent, Ziffern, Satzzeichen und
+ * Leerzeichen (Allowlist \p{L}\p{M}\p{N}\p{P}\p{Zs}) – damit fallen Format- und Steuerzeichen (Bidi-Isolates,
+ * ZWJ/ZWNJ, U+2060 …) und Symbole wie das leere Braille-Muster U+2800 weg; Zeilenumbrüche und Tabs werden
+ * zu Leerzeichen. Dazu unsichtbare
+ * „Buchstaben“ (INVISIBLE_LETTERS), höchstens drei Akzente je Zeichen (kein „Zalgo“-Text), Leerzeichen
+ * zusammengefasst und gekürzt; abgeschnitten wird nicht (zu lange Namen lehnt der Server ab).
+ */
+export function cleanDisplayName(raw: string): string {
+  return raw
+    .normalize('NFC')
+    .replace(INVISIBLE_LETTERS, '')
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\p{P}\p{Zs}]/gu, '')
+    .replace(/(\p{M}{3})\p{M}+/gu, '$1')
+    .replace(/(^|[\p{Zs}\p{P}])\p{M}+/gu, '$1')
+    .replace(/\p{Zs}+/gu, ' ')
+    .trim();
 }
 
 /** Datenkanal-Themen im Anruf */

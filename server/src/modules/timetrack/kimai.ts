@@ -11,7 +11,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { TtImportStatus, TtKimaiConnection, TtKimaiTestResult } from '@kuvert/shared';
 import { getDb, kv } from '../../core/db.js';
 import { decrypt, encrypt, uuid } from '../../core/crypto.js';
-import { AppError, BadRequestError } from '../../core/errors.js';
+import { AppError, BadRequestError, HttpError } from '../../core/errors.js';
 import { apiFetch } from '../../core/http.js';
 
 /* ═════════════════════════════ Client ═════════════════════════════ */
@@ -79,7 +79,7 @@ export function normalizeKimaiUrl(v: string): string {
   if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
   try {
     const u = new URL(s);
-    const path = u.pathname.replace(/\/(api(\/doc)?|\w{2}(_\w{2})?\/(timesheet|homepage|dashboard)).*$/i, '').replace(/\/+$/, '');
+    const path = u.pathname.replace(/\/(api(\/doc)?|\w{2}(_\w{2})?\/(timesheet|homepage|dashboard)).*$/i, '').replace(/(?<!\/)\/+$/, '');
     return `${u.protocol}//${u.host}${path}`;
   } catch {
     throw new BadRequestError('Adresse von Kimai ist ungültig');
@@ -102,13 +102,19 @@ export class KimaiClient {
         noAuthError: true,
         retries: 4,
         timeoutMs: 60_000,
+        // Adresse trägt der Benutzer ein → interne Ziele gesperrt (SSRF-Schutz)
+        restricted: true,
       });
     } catch (err) {
       if (err instanceof AppError) {
+        // Gesperrtes Ziel, zu große Antwort, ausgelastete Verbindungen: eigene Meldungen von safeFetch behalten
+        if (err.code === 'internal_target_blocked' || err.code === 'response_too_large' || err.code === 'service_busy') throw err;
         if (err.status === 401) throw new AppError(400, 'kimai_auth', 'Kimai: Anmeldung fehlgeschlagen – API-Token bzw. Benutzername/API-Passwort prüfen');
-        if (err.status === 403) throw new AppError(400, 'kimai_forbidden', `Kimai: keine Berechtigung (${err.message})`);
+        if (err.status === 403) throw new AppError(400, 'kimai_forbidden', 'Kimai: keine Berechtigung');
         if (err.status === 404) throw new AppError(404, 'kimai_not_found', `Kimai: ${path} nicht gefunden – stimmt die Adresse?`);
-        throw new AppError(err.status >= 500 ? 502 : err.status, 'kimai_error', `Kimai: ${err.message}`);
+        // Antwortinhalte des Servers nicht weiterreichen; Verbindungsfehler (ohne Antwort) behalten ihre Meldung
+        const noResponse = err instanceof HttpError && err.body === undefined;
+        throw new AppError(err.status >= 500 ? 502 : err.status, 'kimai_error', noResponse ? `Kimai: ${err.message}` : `Kimai: Anfrage fehlgeschlagen (HTTP ${err.status})`);
       }
       throw err;
     }
@@ -143,7 +149,9 @@ export class KimaiClient {
 
   /** Eigene Zeiteinträge seitenweise (älteste zuerst) */
   async *timesheets(pageSize: number, onTotal: (n: number | null) => void): AsyncGenerator<KTimesheet[]> {
-    for (let page = 1; ; page++) {
+    // Obergrenze: Der Kimai-Server ist vom Benutzer gewählt und könnte endlos weitere Seiten melden
+    const MAX_PAGES = 400;
+    for (let page = 1; page <= MAX_PAGES; page++) {
       let res: { data: KTimesheet[]; headers: Headers };
       try {
         res = await this.get<KTimesheet[]>('timesheets', { page, size: pageSize, order: 'ASC', orderBy: 'begin' });
@@ -229,7 +237,12 @@ const color = (v: string | null | undefined) => (v && /^#[0-9a-f]{3,8}$/i.test(v
 export function startKimaiImport(
   userId: string,
   auth: KimaiAuth,
-  opts: { log: FastifyBaseLogger; notify: (scope: 'import' | 'entries' | 'masterdata') => void },
+  opts: {
+    log: FastifyBaseLogger;
+    notify: (scope: 'import' | 'entries' | 'masterdata') => void;
+    /** Darf Stammdaten (Kunden/Projekte/Tätigkeiten) anlegen/ändern? Sonst nur eigene Zeiteinträge zu vorhandenen Stammdaten */
+    masterData: boolean;
+  },
 ): TtImportStatus {
   const cur = running.get(userId);
   if (cur?.state === 'running') throw new AppError(409, 'tt_import_running', 'Es läuft bereits ein Import');
@@ -255,7 +268,7 @@ export function startKimaiImport(
 
   void (async () => {
     try {
-      await runImport(userId, auth, status, progress, opts.notify);
+      await runImport(userId, auth, status, progress, opts.notify, opts.masterData);
       status.state = 'done';
       status.phase = 'done';
     } catch (err) {
@@ -281,6 +294,7 @@ async function runImport(
   status: TtImportStatus,
   progress: (force?: boolean) => void,
   notify: (scope: 'masterdata') => void,
+  masterData: boolean,
 ) {
   const db = getDb();
   const client = new KimaiClient(auth);
@@ -300,6 +314,12 @@ async function runImport(
     for (const c of customers) {
       const vals = [c.name?.trim() || `Kunde ${c.id}`, clean(c.number), clean(c.comment), color(c.color), (c.currency || 'EUR').toUpperCase(), c.visible === false ? 0 : 1];
       let id = findId('tt_customers', c.id);
+      if (!masterData) {
+        // Ohne Stammdaten-Recht nur bereits vorhandene (zuvor importierte) Kunden zuordnen
+        if (id) customerMap.set(c.id, id);
+        status.done++;
+        continue;
+      }
       if (id) {
         db.prepare(`UPDATE tt_customers SET name=?, number=?, comment=?, color=?, currency=?, visible=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).run(...vals, id);
       } else {
@@ -327,6 +347,10 @@ async function runImport(
       if (!customerId) continue;
       const vals = [customerId, p.name?.trim() || `Projekt ${p.id}`, clean(p.number), clean(p.orderNumber), clean(p.comment), color(p.color), p.billable === false ? 0 : 1, p.visible === false ? 0 : 1];
       let id = findId('tt_projects', p.id);
+      if (!masterData) {
+        if (id) projectMap.set(p.id, id);
+        continue;
+      }
       if (id) {
         db.prepare(
           `UPDATE tt_projects SET customer_id=?, name=?, number=?, order_number=?, comment=?, color=?, billable=?, visible=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`,
@@ -360,6 +384,10 @@ async function runImport(
       if (pid != null && !projectId) continue;
       const vals = [projectId, a.name?.trim() || `Tätigkeit ${a.id}`, clean(a.comment), color(a.color), a.billable === false ? 0 : 1, a.visible === false ? 0 : 1];
       let id = findId('tt_activities', a.id);
+      if (!masterData) {
+        if (id) activityMap.set(a.id, id);
+        continue;
+      }
       if (id) {
         db.prepare(`UPDATE tt_activities SET project_id=?, name=?, comment=?, color=?, billable=?, visible=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?`).run(...vals, id);
       } else {

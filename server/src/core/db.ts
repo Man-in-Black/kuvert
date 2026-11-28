@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { config } from '../config.js';
@@ -7,8 +8,9 @@ export type DB = Database.Database;
 /**
  * Schema-Migrationen. Neue Migrationen IMMER hinten anhängen, nie bestehende ändern.
  * Module können eigene Migrationen über `registerMigration` hinzufügen (siehe unten).
+ * `run` (optional, nur Kern) läuft nach dem SQL in derselben Transaktion – für Datenumbauten in JS.
  */
-const coreMigrations: { id: string; sql: string }[] = [
+const coreMigrations: { id: string; sql: string; run?: (d: DB) => void }[] = [
   {
     id: 'core-001-init',
     sql: `
@@ -184,7 +186,48 @@ const coreMigrations: { id: string; sql: string }[] = [
       CREATE INDEX user_group_members_user ON user_group_members(user_id);
     `,
   },
+  {
+    id: 'core-005-auth-hardening',
+    sql: `
+      -- 1 = E-Mail-Adresse selbst gewählt (Registrierung, Profil) und damit unbestätigt → keine SSO-Verknüpfung per E-Mail
+      ALTER TABLE users ADD COLUMN email_self_set INTEGER NOT NULL DEFAULT 0;
+      -- Fehlgeschlagene Anmeldungen (Passwort + 2FA) je Konto bzw. unbekannter E-Mail – überlebt Neustarts
+      CREATE TABLE auth_failures (
+        key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0,
+        first_at INTEGER NOT NULL,
+        last_at INTEGER NOT NULL,
+        lockouts INTEGER NOT NULL DEFAULT 0,
+        locked_until INTEGER NOT NULL DEFAULT 0
+      );
+    `,
+    // Sitzungs-IDs nur noch als SHA-256 speichern; das Cookie behält die Roh-ID, bestehende Sitzungen bleiben gültig
+    run: (d) => {
+      const rows = d.prepare('SELECT id FROM sessions').all() as { id: string }[];
+      const upd = d.prepare('UPDATE sessions SET id = ? WHERE id = ?');
+      for (const r of rows) upd.run(sha256Hex(r.id), r.id);
+    },
+  },
+  {
+    id: 'core-006-email-self-set',
+    // Selbst gewählte (unbestätigte) Adressen nachträglich markieren: Gäste und alle Konten, die sich selbst registriert,
+    // per Einladung angemeldet oder ihre Adresse im Profil geändert haben – sonst könnte eine SSO-Identität mit
+    // derselben Adresse diese Konten übernehmen. Die Administration kann einzelne Adressen danach bestätigen.
+    sql: `
+      UPDATE users SET email_self_set = 1 WHERE is_guest = 1;
+      UPDATE users SET email_self_set = 1 WHERE id IN (
+        SELECT actor_id FROM audit_log
+        WHERE actor_id IS NOT NULL
+          AND action IN ('auth.register', 'chat.guest_joined', 'chat.guest_invite_accepted', 'profile.email_changed')
+      );
+    `,
+  },
 ];
+
+/** SHA-256 als Hex (Sitzungs-IDs in der Datenbank) */
+export function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
 
 const moduleMigrations: { id: string; sql: string }[] = [];
 
@@ -208,10 +251,11 @@ export function runMigrations() {
   const d = getDb();
   d.exec(`CREATE TABLE IF NOT EXISTS _migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))`);
   const applied = new Set(d.prepare('SELECT id FROM _migrations').all().map((r: any) => r.id as string));
-  for (const m of [...coreMigrations, ...moduleMigrations]) {
+  for (const m of [...coreMigrations, ...moduleMigrations] as { id: string; sql: string; run?: (d: DB) => void }[]) {
     if (applied.has(m.id)) continue;
     d.transaction(() => {
       d.exec(m.sql);
+      m.run?.(d);
       d.prepare('INSERT INTO _migrations (id) VALUES (?)').run(m.id);
     })();
   }

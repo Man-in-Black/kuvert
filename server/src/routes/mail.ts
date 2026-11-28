@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { FolderRole, MessageSummary, OutgoingMessage, Paged, ThreadResult } from '@kuvert/shared';
 import { BadRequestError } from '../core/errors.js';
@@ -8,11 +8,13 @@ import type { MailMutation } from '../core/events.js';
 import { users } from '../core/users.js';
 import { buildInviteReply, buildInviteReplyMime, emlFilename, findIcs, parseRawMessage } from '../core/mime.js';
 import { uploads } from '../core/uploads.js';
+import { byNet } from '../core/ip.js';
 import { decodeCursor, encodeCursor, parse, sendFile, settleByAccount } from './util.js';
 
 type AccParams = { Params: { accountId: string } };
 
-const addr = z.object({ name: z.string().optional(), address: z.string().min(3) });
+// trim: eine Adresse nur aus Leerzeichen darf nicht als „vorhanden“ durchgehen (→ 400)
+const addr = z.object({ name: z.string().optional(), address: z.string().trim().min(3) });
 const outgoingSchema = z.object({
   identityId: z.string().optional(),
   from: addr,
@@ -44,9 +46,30 @@ const outgoingSchema = z.object({
   sendAt: z.string().nullable().optional(),
   draftId: z.string().optional(),
   draftFolderId: z.string().optional(),
+  // Nur Client-Information (verschlüsselte Herkunft) – wird beim geplanten Versand unverändert mitgespeichert
+  encryptedSource: z.boolean().optional(),
 });
 
 const idsSchema = z.object({ folderId: z.string(), ids: z.array(z.string()).min(1) });
+
+/** Query von GET …/attachment (IDs der Anbieter: IMAP-Pfade/UIDs, Graph-/Gmail-IDs, „smime:…“) */
+const attachmentQuery = z.object({
+  folderId: z.string().min(1).max(2048),
+  id: z.string().min(1).max(2048),
+  attachmentId: z.string().min(1).max(4096),
+  inline: z.string().max(8).optional(),
+});
+
+/** Query von GET …/raw */
+const rawQuery = z.object({ folderId: z.string().min(1).max(2048), id: z.string().min(1).max(2048) });
+
+/**
+ * Senden: höchstens 60 Aufträge je Minute und Benutzer (zusätzlich zu den Grenzen offener Aufträge im MailService).
+ * Je Benutzer statt je Netz – die Authentifizierung (globaler onRequest-Hook) läuft vor dem Rate-Limit-Hook der Route.
+ */
+const sendRateLimit = {
+  rateLimit: { max: 60, timeWindow: '1 minute', keyGenerator: (req: FastifyRequest) => (req.user?.id ? `send:${req.user.id}` : byNet(req)) },
+};
 
 interface UnifiedState {
   [accountId: string]: { c?: string; s: number; d?: boolean };
@@ -280,32 +303,30 @@ export async function mailRoutes(app: FastifyInstance, ctx: ModuleContext) {
     return ctx.hooks.runMessageView({ userId: req.user.id, accountId: req.params.accountId, folderId, mail: m }, msg);
   });
 
-  app.get<AccParams & { Querystring: { folderId: string; id: string; attachmentId: string; inline?: string } }>(
-    '/api/mail/accounts/:accountId/attachment',
-    async (req, reply) => {
-      const { folderId, id, attachmentId } = req.query;
-      const m = mail(req.user.id, req.params.accountId);
-      // Module (z. B. S/MIME) können eigene Anhang-IDs auflösen (entschlüsselte Inhalte)
-      let file = undefined as Awaited<ReturnType<MailProvider['getAttachment']>> | undefined;
-      for (const resolver of ctx.hooks.attachmentResolvers) {
-        file = await resolver({ userId: req.user.id, accountId: req.params.accountId, folderId, mail: m }, id, attachmentId);
-        if (file) break;
-      }
-      file ??= await m.getAttachment(folderId, id, attachmentId);
-      return sendFile(reply, file, req.query.inline === '1');
-    },
-  );
+  app.get<AccParams>('/api/mail/accounts/:accountId/attachment', async (req, reply) => {
+    // Fehlende/überlange Parameter → 400 statt Fehler im Provider (500)
+    const { folderId, id, attachmentId, inline } = parse(attachmentQuery, req.query);
+    // Module (z. B. S/MIME) können eigene Anhang-IDs auflösen (entschlüsselte Inhalte)
+    const file = await ctx.mail.getAttachment(req.user.id, req.params.accountId, folderId, id, attachmentId);
+    return sendFile(reply, file, inline === '1');
+  });
 
-  app.get<AccParams & { Querystring: { folderId: string; id: string } }>('/api/mail/accounts/:accountId/raw', async (req, reply) => {
-    const raw = await mail(req.user.id, req.params.accountId).getRawMessage(req.query.folderId, req.query.id);
+  app.get<AccParams>('/api/mail/accounts/:accountId/raw', async (req, reply) => {
+    // Fehlende/überlange Parameter → 400 statt Fehler im Provider (500)
+    const { folderId, id } = parse(rawQuery, req.query);
+    const raw = await mail(req.user.id, req.params.accountId).getRawMessage(folderId, id);
     return sendFile(reply, { filename: await emlFilename(raw), contentType: 'message/rfc822', data: raw });
   });
 
-  /** Anhang einer Mail als Upload übernehmen (z. B. für Weiterleitungen) */
+  /**
+   * Anhang einer Mail als Upload übernehmen (z. B. für Weiterleitungen; auch „smime:…“ entschlüsselter Nachrichten).
+   * Entschlüsselte Anhänge werden als „sensitiv“ abgelegt: verschlüsselt auf dem Datenträger, nach 2 h bzw. nach dem
+   * Versand gelöscht (core/uploads.ts) – sonst lägen sie bis zu 2 Tage im Klartext im Upload-Ordner.
+   */
   app.post<AccParams>('/api/mail/accounts/:accountId/attachment-to-upload', async (req) => {
-    const body = parse(z.object({ folderId: z.string(), id: z.string(), attachmentId: z.string() }), req.body);
-    const file = await mail(req.user.id, req.params.accountId).getAttachment(body.folderId, body.id, body.attachmentId);
-    return uploads.save(req.user.id, file.filename, file.contentType, file.data);
+    const body = parse(z.object({ folderId: z.string().max(2048), id: z.string().max(2048), attachmentId: z.string().max(4096) }), req.body);
+    const file = await ctx.mail.getAttachment(req.user.id, req.params.accountId, body.folderId, body.id, body.attachmentId);
+    return uploads.save(req.user.id, file.filename, file.contentType, file.data, { sensitive: body.attachmentId.startsWith('smime:') });
   });
 
   /* ───────────── Aktionen ───────────── */
@@ -392,7 +413,7 @@ export async function mailRoutes(app: FastifyInstance, ctx: ModuleContext) {
 
   app.get<AccParams>('/api/mail/accounts/:accountId/identities', async (req) => mail(req.user.id, req.params.accountId).listIdentities());
 
-  app.post<AccParams>('/api/mail/accounts/:accountId/send', async (req) => {
+  app.post<AccParams>('/api/mail/accounts/:accountId/send', { config: sendRateLimit }, async (req) => {
     const body = parse(z.object({ message: outgoingSchema, undo: z.boolean().optional() }), req.body);
     const settings = users.getSettings(req.user.id);
     const undo = body.undo === false ? 0 : settings.undoSendSeconds;
@@ -408,7 +429,14 @@ export async function mailRoutes(app: FastifyInstance, ctx: ModuleContext) {
     if (!m.saveDraft) throw new BadRequestError('Entwürfe werden für dieses Konto nicht unterstützt');
     const identities = await m.listIdentities().catch(() => []);
     const msg = body.message as OutgoingMessage;
-    const resolved = await ctx.mail.resolve(req.user.id, { ...msg, to: msg.to?.length ? msg.to : [{ address: 'entwurf@invalid' }] }, identities);
+    // Entwürfe liegen unverschlüsselt im Postfach – eine zum Verschlüsseln bestimmte Nachricht nie so ablegen
+    // (der Composer speichert sie ohnehin nicht; hier zur Sicherheit, fail-closed)
+    if (msg.smime?.encrypt || msg.encryptedSource)
+      throw new BadRequestError('Verschlüsselte Nachrichten werden nicht als Entwurf gespeichert (sie lägen unverschlüsselt im Postfach)');
+    // Absender wie beim Senden prüfen: Entwürfe landen im Postfach (IMAP/Graph/Gmail) mit dieser From-Adresse
+    const resolved = await ctx.mail.resolve(req.user.id, { ...msg, to: msg.to?.length ? msg.to : [{ address: 'entwurf@invalid' }] }, identities, {
+      strictFrom: true,
+    });
     if (!msg.to?.length) resolved.to = [];
     return m.saveDraft(resolved, body.existing);
   });
@@ -419,6 +447,12 @@ export async function mailRoutes(app: FastifyInstance, ctx: ModuleContext) {
 
   app.post<{ Params: { id: string } }>('/api/mail/scheduled/:id/retry', async (req) => {
     ctx.mail.retry(req.user.id, req.params.id);
+    return { ok: true };
+  });
+
+  /** Fehlgeschlagenen Auftrag verwerfen (löscht den gespeicherten Inhalt und gibt die Anhänge frei) */
+  app.delete<{ Params: { id: string } }>('/api/mail/scheduled/:id', async (req) => {
+    ctx.mail.discard(req.user.id, req.params.id);
     return { ok: true };
   });
 

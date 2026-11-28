@@ -86,7 +86,7 @@ export function CallHost() {
     }
 
     if (!e.ring) return;
-    const url = `/chat/${id}`;
+    const url = `/chat/${encodeURIComponent(id)}`;
 
     if (e.ring.missed) {
       const title = `Verpasster Anruf von ${e.ring.caller}`;
@@ -143,7 +143,7 @@ export function CallHost() {
     }
     if (callState.get()?.callId === e.callId) return;
     const title = `📞 ${e.caller} holt dich in einen Anruf`;
-    const url = `/?meetInvite=${e.callId}`;
+    const url = `/?meetInvite=${encodeURIComponent(e.callId)}`;
     if (alert(title, e.title, toastId, url)) {
       toast(title, {
         id: toastId,
@@ -195,7 +195,12 @@ export function CallHost() {
     const params = new URLSearchParams(location.search);
     if (params.get('call') !== 'join') return;
     const m = location.pathname.match(/\/chat\/([^/?#]+)/);
-    const id = m ? decodeURIComponent(m[1]!) : null;
+    let id: string | null = null;
+    try {
+      id = m ? decodeURIComponent(m[1]!) : null;
+    } catch {
+      /* kaputte %-Kodierung in der Adresse: ignorieren */
+    }
     params.delete('call');
     navigate({ pathname: location.pathname, search: params.toString() ? `?${params}` : '' }, { replace: true });
     if (!id || handled.current === id || isExternal(id)) return;

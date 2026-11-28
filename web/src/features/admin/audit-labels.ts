@@ -6,6 +6,7 @@ const LABELS: Record<string, string> = {
   'auth.sso_failed': 'SSO-Anmeldung fehlgeschlagen',
   'auth.sso_user_created': 'Benutzer per SSO angelegt',
   'auth.sso_linked': 'Konto mit SSO verknüpft',
+  'auth.sso_email_released': 'Unbestätigte E-Mail-Adresse an SSO-Inhaber übergeben',
   'admin.sso_unlinked': 'SSO-Verknüpfung gelöst',
   'auth.2fa_failed': '2FA-Code falsch',
   'auth.2fa_enabled': '2FA aktiviert',
@@ -35,6 +36,18 @@ const LABELS: Record<string, string> = {
   'api.token_created': 'API-Token erstellt',
   'api.token_deleted': 'API-Token widerrufen',
   'api.webhook_created': 'Webhook angelegt',
+  'api.webhook_updated': 'Webhook geändert',
+  'api.webhook_deleted': 'Webhook gelöscht',
+  'auth.locked': 'Konto vorübergehend gesperrt (Fehlversuche)',
+  'auth.reauth_locked': 'Passwortprüfung vorübergehend gesperrt (Fehlversuche)',
+  'admin.login_unlocked': 'Anmeldesperre aufgehoben',
+  'admin.email_confirmed': 'E-Mail-Adresse bestätigt (SSO-Verknüpfung erlaubt)',
+  'account.credentials_changed': 'Zugangsdaten geändert',
+  'mailarchiver.credentials_changed': 'Mail-Archiv-Zugang geändert',
+  'paperless.credentials_changed': 'Paperless-Zugang geändert',
+  'mailcow.link_removed': 'mailcow-Verknüpfung entfernt',
+  'mailcow.mailbox_password_changed': 'Postfach-Passwort geändert',
+  'timetrack.kimai_import': 'Kimai-Import',
   'account.added': 'Konto hinzugefügt',
   'account.connected': 'Konto verbunden',
   'account.admin_consent': 'Administratorzustimmung erteilt',
@@ -47,6 +60,7 @@ const LABELS: Record<string, string> = {
   'threecx.auto_assigned': '3CX-Nebenstellen automatisch zugeordnet',
   'meet.config_updated': 'Anruf-Anbindung (LiveKit) geändert',
   'meet.meeting_created': 'Meeting-Link angelegt',
+  'meet.meeting_deleted': 'Meeting-Link gelöscht',
 };
 
 export function auditLabel(action: string): string {
@@ -56,7 +70,7 @@ export function auditLabel(action: string): string {
 export type AuditTone = 'neutral' | 'success' | 'warning' | 'danger' | 'primary' | 'info';
 
 export function auditTone(action: string): AuditTone {
-  if (/failed|deleted|removed|disabled|revoked|reset/.test(action)) return action.includes('failed') ? 'danger' : 'warning';
+  if (/failed|locked|deleted|removed|disabled|revoked|reset/.test(action)) return /failed|locked/.test(action) ? 'danger' : 'warning';
   if (/created|enabled|added|connected|setup|register/.test(action)) return 'success';
   if (action.startsWith('admin.')) return 'primary';
   if (action.startsWith('api.')) return 'info';

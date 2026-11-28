@@ -116,8 +116,20 @@ function folderOf(labelIds: string[] | undefined): string {
   return ALL;
 }
 
+/** Nachrichten ab dieser Größe werden nicht zwischengespeichert */
+const CACHE_MAX_MESSAGE = 25 * 1024 * 1024;
+/** Gemeinsamer Rohdaten-Cache aller Gmail-Konten (Schlüssel: Konto + Nachricht), nach Bytes begrenzt */
+const sharedRawCache = new ByteLru<Buffer>(64 * 1024 * 1024, 100);
+
 export class GmailProvider implements MailProvider {
-  private rawCache = new ByteLru<Buffer>(60 * 1024 * 1024, 30);
+  private rawCache = {
+    key: (id: string) => `${this.g.ctx.account.id}\u0000${id}`,
+    get: (id: string) => sharedRawCache.get(this.rawCache.key(id)),
+    set: (id: string, buf: Buffer) => {
+      if (buf.length <= CACHE_MAX_MESSAGE) sharedRawCache.set(this.rawCache.key(id), buf);
+    },
+    delete: (id: string) => sharedRawCache.delete(this.rawCache.key(id)),
+  };
 
   constructor(private g: GoogleClient) {}
 
@@ -564,11 +576,14 @@ export class GmailProvider implements MailProvider {
   }
 }
 
+/** Zeichen zu einer Codepoint-Nummer; ungültige (z. B. &#99999999;) ergeben undefined statt RangeError */
+const codePoint = (n: number) => (Number.isInteger(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : undefined);
+
 /** Gmail-Snippets enthalten HTML-Entities */
 function decodeHtmlEntities(s: string): string {
   return s
-    .replace(/&#(\d+);/g, (_m, n: string) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_m, n: string) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (m, n: string) => codePoint(Number(n)) ?? m)
+    .replace(/&#x([0-9a-f]+);/gi, (m, n: string) => codePoint(parseInt(n, 16)) ?? m)
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&lt;/g, '<')

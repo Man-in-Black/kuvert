@@ -16,6 +16,7 @@ import { HIGHLIGHT_END, HIGHLIGHT_START } from '@kuvert/shared';
 import { config } from '../../config.js';
 import { runInBackground } from '../../core/background.js';
 import { kv } from '../../core/db.js';
+import { fetchOwner } from '../../core/safe-fetch.js';
 import type { MailMutation } from '../../core/events.js';
 import { htmlToText, looksLikeSmime } from '../../core/mime.js';
 import type { AccountRecord, ModuleContext } from '../../core/module.js';
@@ -276,8 +277,9 @@ export class SearchIndexer {
       .sort((a, b) => last(a) - last(b));
     for (const acc of due) {
       if (this.running.size >= MAX_PARALLEL_ACCOUNTS) break;
-      // Nachrangig gegenüber der Oberfläche (z. B. Gmail-Quota-Drosselung)
-      void runInBackground(() => this.runAccount(acc));
+      // Nachrangig gegenüber der Oberfläche (z. B. Gmail-Quota-Drosselung, eigene kleinere Quote der Download-Plätze
+      // in safeFetch); Auslöser = Kontoinhaber, damit ein Konto nicht alle Hintergrundplätze belegt
+      void fetchOwner.run(acc.userId, () => runInBackground(() => this.runAccount(acc)));
     }
   }
 

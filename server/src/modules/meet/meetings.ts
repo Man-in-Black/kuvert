@@ -115,6 +115,11 @@ export const meetings = {
     ).map(toMeeting);
   },
 
+  /** Anzahl nicht abgelaufener Meetings eines Benutzers (Obergrenze beim Anlegen) */
+  countForOwner(ownerId: string): number {
+    return (db().prepare(`SELECT COUNT(*) AS n FROM meet_meetings WHERE owner_id = ? AND ${ALIVE}`).get(ownerId) as { n: number }).n;
+  },
+
   rename(id: string, title: string) {
     db().prepare('UPDATE meet_meetings SET title = ? WHERE id = ?').run(title, id);
   },

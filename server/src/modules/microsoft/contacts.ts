@@ -6,7 +6,8 @@ import type { AddressBook, AddressSuggestion, Contact, ContactInput, Paged } fro
 import type { AccountContext } from '../../core/module.js';
 import { contactMatches, mergeSuggestions, suggestFromContacts, within } from '../../core/contact-search.js';
 import type { ContactsProvider } from '../../core/providers.js';
-import { enc, qs, type GraphClient } from './graph.js';
+import { BadRequestError } from '../../core/errors.js';
+import { enc, isGraphUrl, qs, type GraphClient } from './graph.js';
 
 interface GPhysicalAddress {
   street?: string | null;
@@ -179,6 +180,8 @@ export class GraphContactsProvider implements ContactsProvider {
       const items = all.filter((c) => contactMatches(c, opts.search!)).slice(0, limit);
       return { items, nextCursor: null };
     }
+    // Cursor = @odata.nextLink aus der vorherigen Seite → nur Graph-Adressen (das Token wird mitgesendet)
+    if (opts.cursor !== undefined && !isGraphUrl(opts.cursor)) throw new BadRequestError('Ungültiger Cursor');
     const url = opts.cursor ?? `${this.base(addressBookId)}${qs({ $top: limit, $select: CONTACT_SELECT, $orderby: 'displayName' })}`;
     const page = await this.graph.page<GContact>(url);
     return { items: page.items.map((c) => this.toContact(c, addressBookId)), nextCursor: page.next ?? null };

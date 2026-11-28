@@ -12,6 +12,9 @@ const PALETTE = ['#2563eb', '#16a34a', '#dc2626', '#9333ea', '#ea580c', '#0891b2
 
 const DEFAULT_SETTINGS: AccountSettings = { includeInUnifiedInbox: true, notify: true };
 
+/** Höchstgröße der Konto-Einstellungen (JSON nach dem Zusammenführen) – PATCH /api/accounts/:id nimmt beliebige Schlüssel an */
+export const ACCOUNT_SETTINGS_MAX_BYTES = 64 * 1024;
+
 interface AccountRow {
   id: string;
   user_id: string;
@@ -69,8 +72,19 @@ export class AccountService {
     return rows.map(rowToRecord);
   }
 
-  listAllEnabled(): AccountRecord[] {
-    const rows = getDb().prepare('SELECT * FROM accounts WHERE enabled = 1').all() as AccountRow[];
+  /**
+   * Alle aktiven Konten – für Hintergrunddienste (Polling, IMAP IDLE, Erinnerungen, Suchindex). Konten gesperrter
+   * Benutzer und von Gästen bleiben außen vor (deren Zugang ist entzogen bzw. Gäste dürfen keine Konten nutzen – z. B.
+   * nach dem Herabstufen zum Gast); includeDisabledUsers nur zum Aufräumen von Verbindungen.
+   */
+  listAllEnabled(opts: { includeDisabledUsers?: boolean } = {}): AccountRecord[] {
+    const rows = getDb()
+      .prepare(
+        opts.includeDisabledUsers
+          ? 'SELECT * FROM accounts WHERE enabled = 1'
+          : 'SELECT a.* FROM accounts a JOIN users u ON u.id = a.user_id WHERE a.enabled = 1 AND u.disabled = 0 AND u.is_guest = 0',
+      )
+      .all() as AccountRow[];
     return rows.map(rowToRecord);
   }
 
@@ -171,6 +185,9 @@ export class AccountService {
       ...patch,
       settings: { ...acc.settings, ...(patch.settings ?? {}) },
     } as AccountRecord;
+    if (patch.settings && Buffer.byteLength(JSON.stringify(next.settings)) > ACCOUNT_SETTINGS_MAX_BYTES) {
+      throw new AppError(413, 'settings_too_large', `Konto-Einstellungen zu groß (höchstens ${ACCOUNT_SETTINGS_MAX_BYTES / 1024} KB)`);
+    }
     getDb()
       .prepare(
         `UPDATE accounts SET name = ?, email = ?, color = ?, enabled = ?, config_json = ?, settings_json = ?, secrets_enc = ?,

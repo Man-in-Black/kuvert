@@ -1,6 +1,6 @@
 /**
  * Eigenes Browserfenster zum Lesen einer Nachricht oder Unterhaltung
- * (/window/mail?m=<ref>[&c=<id>][&role=<ordnerrolle>]), geöffnet per Doppelklick
+ * (/window/mail?m=<ref>[&c=<id>]), geöffnet per Doppelklick
  * in der Liste oder über „In neuem Fenster öffnen“.
  *
  * Verschieben, Archivieren und Löschen schließen das Fenster, sobald der Server
@@ -14,7 +14,7 @@ import { toast } from 'sonner';
 import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import type { AccountInfo, FolderRole, MessageDetail, MessageSummary } from '@kuvert/shared';
 import { errorMessage, whenWritesIdle } from '@/lib/api';
-import { useAccountMap } from '@/lib/queries';
+import { useAccounts } from '@/lib/queries';
 import { Button, EmptyState, Spinner } from '@/components/ui';
 import { fetchMessage, fetchThread, mailKeys, toRef, type ListPage, type MessageRef } from './api';
 import { decodeMessageRef } from './links';
@@ -32,12 +32,14 @@ type WindowList = InfiniteData<ListPage, string | undefined>;
 export function MessageWindowPage() {
   const [params] = useSearchParams();
   const raw = params.get('m');
-  const msgRef = useMemo(() => decodeMessageRef(raw), [raw]);
   const convId = params.get('c');
-  const accountMap = useAccountMap();
+  const { data: accounts, isLoading: accountsLoading } = useAccounts();
+  const accountMap = useMemo(() => new Map((accounts ?? []).map((a) => [a.id, a])), [accounts]);
+  // Nur Referenzen auf eigene Konten annehmen (der Link kann von außen stammen; die Konto-ID landet in API-Pfaden)
+  const msgRef = useMemo(() => decodeMessageRef(raw, accountMap), [raw, accountMap]);
   const { data: folderData } = useFolders(msgRef?.accountId);
-  const folderRole: FolderRole | undefined =
-    folderData?.folders.find((f) => f.id === msgRef?.folderId)?.role ?? ((params.get('role') as FolderRole | null) || undefined);
+  // Rolle nur aus der Ordnerliste des Kontos – nie aus dem Link (?role=…), den jeder setzen kann
+  const folderRole: FolderRole | undefined = folderData?.folders.find((f) => f.id === msgRef?.folderId)?.role;
   const account = msgRef ? accountMap.get(msgRef.accountId) : undefined;
 
   // ── Schließen erst, wenn Verschieben/Löschen beim Server angekommen ist ──
@@ -72,7 +74,11 @@ export function MessageWindowPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface">
-      {!msgRef ? (
+      {!msgRef && accountsLoading ? (
+        <div className="flex flex-1 items-center justify-center">
+          <Spinner />
+        </div>
+      ) : !msgRef ? (
         <Notice icon={<AlertTriangle />} title="Nachricht nicht gefunden">
           Der Link zu dieser Nachricht ist unvollständig.
         </Notice>
@@ -190,8 +196,9 @@ async function loadConversation(ref: MessageRef): Promise<MessageSummary[]> {
   try {
     const q = threadQueryOf(single(detail));
     if (!q.threadId && !q.messageIds?.length) return [detail];
-    const res = await fetchThread(ref.accountId, q);
-    return mergeThread([detail], res.items.filter((m) => m.folderId === ref.folderId));
+    // Konto/Ordner der tatsächlich geladenen Nachricht (vom Server bestätigt), nicht die aus dem Link
+    const res = await fetchThread(detail.accountId, q);
+    return mergeThread([detail], res.items.filter((m) => m.folderId === detail.folderId));
   } catch {
     return [detail];
   }

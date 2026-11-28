@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ChatAttachment, ChatConversation, ChatInvite, ChatMember, ChatMessage, ChatReaction, ChatSystemEvent, ChatUser } from '@kuvert/shared';
+import type { ChatAttachment, ChatCall, ChatConversation, ChatInvite, ChatMember, ChatMessage, ChatReaction, ChatSystemEvent, ChatUser } from '@kuvert/shared';
 import { mentionHandle } from '@kuvert/shared';
 import { config } from '../../config.js';
 import { randomId, uuid } from '../../core/crypto.js';
@@ -180,15 +180,17 @@ function hydrate(rows: MsgRow[]): ChatMessage[] {
   if (replyIds.length) {
     for (const r of db()
       .prepare(
-        `SELECT m.id, m.user_id, m.body, m.deleted_at,
+        `SELECT m.id, m.user_id, m.kind, m.body, m.deleted_at,
            EXISTS(SELECT 1 FROM chat_files f WHERE f.message_id = m.id) AS has_files
          FROM chat_messages m WHERE m.id IN (${placeholders(replyIds.length)})`,
       )
-      .all(...replyIds) as { id: string; user_id: string | null; body: string; deleted_at: string | null; has_files: number }[]) {
+      .all(...replyIds) as { id: string; user_id: string | null; kind: string; body: string; deleted_at: string | null; has_files: number }[]) {
       replies.set(r.id, {
         id: r.id,
         senderId: r.user_id,
-        body: r.deleted_at ? '' : r.body.slice(0, 280),
+        // Systemnachrichten (z. B. Anruf-Karte mit Teilnehmenden) nicht als Auszug weiterreichen – sie werden
+        // für Gastkonten gefiltert ausgeliefert (messagesFor), ein Zitat ginge daran vorbei
+        body: r.deleted_at || r.kind === 'system' ? '' : r.body.slice(0, 280),
         deleted: !!r.deleted_at,
         hasAttachments: !r.deleted_at && !!r.has_files,
       });
@@ -294,6 +296,15 @@ export const chatStore = {
     return db().prepare('SELECT * FROM chat_members WHERE conversation_id = ? AND user_id = ?').get(conversationId, userId) as MemberRow | undefined;
   },
 
+  /**
+   * Gruppen verwalten (anlegen, umbenennen, Beschreibung, Mitglieder hinzufügen/entfernen, Rollen) nur ohne Gastkonto –
+   * Gäste (per Einladung, auch zum Gast herabgestufte Konten) schreiben nur mit und können eine Gruppe verlassen
+   */
+  requireNotGuest(userId: string, message = 'Gäste können Gruppen nicht verwalten') {
+    const u = db().prepare('SELECT is_guest FROM users WHERE id = ?').get(userId) as { is_guest: number } | undefined;
+    if (!u || u.is_guest) throw new AppError(403, 'guest_forbidden', message);
+  },
+
   /** Wirft 404, wenn der Benutzer kein Mitglied ist (Existenz wird nicht verraten) */
   requireMember(conversationId: string, userId: string): MemberRow {
     const m = this.member(conversationId, userId);
@@ -354,8 +365,13 @@ export const chatStore = {
       const msgRows = db()
         .prepare(`SELECT * FROM chat_messages WHERE seq IN (${placeholders(lastSeqs.length)})`)
         .all(...lastSeqs) as MsgRow[];
-      for (const m of hydrate(msgRows)) last.set(m.conversationId, m);
+      for (const m of this.messagesFor(hydrate(msgRows), userId)) last.set(m.conversationId, m);
     }
+
+    const callView = (conversationId: string): ChatCall | null => {
+      const call = kuvertCalls.get(conversationId);
+      return call ? this.callFor(call, userId) : null;
+    };
 
     return visible.map((r) => ({
       id: r.id,
@@ -370,8 +386,49 @@ export const chatStore = {
       muted: !!r.muted,
       pinned: !!r.pinned,
       myRole: r.role,
-      call: kuvertCalls.get(r.id) ?? null,
+      call: callView(r.id),
     }));
+  },
+
+  /**
+   * Laufender Anruf für eine Person: Gastkonten sehen nur Teilnehmende, die sie auch im Chat sehen (wie beim
+   * Online-Status) – im Anruf können Eingeladene sein, die nicht zur Unterhaltung gehören.
+   */
+  callFor(call: ChatCall, viewerId: string): ChatCall {
+    const me = db().prepare('SELECT is_guest FROM users WHERE id = ?').get(viewerId) as { is_guest: number } | undefined;
+    if (me && !me.is_guest) return call;
+    const visible = this.visibleUserIds(viewerId);
+    return { ...call, participantIds: call.participantIds.filter((id) => visible.has(id)) };
+  },
+
+  /**
+   * Nachrichten für eine Person: Gastkonten sehen auf Anruf-Karten (Systemnachricht „call“) nur Teilnehmende,
+   * die sie auch im Chat sehen – im Anruf können Eingeladene gewesen sein, die nicht zur Unterhaltung gehören.
+   * Alle anderen Nachrichten (und alle für interne Benutzer) bleiben unverändert.
+   */
+  messagesFor(items: ChatMessage[], viewerId: string): ChatMessage[] {
+    if (!items.some((m) => m.kind === 'system' && m.body.includes('"call"'))) return items;
+    const me = db().prepare('SELECT is_guest FROM users WHERE id = ?').get(viewerId) as { is_guest: number } | undefined;
+    if (me && !me.is_guest) return items;
+    let visible: Set<string> | null = null;
+    return items.map((m) => {
+      if (m.kind !== 'system' || m.deleted) return m;
+      let event: ChatSystemEvent;
+      try {
+        event = JSON.parse(m.body) as ChatSystemEvent;
+      } catch {
+        return m;
+      }
+      if (event?.action !== 'call' || !event.call || !Array.isArray(event.call.participantIds)) return m;
+      visible ??= this.visibleUserIds(viewerId);
+      const call = { ...event.call, participantIds: event.call.participantIds.filter((id) => visible!.has(id)) };
+      return { ...m, body: JSON.stringify({ ...event, call }) };
+    });
+  },
+
+  /** Eine Nachricht für eine Person (siehe messagesFor) */
+  messageFor(m: ChatMessage, viewerId: string): ChatMessage {
+    return this.messagesFor([m], viewerId)[0]!;
   },
 
   get(conversationId: string, userId: string): ChatConversation {
@@ -405,6 +462,7 @@ export const chatStore = {
   },
 
   createGroup(userId: string, input: { name: string; description?: string | null; memberIds: string[] }): string {
+    this.requireNotGuest(userId, 'Gäste können keine Gruppen anlegen');
     const name = input.name.trim();
     if (!name) throw new BadRequestError('Bitte einen Gruppennamen angeben');
     const others = this.activeUserIds([...new Set(input.memberIds)].filter((id) => id !== userId), userId);
@@ -426,6 +484,7 @@ export const chatStore = {
     this.requireMember(conversationId, userId);
     const c = this.conversationRow(conversationId);
     if (c.kind !== 'group') throw new BadRequestError('Direktnachrichten haben keinen Namen');
+    this.requireNotGuest(userId, 'Gäste können Name und Beschreibung der Gruppe nicht ändern');
     let sys: ChatMessage | null = null;
     db().transaction(() => {
       if (patch.name !== undefined) {
@@ -454,6 +513,7 @@ export const chatStore = {
     this.requireMember(conversationId, actorId);
     const c = this.conversationRow(conversationId);
     if (c.kind !== 'group') throw new BadRequestError('Mitglieder lassen sich nur zu Gruppen hinzufügen');
+    this.requireNotGuest(actorId, 'Gäste können keine Mitglieder hinzufügen');
     const current = new Set(this.memberIds(conversationId));
     const added = this.activeUserIds([...new Set(userIds)].filter((id) => !current.has(id)), actorId);
     if (!added.length) return { added, message: null };
@@ -478,6 +538,8 @@ export const chatStore = {
     if (c.kind !== 'group') throw new BadRequestError('Direktnachrichten können nicht verlassen werden');
     const leaving = actorId === targetId;
     if (!leaving && actor.role !== 'owner') throw new AppError(403, 'forbidden', 'Nur Gruppen-Admins können Mitglieder entfernen');
+    // Auch als Gruppen-Admin (z. B. vor der Herabstufung zum Gast) – verlassen dürfen Gäste
+    if (!leaving) this.requireNotGuest(actorId, 'Gäste können keine Mitglieder entfernen');
     if (!this.member(conversationId, targetId)) throw new NotFoundError('Mitglied');
 
     let deleted = false;
@@ -490,9 +552,15 @@ export const chatStore = {
         deleted = true;
         return;
       }
-      // Ohne Admin bleibt keine Gruppe zurück: dienstältestes Mitglied übernimmt
+      // Ohne Admin bleibt keine Gruppe zurück: dienstältestes Mitglied ohne Gastkonto übernimmt (nur Gäste übrig → ältester Gast)
       if (!rest.some((m) => m.role === 'owner')) {
-        db().prepare(`UPDATE chat_members SET role = 'owner' WHERE conversation_id = ? AND user_id = ?`).run(conversationId, rest[0]!.user_id);
+        const guests = new Set(
+          (db()
+            .prepare(`SELECT id FROM users WHERE is_guest = 1 AND id IN (${placeholders(rest.length)})`)
+            .all(...rest.map((m) => m.user_id)) as { id: string }[]).map((r) => r.id),
+        );
+        const heir = rest.find((m) => !guests.has(m.user_id)) ?? rest[0]!;
+        db().prepare(`UPDATE chat_members SET role = 'owner' WHERE conversation_id = ? AND user_id = ?`).run(conversationId, heir.user_id);
       }
       message = this.addSystemMessage(conversationId, leaving ? { action: 'left', actorId } : { action: 'removed', actorId, userIds: [targetId] });
     })();
@@ -502,6 +570,7 @@ export const chatStore = {
   setRole(conversationId: string, actorId: string, targetId: string, role: 'owner' | 'member') {
     const actor = this.requireMember(conversationId, actorId);
     if (actor.role !== 'owner') throw new AppError(403, 'forbidden', 'Nur Gruppen-Admins können Rollen ändern');
+    this.requireNotGuest(actorId, 'Gäste können keine Rollen ändern');
     if (!this.member(conversationId, targetId)) throw new NotFoundError('Mitglied');
     if (role === 'member') {
       const owners = (db().prepare(`SELECT COUNT(*) AS n FROM chat_members WHERE conversation_id = ? AND role = 'owner'`).get(conversationId) as { n: number }).n;
@@ -566,7 +635,7 @@ export const chatStore = {
 
   send(conversationId: string, userId: string, input: { body: string; replyToId?: string | null; uploadIds?: string[] }): ChatMessage {
     this.requireMember(conversationId, userId);
-    const body = input.body.replace(/\s+$/, '').replace(/^\s*\n/, '');
+    const body = input.body.replace(/(?<!\s)\s+$/, '').replace(/^\s*\n/, '');
     const uploadIds = [...new Set(input.uploadIds ?? [])];
     if (!body.trim() && !uploadIds.length) throw new BadRequestError('Leere Nachricht');
     if (body.length > MAX_BODY) throw new BadRequestError(`Nachricht zu lang (max. ${MAX_BODY} Zeichen)`);
@@ -623,7 +692,7 @@ export const chatStore = {
 
   edit(messageId: string, userId: string, body: string): ChatMessage {
     const r = this.editable(messageId, userId, 'edit');
-    const text = body.replace(/\s+$/, '');
+    const text = body.replace(/(?<!\s)\s+$/, '');
     if (text.length > MAX_BODY) throw new BadRequestError(`Nachricht zu lang (max. ${MAX_BODY} Zeichen)`);
     const hasFiles = !!db().prepare('SELECT 1 FROM chat_files WHERE message_id = ?').get(r.id);
     if (!text.trim() && !hasFiles) throw new BadRequestError('Leere Nachricht – zum Entfernen bitte löschen');

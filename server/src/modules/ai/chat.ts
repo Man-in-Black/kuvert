@@ -5,6 +5,7 @@
  */
 import type { AiChatRequest, AiChatSource, MessageSummary, User } from '@kuvert/shared';
 import type { AccountRecord, ModuleContext } from '../../core/module.js';
+import { htmlToText } from '../../core/mime.js';
 import { settleByAccount } from '../../routes/util.js';
 import { chatComplete, type ChatMessage } from './backends.js';
 
@@ -15,6 +16,8 @@ const MAX_TURNS = 20;
 const SEARCH_HITS = 12;
 const FULLTEXT_HITS = 4;
 const FULLTEXT_CHARS = 2_500;
+/** So viel Mailtext wird höchstens nach Zitaten durchsucht (Vielfaches von FULLTEXT_CHARS, Zitate fallen weg) */
+const STRIP_INPUT_MAX = 32 * 1024;
 const LIVE_SEARCH_TIMEOUT = 15_000;
 
 const WEEKDAYS = ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'];
@@ -97,6 +100,21 @@ const SEARCH_SYNTAX = [
   '- after:JJJJ-MM-TT und before:JJJJ-MM-TT – Zeitraum',
 ].join('\n');
 
+/** Entfernt <think>…</think>-Blöcke (Denkausgabe mancher Modelle) in linearer Zeit */
+function removeThinkBlocks(raw: string): string {
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    const start = raw.indexOf('<think>', pos);
+    if (start < 0) break;
+    const end = raw.indexOf('</think>', start + 7);
+    if (end < 0) break; // kein schließendes Tag mehr → auch kein weiterer Block
+    out += raw.slice(pos, start);
+    pos = end + 8;
+  }
+  return out + raw.slice(pos);
+}
+
 /**
  * Lässt das Modell entscheiden, ob/wonach gesucht wird. Liefert null, wenn die Frage
  * keine Mails aus dem Postfach braucht.
@@ -122,11 +140,14 @@ export async function planSearch(model: string, history: ChatMessage[], hasConte
     ],
     { temperature: 0, signal, json: true },
   );
-  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/g, '');
-  const match = cleaned.match(/\{[\s\S]*\}/);
-  if (!match) return null;
+  // Linear statt /<think>[\s\S]*?<\/think>/ und /\{[\s\S]*\}/ (beide quadratisch bei vielen „<think>“ bzw. „{“
+  // ohne Gegenstück): vom ersten „{“ bis zur letzten „}“ – genau das, was der gierige Regex fand
+  const cleaned = removeThinkBlocks(raw);
+  const open = cleaned.indexOf('{');
+  const close = cleaned.lastIndexOf('}');
+  if (open < 0 || close < open) return null;
   try {
-    const parsed = JSON.parse(match[0]) as { search?: boolean; query?: unknown };
+    const parsed = JSON.parse(cleaned.slice(open, close + 1)) as { search?: boolean; query?: unknown };
     if (parsed.search === false || typeof parsed.query !== 'string') return null;
     const q = parsed.query.trim().slice(0, 300);
     return q || null;
@@ -191,7 +212,8 @@ async function loadTexts(ctx: ModuleContext, userId: string, items: MessageSumma
           return;
         }
         const d = await mail.getMessage(m.folderId, m.id);
-        out.set(key(m), d.text || (d.html ? d.html.replace(/<style[\s\S]*?<\/style>|<[^>]+>/g, ' ') : '') || d.preview || '');
+        // html-to-text statt Regex: /<style[\s\S]*?<\/style>/ ist bei präparierten Mails quadratisch (ReDoS)
+        out.set(key(m), d.text || (d.html ? htmlToText(d.html) : '') || d.preview || '');
       } catch {
         /* Vorschau genügt */
       }
@@ -200,7 +222,10 @@ async function loadTexts(ctx: ModuleContext, userId: string, items: MessageSumma
   return out;
 }
 
-function stripQuoted(text: string): string {
+function stripQuoted(input: string): string {
+  // Nur der Anfang wird gebraucht (danach auf FULLTEXT_CHARS gekürzt). Der Zitat-Regex ist zwar linear, kostet
+  // bei präparierten Zeilen („Am … schrieb“ + lange Leerraumfolgen) aber ≈ 1 s je MB – daher vorher begrenzen.
+  const text = input.length > STRIP_INPUT_MAX ? input.slice(0, STRIP_INPUT_MAX) : input;
   const cut = text.search(/^(-{2,}\s*(Original Message|Ursprüngliche Nachricht)\s*-{2,}|(Am|On)\s.{4,200}(schrieb|wrote).{0,80}:?\s*$)/im);
   return (cut > 0 ? text.slice(0, cut) : text)
     .split('\n')

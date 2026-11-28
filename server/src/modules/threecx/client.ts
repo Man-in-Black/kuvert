@@ -234,13 +234,12 @@ export class ThreeCxClient {
     } catch {
       detail = text.slice(0, 200);
     }
-    const upstream = { status: res.status, detail, path: path.split('?')[0] };
     switch (res.status) {
       case 401:
         // Bewusst kein 401 (würde im Frontend als "abgemeldet" gewertet)
-        throw new AppError(400, 'threecx_auth', `3CX: Zugriff verweigert – API-Schlüssel oder Lizenz prüfen (Call Control braucht 8SC+ ENT/AI)${detail ? ` – ${detail}` : ''}`, upstream);
+        throw new AppError(400, 'threecx_auth', `3CX: Zugriff verweigert – API-Schlüssel oder Lizenz prüfen (Call Control braucht 8SC+ ENT/AI)${detail ? ` – ${detail}` : ''}`);
       case 403:
-        throw new AppError(403, 'threecx_forbidden', `3CX: nicht erlaubt${detail ? ` – ${detail}` : ''}`, upstream);
+        throw new AppError(403, 'threecx_forbidden', `3CX: nicht erlaubt${detail ? ` – ${detail}` : ''}`);
       case 404:
         throw new AppError(404, 'not_found', `3CX: nicht gefunden${detail ? ` – ${detail}` : ''}`);
       case 422:

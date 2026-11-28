@@ -13,11 +13,12 @@ import type { FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { MailcowLink, MailcowLinkedMailbox, MailcowLinkResult, MailcowProvisionResult } from '@kuvert/shared';
 import { audit } from '../../core/audit.js';
-import { AppError, BadRequestError, NotFoundError } from '../../core/errors.js';
+import { AppError, BadRequestError, NotFoundError, publicErrorMessage } from '../../core/errors.js';
 import { defineModule, type AccountRecord, type ModuleContext } from '../../core/module.js';
 import { users } from '../../core/users.js';
 import { requireAdmin } from '../../routes/admin.js';
 import { parse } from '../../routes/util.js';
+import { verifyImapLogin, type ImapConfig, type ImapSecrets } from '../imap/config.js';
 import { buildMailcowSetup, mailcowAccountType } from './account.js';
 import { mapAlias, mapAppPassword, mapDomain, mapMailbox, mapQuarantine, mapStatus, mapSyncJob, mapTempAlias } from './map.js';
 import { hostnameOf, instances, links, migrations } from './store.js';
@@ -29,19 +30,71 @@ const domainOf = (mailbox: string) => mailbox.split('@')[1] ?? '';
 const enc = encodeURIComponent;
 const PROTOCOLS = ['imap_access', 'smtp_access', 'dav_access', 'eas_access', 'pop3_access', 'sieve_access'] as const;
 
-/** Verknüpft Konten, deren Postfach auf einer bekannten mailcow-Instanz liegt (Login beweist Besitz). */
-function autoLink(acc: AccountRecord) {
+/** Postfach auf einer bekannten mailcow-Instanz, zu dem ein Kuvert-Konto gehört */
+function linkTarget(acc: AccountRecord): { instanceId: string; mailbox: string } | undefined {
+  if (acc.type === 'mailcow') {
+    const instanceId = acc.config.instanceId || instances.findByHost(String(acc.config.hostname ?? ''))?.id;
+    return instanceId ? { instanceId: String(instanceId), mailbox: acc.email.toLowerCase() } : undefined;
+  }
+  if (acc.type === 'imap' && acc.config.imapHost) {
+    const inst = instances.findByHost(String(acc.config.imapHost));
+    const mailbox = String(acc.config.imapUser ?? '').includes('@') ? String(acc.config.imapUser) : acc.email;
+    return inst ? { instanceId: inst.id, mailbox: mailbox.toLowerCase() } : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Darf der Benutzer dieses Postfach automatisch (ohne Admin) verknüpft haben? Nur sein eigenes: Die Adresse muss
+ * seiner bestätigten Kuvert-Adresse entsprechen (von der Administration gesetzt oder per SSO mit email_verified
+ * bestätigt – nicht selbst gewählt bei Registrierung/Profiländerung). Gäste und gesperrte Benutzer nie.
+ * Sonst könnte ein Benutzer mit einem IMAP-/mailcow-Konto fremde Postfächer (gemeinsame Postfächer, deren Passwort
+ * er kennt, oder bei IMAP ohne „@“ im Anmeldenamen eine beliebige Adresse) in den Self-Service ziehen.
+ */
+function ownMailboxOf(userId: string, mailbox: string): boolean {
+  const u = users.row(userId);
+  if (!u || u.disabled || u.is_guest || u.email_self_set) return false;
+  return u.email.trim().toLowerCase() === mailbox.trim().toLowerCase();
+}
+
+/**
+ * Ziel einer automatischen Verknüpfung: Postfach des Kontos auf einer bekannten Instanz, Anmeldename = Postfach
+ * (die erfolgreiche Anmeldung bei der Einrichtung beweist dann den Besitz genau dieses Postfachs) und Postfach =
+ * eigene bestätigte Adresse des Benutzers.
+ */
+function autoLinkTarget(acc: AccountRecord): { instanceId: string; mailbox: string } | undefined {
+  const t = linkTarget(acc);
+  if (!t) return undefined;
+  const login = String(acc.config.imapUser || acc.email || '').trim().toLowerCase();
+  if (login !== t.mailbox || acc.email.trim().toLowerCase() !== t.mailbox) return undefined;
+  return ownMailboxOf(acc.userId, t.mailbox) ? t : undefined;
+}
+
+/** Verknüpft das eigene Postfach des Benutzers, wenn er es als Konto auf einer bekannten mailcow-Instanz einrichtet. */
+function autoLink(ctx: ModuleContext, acc: AccountRecord) {
   try {
-    if (acc.type === 'mailcow') {
-      const instanceId = acc.config.instanceId || instances.findByHost(String(acc.config.hostname ?? ''))?.id;
-      if (instanceId) links.add(acc.userId, instanceId, acc.email);
-    } else if (acc.type === 'imap' && acc.config.imapHost) {
-      const inst = instances.findByHost(String(acc.config.imapHost));
-      const mailbox = String(acc.config.imapUser ?? '').includes('@') ? String(acc.config.imapUser) : acc.email;
-      if (inst) links.add(acc.userId, inst.id, mailbox);
-    }
+    const t = autoLinkTarget(acc);
+    if (t) links.add(acc.userId, t.instanceId, t.mailbox, { auto: true });
+    pruneAutoLinks(ctx, acc.userId);
   } catch {
     /* Verknüpfung ist optional */
+  }
+}
+
+/** Automatische Verknüpfungen entfernen, zu denen der Benutzer kein passendes Kuvert-Konto mehr hat */
+function pruneAutoLinks(ctx: ModuleContext, userId: string, removedAccountId?: string) {
+  const current = new Set(
+    ctx.accounts
+      .list(userId)
+      .filter((a) => a.id !== removedAccountId)
+      .map(autoLinkTarget)
+      .filter((t): t is { instanceId: string; mailbox: string } => !!t)
+      .map((t) => `${t.instanceId}\u0000${t.mailbox}`),
+  );
+  for (const l of links.autoForUser(userId)) {
+    if (current.has(`${l.instanceId}\u0000${l.mailbox.toLowerCase()}`)) continue;
+    links.remove(userId, l.instanceId, l.mailbox);
+    audit.log('mailcow.link_removed', { userId, actorId: null, details: { mailbox: l.mailbox, auto: true } });
   }
 }
 
@@ -111,8 +164,47 @@ async function revokeAppPassword(ctx: ModuleContext, acc: AccountRecord) {
 /** Prüft, dass das Postfach mit dem Benutzer verknüpft ist, und liefert den API-Client. */
 function own(req: FastifyRequest, instanceId: string, mailbox: string) {
   const mb = mailbox.trim().toLowerCase();
-  if (!links.has(req.user.id, instanceId, mb)) throw new AppError(403, 'forbidden', 'Dieses Postfach ist nicht mit Ihrem Benutzer verknüpft');
-  return { client: instances.client(instanceId), mailbox: mb };
+  const link = links.get(req.user.id, instanceId, mb);
+  // Automatische Verknüpfungen bei jedem Zugriff erneut prüfen (z. B. ältere Verknüpfungen von vor dieser Regel oder
+  // inzwischen geänderte Kuvert-Adresse) – vom Admin angelegte Verknüpfungen gelten unverändert
+  if (!link || (link.auto && !ownMailboxOf(req.user.id, mb))) {
+    throw new AppError(403, 'forbidden', 'Dieses Postfach ist nicht mit Ihrem Benutzer verknüpft');
+  }
+  return { client: instances.client(instanceId), mailbox: mb, auto: link.auto };
+}
+
+/**
+ * Sensible Aktionen (Postfach-Passwort ändern, App-Passwörter anlegen) bei automatisch verknüpften Postfächern:
+ * nur, wenn der Benutzer aktuell ein Kuvert-Konto mit dieser Adresse auf dieser Instanz hat und dessen
+ * gespeicherte Zugangsdaten noch gültig sind (frische IMAP-Anmeldung). Vom Admin verknüpfte Postfächer sind frei.
+ */
+async function requireVerifiedOwner(ctx: ModuleContext, userId: string, instanceId: string, mailbox: string, auto: boolean) {
+  if (!auto) return;
+  const denied = (msg: string) =>
+    new AppError(
+      403,
+      'mailcow_owner_unverified',
+      `${msg} Diese Aktion ist für automatisch verknüpfte Postfächer nur mit einem gültigen eigenen Konto möglich – bitte das Konto unter Einstellungen → Konten neu verbinden oder die Verknüpfung durch die Administration bestätigen lassen.`,
+    );
+  const candidates = ctx.accounts.list(userId).filter((a) => {
+    const t = linkTarget(a);
+    return !!t && t.instanceId === instanceId && t.mailbox === mailbox;
+  });
+  if (!candidates.length) throw denied('Kein Kuvert-Konto mit dieser Adresse gefunden.');
+  for (const acc of candidates) {
+    const config = acc.config as unknown as ImapConfig;
+    const secrets = acc.secrets as unknown as ImapSecrets;
+    if (!config.imapHost || !secrets.imapPassword) continue;
+    // Anmeldename muss dem Postfach entsprechen (sonst beweist die Anmeldung nichts über dieses Postfach)
+    if (String(config.imapUser || config.email || acc.email).toLowerCase() !== mailbox) continue;
+    try {
+      if (await verifyImapLogin(config, secrets)) return;
+    } catch (err) {
+      ctx.log.warn({ err: (err as Error).message, mailbox }, 'mailcow: Zugangsdaten konnten nicht geprüft werden');
+      throw new AppError(502, 'mailcow_owner_check_failed', 'Die Zugangsdaten des Postfachs konnten gerade nicht geprüft werden – bitte später erneut versuchen.');
+    }
+  }
+  throw denied('Die gespeicherten Zugangsdaten des Kontos sind nicht mehr gültig.');
 }
 
 /** Neue Zugangsdaten in den eigenen Kuvert-Konten dieses Postfachs hinterlegen */
@@ -164,9 +256,16 @@ export default defineModule({
         ctx.log.warn({ err }, 'mailcow-Instanz aus Umgebung konnte nicht angelegt werden');
       }
     }
-    ctx.bus.internal.on('account.created', autoLink);
-    ctx.bus.internal.on('account.updated', autoLink);
-    ctx.bus.internal.on('account.deleted', (acc) => void revokeAppPassword(ctx, acc));
+    ctx.bus.internal.on('account.created', (acc) => autoLink(ctx, acc));
+    ctx.bus.internal.on('account.updated', (acc) => autoLink(ctx, acc));
+    ctx.bus.internal.on('account.deleted', (acc) => {
+      try {
+        pruneAutoLinks(ctx, acc.userId, acc.id);
+      } catch (err) {
+        ctx.log.warn({ err }, 'mailcow: automatische Verknüpfungen konnten nicht bereinigt werden');
+      }
+      void revokeAppPassword(ctx, acc);
+    });
   },
 
   routes(app, ctx) {
@@ -348,10 +447,11 @@ export default defineModule({
     /** Verknüpfung lösen; mit revoke=1 auch das vom Admin eingerichtete Konto samt App-Passwort entfernen */
     app.delete<{ Querystring: { userId: string; instanceId: string; mailbox: string; revoke?: string } }>('/links', async (req) => {
       requireAdmin(req);
-      const { userId, instanceId, mailbox } = req.query;
+      const { userId, instanceId } = req.query;
+      const mailbox = String(req.query.mailbox ?? '').trim().toLowerCase();
       let revoked = 0;
       if (req.query.revoke === '1' || req.query.revoke === 'true') {
-        const managed = ctx.accounts.list(userId).filter((a) => isManaged(a, instanceId) && a.email.toLowerCase() === mailbox.toLowerCase());
+        const managed = ctx.accounts.list(userId).filter((a) => isManaged(a, instanceId) && a.email.toLowerCase() === mailbox);
         for (const acc of managed) {
           await ctx.accounts.delete(userId, acc.id); // App-Passwort entfernt der account.deleted-Handler
           revoked++;
@@ -437,7 +537,8 @@ export default defineModule({
     /* ═════════════════════════════ Self-Service ═════════════════════════════ */
 
     app.get('/me/mailboxes', async (req): Promise<MailcowLinkedMailbox[]> => {
-      const mine = links.forUser(req.user.id);
+      // Automatische Verknüpfungen nur für das eigene Postfach (siehe ownMailboxOf)
+      const mine = links.forUser(req.user.id).filter((l) => !links.get(req.user.id, l.instanceId, l.mailbox)?.auto || ownMailboxOf(req.user.id, l.mailbox));
       return Promise.all(
         mine.map(async (l) => {
           try {
@@ -445,7 +546,9 @@ export default defineModule({
             const raw = list.find((m) => String(m.username ?? '').toLowerCase() === l.mailbox) ?? list[0];
             return { instanceId: l.instanceId, instanceName: l.instanceName ?? '', mailbox: l.mailbox, info: raw ? mapMailbox(raw) : null, error: raw ? null : 'Postfach nicht gefunden' };
           } catch (err) {
-            return { instanceId: l.instanceId, instanceName: l.instanceName ?? '', mailbox: l.mailbox, info: null, error: (err as Error).message };
+            // Fehlertext bereinigt (keine internen Adressen/Pfade an den Client), vollständig nur im Log
+            req.log.warn({ err, instanceId: l.instanceId }, 'mailcow: Postfach nicht abrufbar');
+            return { instanceId: l.instanceId, instanceName: l.instanceName ?? '', mailbox: l.mailbox, info: null, error: publicErrorMessage((err as Error).message) };
           }
         }),
       );
@@ -497,8 +600,9 @@ export default defineModule({
     });
 
     app.post<MeParams>('/me/:instanceId/:mailbox/app-passwords', async (req) => {
-      const { client, mailbox } = own(req, req.params.instanceId, req.params.mailbox);
+      const { client, mailbox, auto } = own(req, req.params.instanceId, req.params.mailbox);
       const b = parse(z.object({ name: z.string().min(1).max(100), protocols: z.array(z.enum(PROTOCOLS)).min(1) }), req.body);
+      await requireVerifiedOwner(ctx, req.user.id, req.params.instanceId, mailbox, auto);
       const password = randomPassword();
       await client.write('add/app-passwd', {
         username: mailbox,
@@ -541,10 +645,11 @@ export default defineModule({
     });
 
     /* Postfach-Passwort ändern (Bestätigung mit dem Kuvert-Passwort) */
-    app.post<MeParams>('/me/:instanceId/:mailbox/password', async (req) => {
-      const { client, mailbox } = own(req, req.params.instanceId, req.params.mailbox);
+    app.post<MeParams>('/me/:instanceId/:mailbox/password', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
+      const { client, mailbox, auto } = own(req, req.params.instanceId, req.params.mailbox);
       const b = parse(z.object({ kuvertPassword: z.string().min(1), password: z.string().min(8) }), req.body);
       if (!(await users.checkPassword(req.user.id, b.kuvertPassword))) throw new AppError(400, 'invalid_password', 'Kuvert-Passwort ist falsch');
+      await requireVerifiedOwner(ctx, req.user.id, req.params.instanceId, mailbox, auto);
       await client.write('edit/mailbox', { items: [mailbox], attr: { password: b.password, password2: b.password } });
       const updated = updateAccountSecrets(ctx, req.user.id, mailbox, b.password);
       audit.log('mailcow.mailbox_password_changed', { req, details: { mailbox, accountsUpdated: updated } });

@@ -11,9 +11,10 @@ import crypto from 'node:crypto';
 import type { ChatCall, ChatCapabilities, ChatConversation, ChatMember, ChatMessage, ChatMessagePage, ChatRing, ChatUser } from '@kuvert/shared';
 import { AppError, AuthError, BadRequestError, HttpError, NotFoundError } from '../../../core/errors.js';
 import { withQuery } from '../../../core/http.js';
+import { safeFetch } from '../../../core/safe-fetch.js';
 import { nextcloudUserInfo } from '../../dav/storage.js';
-import { BridgeBase, msToIso, type BinaryFile, type BridgeHost, type ChatBridge, type ConnectionRecord } from './common.js';
-import { extractMarkdownImages, keepMarkdownGifs } from './gif.js';
+import { BridgeBase, CHAT_FILE_MAX_BYTES, msToIso, type BinaryFile, type BridgeHost, type ChatBridge, type ConnectionRecord } from './common.js';
+import { BRIDGE_TEXT_MAX, extractMarkdownImages, keepMarkdownGifs } from './gif.js';
 
 /* ───────────────────────────── Typen der API ───────────────────────────── */
 
@@ -83,6 +84,8 @@ interface RawInit {
   headers?: Record<string, string>;
   timeoutMs?: number;
   query?: Record<string, string | number | boolean | undefined>;
+  /** Höchstgröße der Antwort (Standard: safeFetch, 5 MB) – nur für Dateien größer */
+  maxBytes?: number;
 }
 
 const FAST_POLL = 10_000;
@@ -95,7 +98,7 @@ export function normalizeNextcloudUrl(v: string): string {
   if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
   try {
     const u = new URL(s);
-    return `${u.origin}${u.pathname}`.replace(/\/(index\.php|remote\.php|apps|ocs|login|call)(\/.*)?$/i, '').replace(/\/+$/, '');
+    return `${u.origin}${u.pathname}`.replace(/\/(index\.php|remote\.php|apps|ocs|login|call)(\/.*)?$/i, '').replace(/(?<!\/)\/+$/, '');
   } catch {
     throw new BadRequestError('Nextcloud-Adresse ist ungültig');
   }
@@ -105,11 +108,16 @@ const basic = (user: string, pass: string) => `Basic ${Buffer.from(`${user}:${pa
 
 /** OCS-Aufruf ohne Brücke (Einrichtung) */
 async function ocsGet<T>(baseUrl: string, path: string, auth: string): Promise<T> {
-  const res = await fetch(withQuery(`${baseUrl}/ocs/v2.php${path}`, { format: 'json' }), {
+  // Adresse trägt der Benutzer ein → interne Ziele gesperrt (SSRF-Schutz)
+  const res = await safeFetch(withQuery(`${baseUrl}/ocs/v2.php${path}`, { format: 'json' }), {
     headers: { Authorization: auth, 'OCS-APIRequest': 'true', Accept: 'application/json' },
     signal: AbortSignal.timeout(20_000),
   });
-  if (!res.ok) throw new HttpError(res.status, `Nextcloud meldet ${res.status}`);
+  if (!res.ok) {
+    // Fehler-Body nicht liegen lassen (hält sonst einen Leseplatz des SSRF-Schutzes bis zur Frist)
+    await res.body?.cancel().catch(() => undefined);
+    throw new HttpError(res.status, `Nextcloud meldet ${res.status}`);
+  }
   return ((await res.json()) as { ocs: { data: T } }).ocs.data;
 }
 
@@ -213,11 +221,13 @@ export class TalkBridge extends BridgeBase implements ChatBridge {
     }
     let res: Response;
     try {
-      res = await fetch(withQuery(url, init.query), { method: init.method ?? 'GET', headers, body, signal: AbortSignal.timeout(init.timeoutMs ?? 30_000) });
+      res = await safeFetch(withQuery(url, init.query), { method: init.method ?? 'GET', headers, body, signal: AbortSignal.timeout(init.timeoutMs ?? 30_000), maxBytes: init.maxBytes });
     } catch (err) {
+      if (err instanceof AppError) throw err;
       throw new HttpError(502, `Nextcloud nicht erreichbar: ${(err as Error).message}`);
     }
     if (res.status === 401) {
+      await res.body?.cancel().catch(() => undefined);
       this.host.setStatus('error', 'Anmeldung bei Nextcloud fehlgeschlagen – App-Passwort prüfen');
       throw new AuthError('Anmeldung bei Nextcloud fehlgeschlagen – bitte die Talk-Verbindung neu einrichten');
     }
@@ -250,7 +260,8 @@ export class TalkBridge extends BridgeBase implements ChatBridge {
   /** Platzhalter {mention-user1}, {file} … durch Text ersetzen */
   private renderText(m: TalkMessage, system: boolean): string {
     const params = this.params(m);
-    return m.message
+    return String(m.message ?? '')
+      .slice(0, BRIDGE_TEXT_MAX)
       .replace(/\{([\w-]+)\}/g, (all, key: string) => {
         const p = params[key];
         if (!p) return all;
@@ -271,7 +282,7 @@ export class TalkBridge extends BridgeBase implements ChatBridge {
     const reactions = Array.isArray(m.reactions) || !m.reactions ? {} : m.reactions;
     const parent = m.parent && !Array.isArray(m.parent) ? m.parent : null;
     // GIFs als Markdown-Bild ![Titel](https://media.giphy.com/…) → als Bild-Anhang
-    const content = system || deleted ? { body: '', attachments: [] } : extractMarkdownImages(this.renderText(m, false), (ref) => this.fileId(ref));
+    const content = system || deleted ? { body: '', attachments: [] } : extractMarkdownImages(this.renderText(m, false).slice(0, BRIDGE_TEXT_MAX), (ref) => this.fileId(ref));
     const mention = Object.values(this.params(m)).some(
       (p) => (p.type === 'user' && p.id === this.conn.remoteUserId) || p.type === 'call' || p.type === 'user-group',
     );
@@ -482,7 +493,7 @@ export class TalkBridge extends BridgeBase implements ChatBridge {
   }
 
   private async uploadFile(token: string, f: BinaryFile) {
-    const folder = this.features.attachmentsFolder.replace(/\/+$/, '') || '/Talk';
+    const folder = this.features.attachmentsFolder.replace(/(?<!\/)\/+$/, '') || '/Talk';
     const dot = f.filename.lastIndexOf('.');
     const stem = dot > 0 ? f.filename.slice(0, dot) : f.filename;
     const ext = dot > 0 ? f.filename.slice(dot) : '';
@@ -494,13 +505,16 @@ export class TalkBridge extends BridgeBase implements ChatBridge {
         headers: { 'Content-Type': f.contentType || 'application/octet-stream', 'If-None-Match': '*' },
         timeoutMs: 120_000,
       });
+      // Antwort-Rumpf wird nicht gebraucht – sofort verwerfen (gibt den Leseplatz frei)
+      await res.body?.cancel().catch(() => undefined);
       if (res.ok) break;
       if (res.status === 412) {
         name = `${stem} (${i})${ext}`.replace(/[/\\]/g, '_');
         continue;
       }
       if ((res.status === 404 || res.status === 409) && i === 2) {
-        await this.raw(this.dav(folder), { method: 'MKCOL' });
+        const mk = await this.raw(this.dav(folder), { method: 'MKCOL' });
+        await mk.body?.cancel().catch(() => undefined);
         i--;
         continue;
       }
@@ -629,18 +643,25 @@ export class TalkBridge extends BridgeBase implements ChatBridge {
     }
     // Nextcloud-Vorschauen sind Standbilder → GIFs im Original laden, damit sie animiert bleiben
     if (inline && f.i && /^image\//.test(f.m) && !f.m.includes('svg') && f.m !== 'image/gif') {
-      const res = await this.raw(`${this.base}/index.php/core/preview`, { query: { fileId: f.i, x: 1600, y: 1600, a: 1 } });
+      const res = await this.raw(`${this.base}/index.php/core/preview`, { query: { fileId: f.i, x: 1600, y: 1600, a: 1 }, maxBytes: CHAT_FILE_MAX_BYTES });
       if (res.ok) return { filename: f.n, contentType: res.headers.get('content-type') || 'image/jpeg', data: Buffer.from(await res.arrayBuffer()) };
+      await res.body?.cancel().catch(() => undefined);
     }
-    const res = await this.raw(this.dav(f.p), { timeoutMs: 120_000 });
-    if (!res.ok) throw new HttpError(res.status, res.status === 404 ? 'Datei nicht mehr vorhanden' : `Download fehlgeschlagen (${res.status})`);
+    const res = await this.raw(this.dav(f.p), { timeoutMs: 120_000, maxBytes: CHAT_FILE_MAX_BYTES });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new HttpError(res.status, res.status === 404 ? 'Datei nicht mehr vorhanden' : `Download fehlgeschlagen (${res.status})`);
+    }
     return { filename: f.n, contentType: f.m || res.headers.get('content-type') || 'application/octet-stream', data: Buffer.from(await res.arrayBuffer()) };
   }
 
   async avatar(remoteUserId: string): Promise<BinaryFile> {
     if (remoteUserId.includes('/')) throw new NotFoundError('Avatar');
     const res = await this.raw(`${this.base}/index.php/avatar/${encodeURIComponent(remoteUserId)}/64`, { headers: { Accept: 'image/*' } });
-    if (!res.ok) throw new NotFoundError('Avatar');
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new NotFoundError('Avatar');
+    }
     return { filename: 'avatar', contentType: res.headers.get('content-type') || 'image/png', data: Buffer.from(await res.arrayBuffer()) };
   }
 

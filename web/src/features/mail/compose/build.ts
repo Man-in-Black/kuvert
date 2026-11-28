@@ -7,7 +7,9 @@ import { de } from 'date-fns/locale';
 import type { EmailAddress, MessageDetail, OutgoingAttachment, Signature } from '@kuvert/shared';
 import { escapeHtml, formatAddress, textToHtml } from '@/lib/utils';
 import type { MessageRef } from '../api';
-import { sanitizeFragment } from '../sanitize';
+import { isEncryptedMessage } from '../components/MessageBody';
+import { safeDecodeURIComponent } from '../mailto';
+import { sanitizeFragment, stripRemoteContent } from '../sanitize';
 import type { ComposeMode, ComposerInit } from './store';
 
 /* ───────────────────────────── Betreff ───────────────────────────── */
@@ -112,15 +114,21 @@ export function buildReplyInit(
       ? original.attachments
       : original.attachments.filter((a) => a.inline && a.contentId && cids.has(a.contentId.toLowerCase()));
 
+  // Antwort/Weiterleitung einer verschlüsselten Nachricht: wieder verschlüsseln (Signieren setzt der
+  // Composer, sobald ein Zertifikat für den Absender feststeht). Unverschlüsselt nur nach Rückfrage.
+  const encrypted = isEncryptedMessage(original);
+
   return {
     mode,
     accountId: ref.accountId,
     identityAddress,
+    presetSmimeSign: encrypted || undefined,
     message: {
       to,
       cc,
       subject: prefixSubject(original.subject, kind),
       html: bodyHtml ? bodyHtml : '<p></p>',
+      smime: encrypted ? { encrypt: true } : undefined,
       inReplyTo: mode === 'forward' ? undefined : original.messageIdHeader,
       references:
         mode === 'forward'
@@ -135,9 +143,52 @@ export function buildReplyInit(
   };
 }
 
-/** Entwurf zum Bearbeiten öffnen */
-export function buildEditInit(detail: MessageDetail, ref: MessageRef): ComposerInit {
-  return {
+/**
+ * Marker-Header für Entwürfe mit Inhalt aus verschlüsselter Herkunft bzw. aktiver Verschlüsselung.
+ * Kuvert speichert solche Entwürfe nicht (s. Composer) – landet doch einer im Postfach (ältere Version,
+ * anderes Programm), stellt der Marker beim Wiederöffnen Verschlüsselung und EFAIL-Schutz wieder her.
+ */
+export const ENCRYPT_MARKER_HEADER = 'x-kuvert-encrypt';
+
+function hasEncryptMarker(detail: MessageDetail): boolean {
+  const v = detail.headers?.[ENCRYPT_MARKER_HEADER];
+  return typeof v === 'string' && v.trim() === '1';
+}
+
+/** Zitierte Inhalte (fremder Text) – dort gelten eigene Signatur-Bilder nicht als eigene */
+const QUOTE_SELECTOR = 'div.kuvert-quote, blockquote';
+
+/**
+ * Nachricht als Entwurf zum Bearbeiten öffnen.
+ *
+ * Externe Bilder werden – unabhängig vom Ordner – NICHT pauschal freigegeben: Im Editor (App-DOM)
+ * greift die CSP des Lese-iframes nicht, jedes Bild würde sofort geladen. Der Editor zeigt sie als
+ * Platzhalter; der Composer gibt sie nur auf ausdrücklichen Wunsch („Externe Bilder laden“) bzw.
+ * als eigene Signatur-/Vorlagenbilder frei.
+ *
+ * Verschlüsselte Herkunft (bzw. Marker-Header): externe Bilder werden vorab durch Textplatzhalter
+ * ersetzt (EFAIL) – außer den eigenen Bildern (`ownImages`, Signaturen/Vorlagen) außerhalb von Zitaten.
+ * Liefert die Zahl entfernter Inhalte mit.
+ *
+ * Nur echte Entwürfe (`isDraft`: Ordnerrolle „drafts“) werden über draftRef ersetzt – also beim Senden
+ * bzw. Verwerfen gelöscht. Empfangene/gesendete Nachrichten werden als neue Nachricht bearbeitet,
+ * das Original bleibt unangetastet.
+ */
+export function buildEditInit(
+  detail: MessageDetail,
+  ref: MessageRef,
+  ownImages: ReadonlySet<string> = new Set(),
+  opts: { isDraft?: boolean } = {},
+): { init: ComposerInit; removedRemote: number } {
+  let html = detail.html ? sanitizeFragment(detail.html) : textToHtml(detail.text ?? '');
+  let removedRemote = 0;
+  const encrypted = isEncryptedMessage(detail) || hasEncryptMarker(detail);
+  if (encrypted && detail.html) {
+    const stripped = stripRemoteContent(html, (img, href) => ownImages.has(href) && !img.closest(QUOTE_SELECTOR));
+    html = stripped.html;
+    removedRemote = stripped.removed;
+  }
+  const init: ComposerInit = {
     mode: 'edit',
     accountId: ref.accountId,
     identityAddress: detail.from?.address,
@@ -146,14 +197,20 @@ export function buildEditInit(detail: MessageDetail, ref: MessageRef): ComposerI
       cc: detail.cc ?? [],
       bcc: detail.bcc ?? [],
       subject: detail.subject,
-      html: detail.html ? sanitizeFragment(detail.html) : textToHtml(detail.text ?? ''),
+      html,
       inReplyTo: detail.inReplyTo,
       references: detail.references,
+      smime: encrypted ? { encrypt: true } : undefined,
     },
+    presetSmimeSign: encrypted || undefined,
+    encryptedSource: encrypted || undefined,
     copyAttachments: detail.attachments.length ? { ref, attachments: detail.attachments } : undefined,
-    draftRef: { folderId: ref.folderId, messageId: ref.id },
+    draftRef: opts.isDraft ? { folderId: ref.folderId, messageId: ref.id } : undefined,
     skipSignature: true,
+    // Bewusst keine trustedImages aus dem HTML ableiten (auch nicht bei Entwürfen/Gesendet):
+    // Ordner und Absender sagen nichts darüber, wer die Bilder eingefügt hat.
   };
+  return { init, removedRemote };
 }
 
 /* ───────────────────────────── Signaturen ───────────────────────────── */
@@ -226,7 +283,8 @@ export function prepareInlineImages(html: string): { html: string; attachments: 
     const src = img.getAttribute('src') ?? '';
     const up = src.match(/^\/api\/uploads\/([^/?#]+)/);
     if (up) {
-      const uploadId = up[1]!;
+      // Pfadsegment ist kodiert (pathId) – die Upload-ID selbst unkodiert weitergeben
+      const uploadId = safeDecodeURIComponent(up[1]!);
       let cid = byUpload.get(uploadId);
       if (!cid) {
         cid = `${uploadId}@kuvert`;

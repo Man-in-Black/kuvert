@@ -44,7 +44,14 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const target = new URL((event.notification.data && event.notification.data.url) || '/', self.location.origin).href;
+  // Nur Ziele derselben Origin öffnen – fremde oder javascript:-URLs aus der Push-Nachricht fallen auf die Startseite zurück
+  let target = new URL('/', self.location.origin).href;
+  try {
+    const url = new URL((event.notification.data && event.notification.data.url) || '/', self.location.origin);
+    if (url.origin === self.location.origin) target = url.href;
+  } catch {
+    /* ungültige URL → Startseite */
+  }
   event.waitUntil(
     (async () => {
       const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });

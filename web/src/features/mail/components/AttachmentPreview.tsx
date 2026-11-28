@@ -23,8 +23,11 @@ export interface PreviewFile {
   url: string;
   /** URL für die Anzeige im Browser (inline) */
   inlineUrl: string;
-  /** Nur für .eml: API-Pfad der geparsten Nachricht und URL-Bauer für deren Anhänge */
-  message?: { api: string; partUrl: (attachmentId: string, inline?: boolean) => string };
+  /**
+   * Nur für .eml: API-Pfad der geparsten Nachricht und URL-Bauer für deren Anhänge. `encrypted`: Datei
+   * stammt aus einer verschlüsselten Nachricht – externe Inhalte werden dann nie geladen (EFAIL).
+   */
+  message?: { api: string; partUrl: (attachmentId: string, inline?: boolean) => string; encrypted?: boolean };
 }
 
 type Kind = 'image' | 'pdf' | 'audio' | 'video' | 'text' | 'message';
@@ -137,7 +140,8 @@ function MessagePreview({ message }: { message: NonNullable<PreviewFile['message
     const cidMap = new Map<string, string>();
     for (const a of msg.attachments) if (a.contentId) cidMap.set(a.contentId.toLowerCase(), message.partUrl(a.id, true));
     const html = msg.html ?? `<pre style="white-space:pre-wrap;font-family:inherit">${escapeHtml(msg.text ?? '')}</pre>`;
-    return buildMailSrcDoc(html, { allowRemote, cidMap });
+    // Verschlüsselte Herkunft: nie externe Inhalte (auch nicht nach einem früheren „Trotzdem laden“)
+    return buildMailSrcDoc(html, { allowRemote: allowRemote && !message.encrypted, cidMap });
   }, [msg, allowRemote, message]);
 
   if (isLoading || error || !msg) return <Pending error={error} />;
@@ -183,10 +187,16 @@ function MessagePreview({ message }: { message: NonNullable<PreviewFile['message
       </div>
       {!allowRemote && msg.html && hasRemoteContent(msg.html) && (
         <div className="flex items-center gap-2 text-xs text-muted">
-          Externe Inhalte wurden blockiert.
-          <button type="button" className="text-primary hover:underline" onClick={() => setAllowRemote(true)}>
-            Trotzdem laden
-          </button>
+          {message.encrypted ? (
+            'Externe Inhalte wurden blockiert – Anhang aus einer verschlüsselten Nachricht (EFAIL-Schutz).'
+          ) : (
+            <>
+              Externe Inhalte wurden blockiert.
+              <button type="button" className="text-primary hover:underline" onClick={() => setAllowRemote(true)}>
+                Trotzdem laden
+              </button>
+            </>
+          )}
         </div>
       )}
       <div className="min-h-0 flex-1 overflow-auto rounded border border-border">

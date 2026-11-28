@@ -21,7 +21,7 @@ import type { StorageItem } from '@kuvert/shared';
 import { Button, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Select, Spinner } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
 import { useAccountsWith } from '@/lib/queries';
-import { cn, escapeHtml } from '@/lib/utils';
+import { cn, escapeHtml, openExternal } from '@/lib/utils';
 import { openCompose } from '@/features/mail/compose-api';
 import { attachItem, downloadUrl, shareItem, uploadToStorage } from './api';
 import { Breadcrumbs, StorageItemList, useStorageNav } from './browser';
@@ -126,7 +126,7 @@ export default function FilesPage() {
   const actions = (item: StorageItem) =>
     item.isFolder ? (
       item.webUrl ? (
-        <IconButton label="Im Browser öffnen" size="icon-sm" onClick={() => window.open(item.webUrl, '_blank', 'noopener,noreferrer')}>
+        <IconButton label="Im Browser öffnen" size="icon-sm" onClick={() => openExternal(item.webUrl)}>
           <ExternalLink className="h-4 w-4" />
         </IconButton>
       ) : null
@@ -147,7 +147,7 @@ export default function FilesPage() {
           }
           items={[
             { label: 'Freigabelink erstellen', icon: <Share2 />, onClick: () => setShareFor(item) },
-            ...(item.webUrl ? [{ label: 'Im Browser öffnen', icon: <ExternalLink />, onClick: () => window.open(item.webUrl, '_blank', 'noopener,noreferrer') }] : []),
+            ...(item.webUrl ? [{ label: 'Im Browser öffnen', icon: <ExternalLink />, onClick: () => openExternal(item.webUrl) }] : []),
           ]}
         />
       </>

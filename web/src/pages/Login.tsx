@@ -17,13 +17,15 @@ const SSO_ERRORS: Record<string, string> = {
   disabled: 'Dieses Benutzerkonto ist deaktiviert.',
   unavailable: 'Die Anmeldung per SSO ist nicht eingerichtet.',
   unreachable: 'Der Anmeldedienst ist gerade nicht erreichbar.',
+  link_denied: 'Dein Kuvert-Konto konnte nicht automatisch verknüpft werden – bitte wende dich an die Administration.',
 };
 
 /** Fehler aus der SSO-Rückleitung (?sso_error=…) einmalig lesen und aus der Adresse entfernen */
 function useSsoError(): string | null {
   const [error] = useState(() => {
     const code = new URLSearchParams(window.location.search).get('sso_error');
-    return code ? (SSO_ERRORS[code] ?? 'Die Anmeldung per SSO ist fehlgeschlagen.') : null;
+    // Object.hasOwn: Werte wie „constructor“ oder „__proto__“ aus der Adresse nicht als Eintrag lesen
+    return code ? (Object.hasOwn(SSO_ERRORS, code) ? SSO_ERRORS[code]! : 'Die Anmeldung per SSO ist fehlgeschlagen.') : null;
   });
   useEffect(() => {
     if (!error) return;
@@ -52,6 +54,10 @@ export function LoginPage({ setup, allowRegistration, sso }: { setup: boolean; a
   const [showPassword, setShowPassword] = useState(false);
 
   const finish = async () => {
+    // Nichts aus einer früheren Sitzung (anderer Benutzer im selben Tab) weiterverwenden. Wie qc.clear(), aber die
+    // App-Info bleibt im Cache: Die Anmeldeweiche (AuthGate) beobachtet sie – nach clear() fände invalidateQueries
+    // keine Abfrage mehr, und die Oberfläche bliebe bis zum nächsten Rendern auf der Anmeldeseite stehen.
+    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== qk.app[0] });
     await qc.invalidateQueries({ queryKey: qk.app });
   };
 

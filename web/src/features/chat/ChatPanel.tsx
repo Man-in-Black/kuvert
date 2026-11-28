@@ -13,7 +13,7 @@ import { IconButton, Spinner } from '@/components/ui';
 import { api } from '@/lib/api';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { closeSidePanel, isSidebarPinned } from '@/layout/side-panel-store';
-import { replaceConversation, useConversations } from './api';
+import { chatPath, replaceConversation, useConversations } from './api';
 import { ConversationList } from './ChatPage';
 import { ConversationView } from './ConversationView';
 import { NewChatDialog, type NewChatMode } from './NewChatDialog';
@@ -40,7 +40,7 @@ export default function ChatPanel() {
   const fromList = list?.find((c) => c.id === openId);
   const single = useQuery({
     queryKey: ['chat', 'conversation', openId],
-    queryFn: () => api<ChatConversation>(`/chat/conversations/${openId}`),
+    queryFn: () => api<ChatConversation>(`/chat/conversations/${encodeURIComponent(openId ?? '')}`),
     enabled: !!openId && !!list && !fromList,
     retry: false,
   });
@@ -54,7 +54,7 @@ export default function ChatPanel() {
   const conversation = fromList ?? single.data ?? null;
 
   const openFull = () => {
-    navigate(openId ? `/chat/${openId}` : '/chat');
+    navigate(openId ? chatPath(openId) : '/chat');
     if (mobile || !isSidebarPinned()) closeSidePanel();
   };
 

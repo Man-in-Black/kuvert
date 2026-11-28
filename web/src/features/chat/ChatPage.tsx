@@ -8,9 +8,12 @@ import { Button, Dropdown, EmptyState, IconButton, Input, Spinner } from '@/comp
 import { api, errorMessage } from '@/lib/api';
 import { cn, formatListDate } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
-import { useFeature } from '@/lib/queries';
+import { useAppInfo, useFeature } from '@/lib/queries';
+import { GuestBadge } from '@/components/GuestBadge';
 import { startAdhocMeeting } from '@/features/meet/store';
 import {
+  chatPath,
+  conversationGuest,
   conversationTitle,
   replaceConversation,
   sourceShort,
@@ -37,13 +40,14 @@ export default function ChatPage() {
   const qc = useQueryClient();
   const isMobile = useIsMobile();
   const [newChat, setNewChat] = useState<NewChatMode | null>(null);
+  const guest = !!useAppInfo().data?.user?.isGuest;
   const { data: list, isLoading, error } = useConversations();
 
   // Unterhaltung nicht in der Liste (z. B. leere Direktnachricht eines anderen) → einzeln laden
   const fromList = list?.find((c) => c.id === id);
   const single = useQuery({
     queryKey: ['chat', 'conversation', id],
-    queryFn: () => api<ChatConversation>(`/chat/conversations/${id}`),
+    queryFn: () => api<ChatConversation>(`/chat/conversations/${encodeURIComponent(id ?? '')}`),
     enabled: !!id && !!list && !fromList,
     retry: false,
   });
@@ -59,7 +63,7 @@ export default function ChatPage() {
       error={error}
       activeId={id}
       onNew={setNewChat}
-      onOpen={(cid, seq) => navigate(seq ? `/chat/${cid}?m=${seq}` : `/chat/${cid}`)}
+      onOpen={(cid, seq) => navigate(chatPath(cid, seq))}
     />
   );
 
@@ -88,9 +92,11 @@ export default function ChatPage() {
         <Button icon={<UserRound className="h-4 w-4" />} onClick={() => setNewChat('direct')}>
           Direktnachricht
         </Button>
-        <Button variant="primary" icon={<Users className="h-4 w-4" />} onClick={() => setNewChat('group')}>
-          Gruppe erstellen
-        </Button>
+        {!guest && (
+          <Button variant="primary" icon={<Users className="h-4 w-4" />} onClick={() => setNewChat('group')}>
+            Gruppe erstellen
+          </Button>
+        )}
       </div>
     </EmptyState>
   );
@@ -133,6 +139,8 @@ export function ConversationList({
   const me = useMe();
   const users = useUserMap();
   const meetEnabled = useFeature('meet');
+  // Gäste legen keine Gruppen an (der Server lehnt es ab)
+  const isGuest = !!useAppInfo().data?.user?.isGuest;
   const { data: connections } = useConnections();
   /** 'all' | 'kuvert' | Verbindungs-ID */
   const [source, setSource] = useState('all');
@@ -238,7 +246,7 @@ export function ConversationList({
           }
           items={[
             { label: 'Neue Direktnachricht', icon: <UserRound />, onClick: () => onNew('direct') },
-            { label: 'Neue Gruppe', icon: <Users />, onClick: () => onNew('group') },
+            ...(isGuest ? [] : [{ label: 'Neue Gruppe', icon: <Users />, onClick: () => onNew('group') }]),
             ...(meetEnabled
               ? [{ divider: true, label: '' }, { label: 'Spontanmeeting starten', icon: <Zap />, onClick: () => void startAdhocMeeting({ video: true }) }]
               : []),
@@ -340,6 +348,7 @@ export function ConversationList({
                 >
                   <span className="flex items-baseline gap-2 text-xs text-muted">
                     <span className="min-w-0 flex-1 truncate font-medium text-fg">
+                      {users.get(m.senderId ?? '')?.guest && <GuestBadge className="mr-1 align-middle" />}
                       {users.get(m.senderId ?? '')?.name ?? m.senderName ?? 'Unbekannt'}
                       {c && c.kind === 'group' && <span className="font-normal text-muted"> in {c.name}</span>}
                       {c?.source && <span className="font-normal text-subtle"> · {sourceShort(c.source.type)}</span>}
@@ -433,6 +442,7 @@ function ConversationRow({ c, me, users, active, onClick }: { c: ChatConversatio
       <ConversationAvatar conversation={c} users={users} me={me} size={42} />
       <span className="min-w-0 flex-1">
         <span className="flex items-baseline gap-2">
+          {conversationGuest(c, me, users) && <GuestBadge className="self-center" />}
           <span className={cn('min-w-0 flex-1 truncate text-sm', unread ? 'font-semibold' : 'font-medium', active && 'text-primary')}>{conversationTitle(c, me, users)}</span>
           {c.source && (
             <span className="shrink-0 rounded px-1 text-[10px] font-medium leading-4 text-muted ring-1 ring-border" title={c.source.label}>
