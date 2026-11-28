@@ -26,6 +26,8 @@ services:
       MEILI_ENV: production
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?Bitte MEILI_MASTER_KEY in der .env setzen (z. B. mit openssl rand -hex 32)}
       MEILI_NO_ANALYTICS: "true"
+      # Ohne WARN protokolliert Meilisearch jede einzelne HTTP-Anfrage des Indexers
+      MEILI_LOG_LEVEL: ${MEILI_LOG_LEVEL:-WARN}
     volumes:
       - meili-data:/meili_data
 
