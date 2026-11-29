@@ -28,6 +28,7 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { calKey, calKeyOf, getEvent, invalidateEvents, updateEvent, useCalendars, useEvents, type AccountError } from './api';
 import { EventDetails } from './EventDetails';
+import { eventMeta, renderEventContent } from './EventContent';
 import { EventEditor, type EditorInit } from './EventEditor';
 import { MiniMonth } from './MiniMonth';
 import { followingMoveInput, isFirstOccurrence, isOccurrence, isRecurring, seriesMovePatch, splitSeries, useSeriesScope, type SeriesScope } from './series';
@@ -159,7 +160,7 @@ export default function CalendarPage() {
           ev.myResponse === 'needsAction' && !ev.isOrganizer ? 'is-pending' : '',
           isRecurring(ev) ? (ev.isException ? 'is-recurring is-exception' : 'is-recurring') : '',
         ].filter(Boolean),
-        extendedProps: { ev },
+        extendedProps: { ev, meta: eventMeta(ev) },
       });
     }
     return out;
@@ -274,6 +275,7 @@ export default function CalendarPage() {
     eventTimeFormat: { hour: '2-digit', minute: '2-digit', hour12: false },
     slotLabelFormat: { hour: '2-digit', minute: '2-digit', hour12: false },
     eventClick: onEventClick,
+    eventContent: renderEventContent,
     eventDidMount: ({ event, el }) => {
       const ev = event.extendedProps.ev as CalendarEvent | undefined;
       if (ev && isRecurring(ev)) el.title = `${event.title} · ${ev.isException ? 'einzeln geänderter Serientermin' : 'Serientermin'}`;

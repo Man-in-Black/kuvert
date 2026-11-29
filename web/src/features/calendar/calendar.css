@@ -178,3 +178,51 @@
 .kuvert-cal .fc-list-event.is-exception {
   --k-repeat-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m17 2 4 4-4 4'/%3E%3Cpath d='M3 11v-1a4 4 0 0 1 4-4h14'/%3E%3Cpath d='m7 22-4-4 4-4'/%3E%3Cpath d='M21 13v1a4 4 0 0 1-4 4H3'/%3E%3Cpath d='M3 3l18 18'/%3E%3C/svg%3E");
 }
+
+/* Terminkacheln (Woche/Tag): Ort, Online-Besprechung, Organisator unter dem Titel.
+   Spaltenumbruch + overflow: Zeilen, die nicht mehr passen, rutschen in eine zweite, unsichtbare
+   Spalte und verschwinden ganz, statt halb angeschnitten zu werden. */
+.kuvert-cal .fc-timegrid-event .k-ev-body {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  overflow: hidden;
+}
+
+.kuvert-cal .fc-timegrid-event .k-ev-body > * {
+  flex: none;
+  width: 100%;
+}
+
+.kuvert-cal .k-ev-meta {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 1px;
+  font-size: 0.9em;
+  line-height: 1.35;
+  opacity: 0.9;
+  white-space: nowrap;
+}
+
+.kuvert-cal .fc-event-title + .k-ev-meta {
+  margin-top: 3px;
+}
+
+.kuvert-cal .k-ev-meta svg {
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+}
+
+.kuvert-cal .k-ev-meta span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Kurze Termine (einzeilig): kein Platz für Zusatzangaben */
+.kuvert-cal .fc-timegrid-event-short .k-ev-meta {
+  display: none;
+}
