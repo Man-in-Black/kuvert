@@ -3,12 +3,13 @@
  * Seiten per Mail weitergeben (Link oder Inhalt).
  * Zustand steckt in der URL: /wiki?book=3&page=42 bzw. /wiki?q=VPN&type=page&p=2
  */
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { toast } from 'sonner';
-import { ArrowLeft, BookOpen, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, FileText, FolderOpen, Library, Link2, Mail, Search, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, FileText, FolderOpen, Library, Link2, Mail, MessagesSquare, Search, X } from 'lucide-react';
 import type { BookStackItem, BookStackItemType, BookStackPage as Page } from '@kuvert/shared';
 import { errorMessage } from '@/lib/api';
+import { useFeature } from '@/lib/queries';
 import { cn, escapeHtml } from '@/lib/utils';
 import { Badge, Button, Card, Dropdown, EmptyState, IconButton, Input, Select, Skeleton } from '@/components/ui';
 import { openCompose } from '@/features/mail/compose-api';
@@ -16,6 +17,9 @@ import { sanitizeFragment } from '@/features/mail/sanitize';
 import { TYPE_LABEL, useBookStackBook, useBookStackBooks, useBookStackConfig, useBookStackPage, useBookStackSearch } from './api';
 import { BookStackSetup } from './BookStackSettings';
 import './bookstack.css';
+
+// Chat-Dialog erst beim Öffnen nachladen (Chat-Modul kann abgeschaltet sein)
+const SendToChatLazy = lazy(() => import('@/features/chat/SendToChatDialog').then((m) => ({ default: m.SendToChatDialog })));
 
 const PAGE_SIZE = 25;
 
@@ -464,7 +468,12 @@ function PageView({ id, onClose, onBook }: { id: number; onClose: () => void; on
 /** Link-HTML für Mails */
 export const pageLinkHtml = (p: { name: string; url: string }) => `<a href="${escapeHtml(p.url)}">${escapeHtml(p.name)}</a>`;
 
+/** Seitenlink als Chat-Markdown – eckige Klammern im Titel würden den Link zerbrechen (der Parser kennt darin keine Escapes) */
+const pageLinkMarkdown = (p: { name: string; url: string }) => `📘 [${p.name.replace(/\[/g, '(').replace(/\]/g, ')')}](${p.url})`;
+
 function PageActions({ page: p }: { page: Page }) {
+  const chatEnabled = useFeature('chat');
+  const [toChat, setToChat] = useState(false);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(p.url);
@@ -490,9 +499,29 @@ function PageActions({ page: p }: { page: Page }) {
           },
         ]}
       />
+      {chatEnabled && (
+        <Button size="sm" icon={<MessagesSquare className="h-4 w-4" />} onClick={() => setToChat(true)}>
+          In Chat senden
+        </Button>
+      )}
       <Button size="sm" icon={<Copy className="h-4 w-4" />} onClick={() => void copy()}>
         Link kopieren
       </Button>
+      {toChat && (
+        <Suspense fallback={null}>
+          <SendToChatLazy
+            open
+            onClose={() => setToChat(false)}
+            title="Wiki-Seite in Chat senden"
+            message={pageLinkMarkdown(p)}
+            preview={
+              <span className="inline-flex items-center gap-2">
+                <FileText className="h-4 w-4 shrink-0 text-primary" /> {p.name}
+              </span>
+            }
+          />
+        </Suspense>
+      )}
       <a
         href={p.url}
         target="_blank"

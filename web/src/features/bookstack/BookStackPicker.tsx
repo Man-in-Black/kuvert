@@ -100,7 +100,7 @@ export function BookStackPicker({ open, onClose, insertLink }: LinkSourceDialogP
       ) : !config.configured ? (
         <BookStackSetup />
       ) : (
-        <div className="-m-5 flex h-[calc(100%+2.5rem)] flex-col">
+        <div className="-mx-5 -mb-5 -mt-1 flex h-[calc(100%+1.5rem)] flex-col">
           <div className="grid shrink-0 gap-2 border-b border-border px-4 py-2.5 sm:grid-cols-[1fr_14rem]">
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />

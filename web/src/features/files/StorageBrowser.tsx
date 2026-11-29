@@ -98,7 +98,7 @@ export function StoragePickerDialog({ open, onClose, mode, title, multiple, onPi
           Verbinde OneDrive, Google Drive oder Nextcloud in den Kontoeinstellungen.
         </EmptyState>
       ) : (
-        <div className="-m-5 flex h-[calc(100%+2.5rem)] flex-col">
+        <div className="-mx-5 -mb-5 -mt-1 flex h-[calc(100%+1.5rem)] flex-col">
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
             {accounts.length > 1 && (
               <Select className="w-52" value={nav.accountId} onChange={(e) => nav.setAccountId(e.target.value)}>
