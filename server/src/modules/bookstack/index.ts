@@ -2,7 +2,6 @@
  * BookStack-Integration (https://www.bookstackapp.com):
  *  - Wiki durchsuchen, Bücher/Kapitel/Seiten durchblättern und Seiten lesen
  *  - Seitenlinks im Editor einfügen
- *  - Mails als Wiki-Seite ablegen (inkl. eingebetteter Bilder und Anhänge)
  *  - Wissensquelle für den KI-Chat („Wiki durchsuchen“)
  *
  * Jeder Benutzer hinterlegt seinen persönlichen API-Token (ID + Secret), damit die Berechtigungen
@@ -17,7 +16,6 @@ import type {
   BookStackItemType,
   BookStackPage,
   BookStackPageRef,
-  BookStackSaveResult,
   BookStackSearchResult,
   BookStackUserConfig,
 } from '@kuvert/shared';
@@ -28,7 +26,7 @@ import { defineModule } from '../../core/module.js';
 import { kvSection, userTableSection } from '../../core/config-transfer.js';
 import { requireAdmin } from '../../routes/admin.js';
 import { parse } from '../../routes/util.js';
-import { BookStackClient, MAX_ATTACHMENT_BYTES, normalizeBookStackUrl } from './client.js';
+import { BookStackClient, normalizeBookStackUrl } from './client.js';
 import { adminConfig, credentials, migrations } from './store.js';
 
 type IdParams = { Params: { id: string } };
@@ -178,28 +176,10 @@ async function knowledgeSearch(userId: string, query: string, limit: number): Pr
   });
 }
 
-/* ───────────────────────────── Mail als Seite ───────────────────────────── */
-
-const MAX_INLINE_IMAGE = 5 * 1024 * 1024;
-const MAX_INLINE_TOTAL = 15 * 1024 * 1024;
-
-const saveMailSchema = z.object({
-  mail: z.object({ accountId: z.string().max(500), folderId: z.string().max(2000), messageId: z.string().max(2000) }),
-  bookId: z.number().int().positive(),
-  chapterId: z.number().int().positive().nullable().optional(),
-  name: z.string().trim().min(1).max(255),
-  html: z.string().max(3 * 1024 * 1024),
-  inline: z.array(z.object({ contentId: z.string().max(500), attachmentId: z.string().max(2000) })).max(50).optional(),
-  attachmentIds: z.array(z.string().max(2000)).max(50).optional(),
-  tags: z.array(z.object({ name: z.string().trim().min(1).max(255), value: z.string().max(255).optional() })).max(30).optional(),
-});
-
-const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 export default defineModule({
   id: 'bookstack',
   name: 'BookStack',
-  description: 'Wiki durchsuchen, Seitenlinks einfügen, Mails als Wiki-Seite ablegen und das Wiki im KI-Chat nutzen',
+  description: 'Wiki durchsuchen, Seitenlinks einfügen und das Wiki im KI-Chat nutzen',
   migrations,
   configSections: [
     kvSection({
@@ -388,62 +368,6 @@ export default defineModule({
         updatedAt: p.updated_at ?? null,
         updatedBy: typeof p.updated_by === 'object' && p.updated_by ? (p.updated_by.name ?? null) : null,
       };
-    });
-
-    /* ═════════════════════════════ Mail als Seite ablegen ═════════════════════════════ */
-
-    app.post('/pages/from-mail', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req): Promise<BookStackSaveResult> => {
-      const b = parse(saveMailSchema, req.body);
-      const c = credentials.client(req.user.id);
-      const ref = b.mail;
-      // Zugriff auf das Mailkonto vor dem Anlegen prüfen (sonst entstünde eine Seite ohne die gewünschten Anhänge)
-      if (b.inline?.length || b.attachmentIds?.length) ctx.accounts.require(req.user.id, ref.accountId, 'mail');
-      const load =(attachmentId: string) => ctx.mail.getAttachment(req.user.id, ref.accountId, ref.folderId, ref.messageId, attachmentId);
-
-      // Eingebettete Bilder (cid:) als data:-URI – BookStack legt sie beim Speichern in der eigenen Bildergalerie ab
-      let html = b.html;
-      let inlineTotal = 0;
-      for (const img of b.inline ?? []) {
-        const file = await load(img.attachmentId).catch(() => null);
-        const type = file?.contentType?.split(';')[0]?.trim().toLowerCase() ?? '';
-        const ok = file && /^image\/(png|jpe?g|gif|webp)$/.test(type) && file.data.length <= MAX_INLINE_IMAGE && inlineTotal + file.data.length <= MAX_INLINE_TOTAL;
-        const re = new RegExp(`cid:(?:<|%3C)?${escapeRegExp(img.contentId)}(?:>|%3E)?`, 'gi');
-        if (ok) {
-          inlineTotal += file.data.length;
-          html = html.replace(re, `data:${type};base64,${file.data.toString('base64')}`);
-        } else {
-          html = html.replace(re, '');
-        }
-      }
-
-      const page = await c.post<RawPage>('pages', {
-        ...(b.chapterId ? { chapter_id: b.chapterId } : { book_id: b.bookId }),
-        name: b.name,
-        html,
-        tags: (b.tags ?? []).map((t) => ({ name: t.name, value: t.value ?? '' })),
-      });
-
-      // Anhänge nacheinander hochladen; einzelne Fehler brechen die Ablage nicht ab
-      const failed: string[] = [];
-      for (const attachmentId of b.attachmentIds ?? []) {
-        let filename = 'Anhang';
-        try {
-          const file = await load(attachmentId);
-          filename = file.filename || filename;
-          if (file.data.length > MAX_ATTACHMENT_BYTES()) throw new BadRequestError('zu groß');
-          const form = new FormData();
-          form.append('name', filename);
-          form.append('uploaded_to', String(page.id));
-          form.append('file', new Blob([new Uint8Array(file.data)], { type: file.contentType || 'application/octet-stream' }), filename);
-          await c.upload<unknown>('attachments', form);
-        } catch (err) {
-          req.log.warn({ err, attachmentId }, 'BookStack: Anhang nicht hochgeladen');
-          failed.push(filename);
-        }
-      }
-
-      audit.log('bookstack.page_from_mail', { req, details: { pageId: page.id, bookId: b.bookId, chapterId: b.chapterId ?? null, attachments: (b.attachmentIds ?? []).length } });
-      return { id: page.id, name: page.name, url: pageUrl(c.baseUrl, page), failedAttachments: failed };
     });
   },
 });

@@ -119,11 +119,10 @@ Anbindung an das Wiki [BookStack](https://www.bookstackapp.com) über dessen RES
 
 | Wo | Funktion |
 |---|---|
-| **Bereich „Wiki“** (Menü links) | Bücher mit Kapiteln und Seiten durchblättern, im Wiki suchen (Seiten, Kapitel, Bücher), Seiten lesen (mit Tags, Buch › Kapitel, letzter Änderung), **per Mail senden** – als Link oder mit dem Seiteninhalt –, Link kopieren und in BookStack öffnen. Deep-Links: `/wiki?book=3&page=42`, `/wiki?q=VPN` |
+| **Bereich „Wiki“** (Menü links) | Bücher mit Kapiteln und Seiten durchblättern, im Wiki suchen (Seiten, Kapitel, Bücher), Seiten lesen (mit Tags, Buch › Kapitel, letzter Änderung), **per Mail senden** – als Link oder mit dem Seiteninhalt –, **in einen Chat senden**, Link kopieren und in BookStack öffnen. Deep-Links: `/wiki?book=3&page=42`, `/wiki?q=VPN` |
 | **Befehlspalette** (Strg/⌘+K) | Passende Wiki-Seiten erscheinen beim Tippen, „Im Wiki suchen“ öffnet die volle Suche |
 | **Editor** (*Anhängen → Aus BookStack …*) | Seiten suchen oder im Buch auswählen und als **Link** einfügen (mehrere auf einmal, Doppelklick fügt direkt ein) |
 | **Team-Chat** (*Anhängen → Wiki-Seite verlinken …*) | Derselbe Auswahldialog – die Seiten landen als Links in der Nachricht (auch in Mattermost, Nextcloud Talk und Teams) |
-| **Nachrichtenansicht** (Buch-Symbol) | Mail **als Wiki-Seite ablegen**: Buch und Kapitel wählen, Titel, Schlagworte (`Name: Wert`), Kopf mit Absender/Empfängern/Datum, eingebettete Bilder werden übernommen, Anhänge auf Wunsch als Dateianhänge der Seite. Externe Bilder werden entfernt |
 | **KI-Chat** (Schalter „Wiki“) | Die KI sucht zu jeder Frage passende Seiten (die Stichwörter wählt das Modell), liest die besten vier im Volltext und zitiert sie mit Nummern; die Zitate führen direkt zur Seite in BookStack. Kombinierbar mit „Postfach durchsuchen“ |
 | **Einstellungen → BookStack** | Eigener API-Token (Token-ID + Secret) |
 
@@ -145,7 +144,7 @@ Anbindung an das Wiki [BookStack](https://www.bookstackapp.com) über dessen RES
 - Bilder in Wiki-Seiten lädt der Browser direkt von BookStack – mit der Speicheroption `local_secure` erscheinen
   sie nur, wenn man im selben Browser auch in BookStack angemeldet ist.
 - BookStack-API-Tokens laufen ab (Standard: ein Jahr) – danach in BookStack verlängern und neu hinterlegen.
-- Abgelegte Mails landen im Audit-Log (Seite, Buch, Anzahl Anhänge).
+- Kuvert liest nur aus BookStack und legt dort nichts an – Leserechte in BookStack genügen.
 
 ## 3CX (Click-to-Call, eingehende Anrufe)
 

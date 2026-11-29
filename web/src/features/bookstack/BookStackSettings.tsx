@@ -88,7 +88,7 @@ export function BookStackSetup() {
         </span>
         <h2 className="text-lg font-semibold tracking-tight">BookStack verbinden</h2>
         <p className="mt-2 max-w-sm text-sm leading-relaxed text-muted">
-          Durchsuche das Wiki, füge Seitenlinks in Mails ein und lege Mails als Wiki-Seite ab. Dein persönlicher Token sorgt dafür, dass du nur siehst, was
+          Durchsuche das Wiki, füge Seitenlinks in Mails und Chats ein und nutze das Wiki im KI-Chat. Dein persönlicher Token sorgt dafür, dass du nur siehst, was
           du in BookStack sehen darfst.
         </p>
       </div>
@@ -119,7 +119,7 @@ export function BookStackSettingsSection() {
 
   return (
     <div className="space-y-6">
-      <PageHeader icon={<BookOpen />} title="BookStack" description="Wiki durchsuchen, Seitenlinks in Mails einfügen, Mails als Wiki-Seite ablegen und das Wiki im KI-Chat nutzen." />
+      <PageHeader icon={<BookOpen />} title="BookStack" description="Wiki durchsuchen, Seitenlinks in Mails einfügen und das Wiki im KI-Chat nutzen." />
       {isLoading || !config ? (
         <Skeleton className="h-40 w-full rounded-2xl" />
       ) : !config.enabled ? (
@@ -157,7 +157,7 @@ export function BookStackSettingsSection() {
                 <strong className="text-fg">Anhängen → Wiki-Seite verlinken …</strong> Links auf Wiki-Seiten einfügen.
               </li>
               <li>
-                In einer Mail über das Buch-Symbol die Mail als <strong className="text-fg">Wiki-Seite ablegen</strong> – auf Wunsch mit Anhängen.
+                Eine Wiki-Seite per Mail versenden oder mit <strong className="text-fg">In Chat senden</strong> in eine Unterhaltung stellen.
               </li>
               <li>
                 Im KI-Chat <strong className="text-fg">Wiki durchsuchen</strong> einschalten: Die KI beantwortet Fragen dann mit Seiten aus BookStack als Quellen.

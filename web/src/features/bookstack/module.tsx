@@ -1,7 +1,7 @@
 /**
  * BookStack: eigener Bereich „Wiki“ (Bücher durchblättern, suchen, Seiten lesen und per Mail senden),
- * Seitenlinks im Editor („Anhängen → Aus BookStack …“) und im Chat („Anhängen → Wiki-Seite verlinken …“) einfügen, Mails als Wiki-Seite ablegen
- * (Buch-Symbol in der Nachrichtenansicht) und Benutzer-Einstellungen (persönlicher API-Token).
+ * Seitenlinks im Editor („Anhängen → Aus BookStack …“) und im Chat („Anhängen → Wiki-Seite verlinken …“) einfügen
+ * und Benutzer-Einstellungen (persönlicher API-Token).
  * Die Admin-Einstellungen stecken in einem eigenen Modul, da sie auch bei deaktiviertem Feature
  * erreichbar sein müssen. Den KI-Chat erweitert das Wiki über den Schalter „Wiki durchsuchen“.
  */
@@ -9,13 +9,12 @@ import { lazy, Suspense } from 'react';
 import { BookOpen } from 'lucide-react';
 import type { LinkSourceDialogProps, WebModule } from '@/modules/types';
 import { Skeleton } from '@/components/ui';
-import type { AttachSourceDialogProps, MessageExtensionProps } from '@/features/mail/extension-types';
+import type { AttachSourceDialogProps } from '@/features/mail/extension-types';
 
 const PageLazy = lazy(() => import('./BookStackPage').then((m) => ({ default: m.BookStackPage })));
 const SettingsLazy = lazy(() => import('./BookStackSettings').then((m) => ({ default: m.BookStackSettingsSection })));
 const AdminLazy = lazy(() => import('./BookStackSettings').then((m) => ({ default: m.BookStackAdminSection })));
 const PickerLazy = lazy(() => import('./BookStackPicker').then((m) => ({ default: m.BookStackPicker })));
-const SaveLazy = lazy(() => import('./SaveToBookStack').then((m) => ({ default: m.SaveToBookStackAction })));
 
 const Fallback = () => <Skeleton className="h-40 w-full rounded-2xl" />;
 
@@ -53,14 +52,6 @@ function BookStackPickerDialog(props: AttachSourceDialogProps | LinkSourceDialog
   );
 }
 
-function SaveToBookStack(props: MessageExtensionProps) {
-  return (
-    <Suspense fallback={null}>
-      <SaveLazy {...props} />
-    </Suspense>
-  );
-}
-
 export const bookstackAdminModule: WebModule = {
   id: 'bookstack-admin',
   isActive: ({ app }) => !!app.user?.isAdmin && app.modules.some((m) => m.id === 'bookstack'),
@@ -75,7 +66,6 @@ const mod: WebModule = {
   settings: [{ id: 'bookstack', label: 'BookStack', icon: BookOpen, order: 67, component: BookStackSettings }],
   composerAttachSources: [{ id: 'bookstack', label: 'Aus BookStack …', icon: <BookOpen />, dialog: BookStackPickerDialog }],
   chatLinkSources: [{ id: 'bookstack', label: 'Wiki-Seite verlinken …', icon: <BookOpen />, dialog: BookStackPickerDialog }],
-  messageActions: [SaveToBookStack],
 };
 
 export default mod;

@@ -1,6 +1,6 @@
 /**
- * Typen der BookStack-Anbindung: Wiki durchsuchen und lesen, Seitenlinks in Mails einfügen,
- * Mails als Wiki-Seite ablegen und das Wiki als Quelle für den KI-Chat.
+ * Typen der BookStack-Anbindung: Wiki durchsuchen und lesen, Seitenlinks in Mails einfügen
+ * und das Wiki als Quelle für den KI-Chat.
  */
 
 export interface BookStackAdminConfig {
@@ -84,27 +84,4 @@ export interface BookStackPage {
   tags: { name: string; value: string }[];
   updatedAt: string | null;
   updatedBy: string | null;
-}
-
-/** Mail als Wiki-Seite ablegen */
-export interface BookStackSaveMailRequest {
-  mail: { accountId: string; folderId: string; messageId: string };
-  bookId: number;
-  chapterId?: number | null;
-  name: string;
-  /** Bereinigter Seiteninhalt (HTML, im Browser aus der Mail erzeugt; cid:-Bilder bleiben als Verweis) */
-  html: string;
-  /** Eingebettete Bilder (cid:) – der Server lädt sie aus der Mail und bettet sie als Bild ein */
-  inline?: { contentId: string; attachmentId: string }[];
-  /** Diese Anhänge der Mail als Dateianhänge der Seite hochladen */
-  attachmentIds?: string[];
-  tags?: { name: string; value?: string }[];
-}
-
-export interface BookStackSaveResult {
-  id: number;
-  name: string;
-  url: string;
-  /** Anhänge, die nicht hochgeladen werden konnten */
-  failedAttachments: string[];
 }

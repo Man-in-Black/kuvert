@@ -4,7 +4,6 @@
  * je Benutzer (in BookStack unter „Mein Konto → Zugriff & Sicherheit → API-Token“, benötigt die
  * Rolle mit der Berechtigung „Auf System-API zugreifen“). Fehler kommen als { error: { message, code } }.
  */
-import { config } from '../../config.js';
 import { AppError, BadRequestError, HttpError } from '../../core/errors.js';
 import { safeFetch } from '../../core/safe-fetch.js';
 
@@ -45,12 +44,6 @@ type Query = Record<string, string | number | boolean | undefined | null>;
 /** Obergrenze für JSON-Antworten einer benutzerdefinierten Adresse (Seiten enthalten HTML) */
 const MAX_JSON_BYTES = 10 * 1024 * 1024;
 
-/** FormData als fertigen Multipart-Body (safeFetch erwartet String/Buffer) */
-async function multipart(form: FormData): Promise<{ body: Buffer; contentType: string }> {
-  const req = new Request('http://localhost/', { method: 'POST', body: form });
-  return { body: Buffer.from(await req.arrayBuffer()), contentType: req.headers.get('content-type') ?? 'multipart/form-data' };
-}
-
 export class BookStackClient {
   /** restricted: URL stammt vom Benutzer (eigene Adresse) → nur erlaubte Ziele, keine Antwortinhalte in Fehlern */
   constructor(
@@ -65,24 +58,13 @@ export class BookStackClient {
     return u.toString();
   }
 
-  async fetch(path: string, opts: { query?: Query; method?: string; body?: FormData; json?: unknown; timeoutMs?: number } = {}): Promise<Response> {
+  /** Nur lesende Anfragen (GET) – Kuvert schreibt nichts nach BookStack */
+  async fetch(path: string, opts: { query?: Query; timeoutMs?: number } = {}): Promise<Response> {
     const headers: Record<string, string> = { Authorization: `Token ${this.token}`, Accept: 'application/json' };
-    let body: FormData | string | Buffer | undefined = opts.body;
-    if (opts.json !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      body = JSON.stringify(opts.json);
-    }
-    if (this.restricted && body instanceof FormData) {
-      const m = await multipart(body);
-      headers['Content-Type'] = m.contentType;
-      body = m.body;
-    }
     let res: Response;
     try {
-      const init = { method: opts.method ?? (body ? 'POST' : 'GET'), headers, body, redirect: 'manual' as const, signal: AbortSignal.timeout(opts.timeoutMs ?? 30_000) };
-      res = this.restricted
-        ? await safeFetch(this.url(path, opts.query), { ...init, body: init.body as Buffer | string | undefined, maxBytes: MAX_JSON_BYTES })
-        : await fetch(this.url(path, opts.query), init);
+      const init = { method: 'GET', headers, redirect: 'manual' as const, signal: AbortSignal.timeout(opts.timeoutMs ?? 30_000) };
+      res = this.restricted ? await safeFetch(this.url(path, opts.query), { ...init, maxBytes: MAX_JSON_BYTES }) : await fetch(this.url(path, opts.query), init);
     } catch (err) {
       if (err instanceof AppError) throw err;
       throw new AppError(502, 'bookstack_unreachable', `BookStack nicht erreichbar: ${(err as Error).message}`);
@@ -102,8 +84,6 @@ export class BookStackClient {
         throw new AppError(403, 'bookstack_forbidden', `BookStack: keine Berechtigung${detail ? ` – ${detail}` : ''}`);
       case 404:
         throw new AppError(404, 'not_found', `BookStack: nicht gefunden${detail ? ` – ${detail}` : ''}`);
-      case 413:
-        throw new BadRequestError('BookStack: Datei zu groß');
       case 422:
       case 400:
         throw new BadRequestError(`BookStack: ${detail || 'ungültige Anfrage'}`);
@@ -124,16 +104,6 @@ export class BookStackClient {
     return res.text();
   }
 
-  async post<T>(path: string, json: unknown): Promise<T> {
-    const res = await this.fetch(path, { method: 'POST', json });
-    return (await res.json()) as T;
-  }
-
-  async upload<T>(path: string, form: FormData): Promise<T> {
-    const res = await this.fetch(path, { method: 'POST', body: form, timeoutMs: 120_000 });
-    return (await res.json()) as T;
-  }
-
   /** Alle Einträge einer Liste (count max. 500 je Seite laut API) */
   async all<T>(path: string, query?: Query, max = 2000): Promise<T[]> {
     const out: T[] = [];
@@ -145,6 +115,3 @@ export class BookStackClient {
     return out;
   }
 }
-
-/** Maximale Größe eines Anhangs, der an BookStack geht (wie Uploads, mindestens 50 MB) */
-export const MAX_ATTACHMENT_BYTES = () => Math.max(50, config.uploadMaxMb) * 1024 * 1024;
