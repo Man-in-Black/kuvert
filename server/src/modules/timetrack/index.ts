@@ -10,8 +10,10 @@ import type { TtAdminSettings, TtEntryList, TtKimaiTestResult, TtReport, TtRepor
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { defineModule } from '../../core/module.js';
+import { kvSection, parseSection, tryDecrypt, type ConfigSection } from '../../core/config-transfer.js';
+import { kv } from '../../core/db.js';
 import { parse } from '../../routes/util.js';
-import { KimaiClient, importStatus, kimaiConn, startKimaiImport } from './kimai.js';
+import { KimaiClient, importStatus, kimaiConn, normalizeKimaiUrl, startKimaiImport } from './kimai.js';
 import { cleanTagList, entries, masterData, migrations, ROUND_START_OPTIONS, ROUND_UP_OPTIONS, roundDownStart, toIso, ttAdmin, ttSettings } from './store.js';
 import { isAdminReq, requireAdmin } from '../../routes/admin.js';
 
@@ -149,8 +151,64 @@ const csvCell = (v: unknown) => {
   return /[;"\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
 
+/** Export/Import: zentrale Vorgaben (System), persönliche Einstellungen und Kimai-Zugang (Benutzer) */
+const configSections: ConfigSection[] = [
+  // ttAdmin.get() prüft jeden Wert beim Lesen – ungültige fallen auf die Vorgabe zurück
+  kvSection({
+    id: 'timetrack.admin',
+    label: 'Zeiterfassung: zentrale Vorgaben',
+    order: 160,
+    kvScope: 'timetrack',
+    key: 'admin',
+    schema: z.record(z.string().max(100), z.unknown()).refine((v) => JSON.stringify(v).length <= 16_384, 'zu groß'),
+  }),
+  {
+    id: 'timetrack.settings',
+    label: 'Zeiterfassung: persönliche Einstellungen',
+    scope: 'user',
+    order: 160,
+    export({ userId }) {
+      const v = kv.get<Record<string, unknown>>('timetrack.settings', userId);
+      return v ? { data: v } : undefined;
+    },
+    import(payload, ctx) {
+      const v = parseSection(
+        z.object({
+          roundUp: z.number().int().refine((n) => (ROUND_UP_OPTIONS as readonly number[]).includes(n)).optional().catch(undefined),
+          roundStart: z.number().int().refine((n) => (ROUND_START_OPTIONS as readonly number[]).includes(n)).optional().catch(undefined),
+          quickTags: z.array(z.string().max(100)).max(8).optional().catch(undefined),
+        }),
+        payload.data,
+        'Zeiterfassung',
+      );
+      ttSettings.set(ctx.userId, { ...v, quickTags: v.quickTags ? cleanTagList(v.quickTags) : undefined });
+    },
+  },
+  {
+    id: 'timetrack.kimai',
+    label: 'Zeiterfassung: Kimai-Zugang',
+    scope: 'user',
+    order: 161,
+    hasSecrets: true,
+    export({ userId }) {
+      const s = kv.get<{ baseUrl: string; username: string | null; tokenEnc: string }>('timetrack.kimai', userId);
+      if (!s) return undefined;
+      const token = tryDecrypt(s.tokenEnc);
+      return { data: { baseUrl: s.baseUrl, username: s.username }, secrets: token ? { token } : undefined };
+    },
+    import(payload, ctx) {
+      const v = parseSection(z.object({ baseUrl: z.string().max(2000), username: z.string().max(200).nullable() }), payload.data, 'Kimai');
+      const token = (payload.secrets as { token?: unknown } | undefined)?.token;
+      // Ohne Token bleibt ein vorhandener Zugang unverändert (der gespeicherte Token geht nie an eine neue Adresse)
+      if (typeof token !== 'string' || !token) return ctx.warn('Kimai-Zugang übersprungen (ohne Zugangsdaten)');
+      kimaiConn.save(ctx.userId, { baseUrl: normalizeKimaiUrl(v.baseUrl), username: v.username, token });
+    },
+  },
+];
+
 export default defineModule({
   id: 'timetrack',
+  configSections,
   name: 'Zeiterfassung',
   description: 'Zeiterfassung mit Timer, Kunden/Projekten/Tätigkeiten und Kimai-Import',
   features: ['timetrack'],

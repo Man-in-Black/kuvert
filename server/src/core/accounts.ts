@@ -129,16 +129,22 @@ export class AccountService {
 
   /* ───────────── Schreiben ───────────── */
 
-  create(userId: string, type: string, setup: AccountSetupResult): AccountRecord {
+  /** opts (Konfigurationsimport): ID, Status und Reihenfolge übernehmen */
+  create(
+    userId: string,
+    type: string,
+    setup: AccountSetupResult,
+    opts: { id?: string; enabled?: boolean; status?: AccountStatus; statusMessage?: string | null; sort?: number } = {},
+  ): AccountRecord {
     const def = this.registry.getAccountType(type);
     if (!def) throw new AppError(400, 'unknown_type', `Unbekannter Kontotyp: ${type}`);
     const existing = this.list(userId);
-    const id = uuid();
+    const id = opts.id ?? uuid();
     const color = setup.color ?? PALETTE[existing.length % PALETTE.length];
     getDb()
       .prepare(
-        `INSERT INTO accounts (id, user_id, type, name, email, color, config_json, settings_json, secrets_enc, sort)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO accounts (id, user_id, type, name, email, color, config_json, settings_json, secrets_enc, sort, enabled, status, status_message)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -150,7 +156,10 @@ export class AccountService {
         JSON.stringify(setup.config ?? {}),
         JSON.stringify({ ...DEFAULT_SETTINGS, ...(setup.settings ?? {}) }),
         encryptJson(setup.secrets),
-        existing.length,
+        opts.sort ?? existing.length,
+        opts.enabled === false ? 0 : 1,
+        opts.status ?? 'ok',
+        opts.statusMessage ?? null,
       );
     const acc = this.findById(id)!;
     this.bus.internal.emit('account.created', acc);

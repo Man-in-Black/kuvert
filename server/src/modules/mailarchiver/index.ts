@@ -21,6 +21,7 @@ import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { emlFilename } from '../../core/mime.js';
 import { defineModule } from '../../core/module.js';
+import { kvSection, userTableSection } from '../../core/config-transfer.js';
 import { uploads } from '../../core/uploads.js';
 import { requireAdmin } from '../../routes/admin.js';
 import { parse, sendFile } from '../../routes/util.js';
@@ -59,6 +60,26 @@ async function loadEml(client: ArchiverClient, id: string) {
 
 export default defineModule({
   id: 'mailarchiver',
+  configSections: [
+    kvSection({
+      id: 'mailarchiver.admin',
+      label: 'Mail-Archiv: Anbindung',
+      order: 130,
+      kvScope: 'mailarchiver',
+      key: 'admin',
+      schema: z.object({ enabled: z.boolean(), baseUrl: z.string().max(2000) }),
+      apply: (v) => adminConfig.set({ enabled: v.enabled, baseUrl: v.baseUrl.trim() ? normalizeArchiverUrl(v.baseUrl) : '' }),
+    }),
+    userTableSection({
+      id: 'mailarchiver.credentials',
+      label: 'Mail-Archiv: persönlicher Zugang',
+      order: 130,
+      table: 'mailarchiver_credentials',
+      conflict: ['user_id'],
+      columns: ['base_url', 'token_url'],
+      secretColumns: ['api_key_enc'],
+    }),
+  ],
   name: 'Mail-Archiver',
   description: 'Archivierte E-Mails aus Mail-Archiver durchsuchen und öffnen',
   migrations,

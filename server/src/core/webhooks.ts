@@ -21,7 +21,7 @@ import type { EventBus } from './events.js';
 import { assertAddressAllowed, safeFetch } from './safe-fetch.js';
 
 /** Obergrenze je Benutzer (jedes Ereignis erzeugt je Webhook eine Zustellung) */
-const MAX_WEBHOOKS_PER_USER = 20;
+export const MAX_WEBHOOKS_PER_USER = 20;
 
 interface WebhookRow {
   id: string;
@@ -50,7 +50,7 @@ const toWebhook = (r: WebhookRow): Webhook => ({
 });
 
 /** Offensichtlich interne Ziele (IP-Literal) schon beim Speichern ablehnen; Hostnamen prüft die Zustellung */
-function checkTarget(url: string) {
+export function checkWebhookTarget(url: string) {
   let host: string;
   try {
     host = new URL(url).hostname.replace(/^\[|\]$/g, '');
@@ -86,7 +86,7 @@ export const webhooks = {
   },
 
   create(userId: string, input: { name: string; url: string; events: WebhookEvent[]; active?: boolean }): WebhookCreated {
-    checkTarget(input.url);
+    checkWebhookTarget(input.url);
     const count = (getDb().prepare('SELECT COUNT(*) AS n FROM webhooks WHERE user_id = ?').get(userId) as { n: number }).n;
     if (count >= MAX_WEBHOOKS_PER_USER) throw new AppError(400, 'webhook_limit', `Höchstens ${MAX_WEBHOOKS_PER_USER} Webhooks je Benutzer`);
     const id = uuid();
@@ -100,7 +100,7 @@ export const webhooks = {
   update(userId: string, id: string, patch: { name?: string; url?: string; events?: WebhookEvent[]; active?: boolean }): Webhook {
     const r = getDb().prepare('SELECT * FROM webhooks WHERE id = ? AND user_id = ?').get(id, userId) as WebhookRow | undefined;
     if (!r) throw new NotFoundError('Webhook');
-    if (patch.url) checkTarget(patch.url);
+    if (patch.url) checkWebhookTarget(patch.url);
     getDb()
       .prepare('UPDATE webhooks SET name = ?, url = ?, events_json = ?, active = ? WHERE id = ?')
       .run(patch.name ?? r.name, patch.url ?? r.url, JSON.stringify(patch.events ?? JSON.parse(r.events_json)), patch.active === undefined ? r.active : patch.active ? 1 : 0, id);

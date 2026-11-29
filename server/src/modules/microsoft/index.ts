@@ -15,6 +15,7 @@ import type { MsProvisionOverview } from '@kuvert/shared';
 import { config } from '../../config.js';
 import { BadRequestError, NotFoundError } from '../../core/errors.js';
 import { defineModule, type AccountTypeDefinition } from '../../core/module.js';
+import { kvSection } from '../../core/config-transfer.js';
 import { requireAdmin } from '../../routes/admin.js';
 import { parse } from '../../routes/util.js';
 import { GraphCalendarProvider } from './calendar.js';
@@ -55,6 +56,17 @@ export default defineModule({
   description: 'Anbindung an Microsoft 365 über Microsoft Graph',
   features: ['microsoft'],
   accountTypes: [microsoftAccount],
+  // Metadaten der zuletzt eingerichteten Entra-App (für „Erneuern“); Client-ID/Secret stehen unter „Dienste“
+  configSections: [
+    kvSection({
+      id: 'microsoft.app',
+      label: 'Microsoft 365: eingerichtete App',
+      order: 100,
+      kvScope: 'system',
+      key: 'microsoft-app',
+      schema: z.record(z.string().max(100), z.unknown()).refine((v) => JSON.stringify(v).length <= 16_384, 'zu groß'),
+    }),
+  ],
 
   routes(app, ctx) {
     type JobParams = { Params: { id: string } };

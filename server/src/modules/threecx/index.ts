@@ -28,6 +28,8 @@ import type {
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { defineModule } from '../../core/module.js';
+import { parseSection, sameOriginUrl, tryDecrypt, userTableSection, type ConfigSection } from '../../core/config-transfer.js';
+import { kv } from '../../core/db.js';
 import { users } from '../../core/users.js';
 import { requireAdmin } from '../../routes/admin.js';
 import { parse } from '../../routes/util.js';
@@ -55,11 +57,63 @@ function mine(req: FastifyRequest) {
   return { row, client: adminConfig.client(), cacheKey: `${cfg.baseUrl}|${cfg.clientId}` };
 }
 
+/** Export/Import: Anlagenzugang (System, Schlüssel nur zusammen mit seiner Adresse) und Nebenstellen (je Benutzer) */
+const configSections: ConfigSection[] = [
+  {
+    id: 'threecx.admin',
+    label: '3CX: Anlagenzugang',
+    scope: 'system',
+    order: 200,
+    hasSecrets: true,
+    export() {
+      const s = kv.get<{ enabled: boolean; baseUrl: string; clientId: string; plusPrefix?: string; secretEnc?: string | null }>('threecx', 'admin');
+      if (!s) return undefined;
+      const secret = tryDecrypt(s.secretEnc);
+      return { data: { enabled: s.enabled, baseUrl: s.baseUrl, clientId: s.clientId, plusPrefix: s.plusPrefix ?? '' }, secrets: secret ? { secret } : undefined };
+    },
+    import(payload) {
+      const v = parseSection(
+        z.object({
+          enabled: z.boolean(),
+          baseUrl: z.string().max(500),
+          clientId: z.string().max(200),
+          plusPrefix: z.string().regex(/^\d{0,4}$/).catch(''),
+        }),
+        payload.data,
+        '3CX',
+      );
+      const secret = payload.secrets && typeof (payload.secrets as { secret?: unknown }).secret === 'string' ? (payload.secrets as { secret: string }).secret : undefined;
+      const baseUrl = v.baseUrl.trim() ? normalizeThreeCxUrl(v.baseUrl) : '';
+      const prev = adminConfig.get();
+      // Gespeicherten Schlüssel nie an eine andere Anlage schicken
+      if (!secret && prev.secretConfigured && prev.baseUrl && !sameOriginUrl(baseUrl, prev.baseUrl)) {
+        throw new BadRequestError('Die Adresse der Anlage weicht ab – sie wird nur zusammen mit dem API-Schlüssel übernommen (Export mit Passphrase)');
+      }
+      adminConfig.set({ enabled: v.enabled, baseUrl, clientId: v.clientId.trim(), plusPrefix: v.plusPrefix, secret });
+      monitor?.start();
+    },
+  },
+  userTableSection({
+    id: 'threecx.extension',
+    label: '3CX: Nebenstelle',
+    order: 200,
+    adminOnly: true,
+    table: 'threecx_extensions',
+    conflict: ['user_id'],
+    columns: ['extension', 'device_id', 'notify_calls'],
+    prepare(row) {
+      if (typeof row.extension !== 'string' || !/^\d{1,10}$/.test(row.extension)) return 'Ungültige Nebenstelle übersprungen';
+      row.notify_calls = row.notify_calls ? 1 : 0;
+    },
+  }),
+];
+
 export default defineModule({
   id: 'threecx',
   name: '3CX',
   description: 'Click-to-Call über die 3CX-Telefonanlage',
   migrations,
+  configSections,
   /** Feature-Flag nur bei vollständiger Einrichtung durch den Admin */
   get features() {
     try {

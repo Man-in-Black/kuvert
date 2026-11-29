@@ -1,4 +1,4 @@
-import { CalendarClock, Info, Plane, Plug, Settings, SlidersHorizontal, FileSignature, FileText } from 'lucide-react';
+import { CalendarClock, DatabaseBackup, Info, Plane, Plug, Settings, SlidersHorizontal, FileSignature, FileText } from 'lucide-react';
 import type { WebModule } from '@/modules/types';
 import { SettingsPage } from './SettingsPage';
 import { AccountsSection } from './accounts/AccountsSection';
@@ -8,6 +8,7 @@ import { TemplatesSection } from './sections/TemplatesSection';
 import { OutOfOfficeSection } from './sections/OutOfOfficeSection';
 import { ScheduledSection } from './sections/ScheduledSection';
 import { InfoSection } from './sections/InfoSection';
+import { TransferSection } from './sections/TransferSection';
 
 /**
  * Einstellungen. Weitere Module steuern eigene Abschnitte über `settings` bei
@@ -25,6 +26,7 @@ const mod: WebModule = {
     { id: 'templates', label: 'Vorlagen', icon: FileText, order: 40, component: TemplatesSection },
     { id: 'out-of-office', label: 'Abwesenheit', icon: Plane, order: 50, component: OutOfOfficeSection },
     { id: 'scheduled', label: 'Geplanter Versand', icon: CalendarClock, order: 60, component: ScheduledSection },
+    { id: 'transfer', label: 'Sichern & Übertragen', icon: DatabaseBackup, order: 95, component: TransferSection },
     { id: 'info', label: 'Info', icon: Info, order: 99, component: InfoSection },
   ],
 };

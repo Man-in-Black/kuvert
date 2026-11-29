@@ -11,7 +11,7 @@ import { uploads } from '../core/uploads.js';
 import { SETTINGS_MAX_BYTES, users } from '../core/users.js';
 import { parse, sendFile } from './util.js';
 
-const signatureSchema = z.object({
+export const signatureSchema = z.object({
   name: z.string().min(1).max(200),
   mode: z.enum(['html', 'raw']),
   content: z.string().max(500_000),
@@ -21,10 +21,10 @@ const signatureSchema = z.object({
   defaultReply: z.boolean().default(false),
 });
 
-const templateSchema = z.object({ name: z.string().min(1).max(200), subject: z.string().max(1000).optional(), html: z.string().max(500_000) });
+export const templateSchema = z.object({ name: z.string().min(1).max(200), subject: z.string().max(1000).optional(), html: z.string().max(500_000) });
 
 /** Höchstzahl gespeicherter Signaturen bzw. Vorlagen je Benutzer (je bis zu 500 KB – sonst ließe sich die Datenbank füllen) */
-const MAX_PER_USER = 200;
+export const MAX_PER_USER = 200;
 
 /** Vor dem Anlegen: Anzahl vorhandener Einträge prüfen (Tabellenname fest im Code, nie aus der Anfrage) */
 function assertBelowLimit(table: 'signatures' | 'templates', userId: string, label: string) {

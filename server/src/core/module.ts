@@ -22,6 +22,7 @@ import type { Hooks } from './hooks.js';
 import type { AccountService } from './accounts.js';
 import type { MailService } from './mail-service.js';
 import type { Registry } from './registry.js';
+import type { ConfigSection } from './config-transfer.js';
 
 /** Konto aus der Datenbank, Secrets bereits entschlüsselt. */
 export interface AccountRecord {
@@ -126,6 +127,8 @@ export interface ServerModule {
   /** Nach dem Laden aller Module (Hooks, Hintergrundjobs) */
   init?(ctx: ModuleContext): void | Promise<void>;
   shutdown?(): void | Promise<void>;
+  /** Abschnitte für Export/Import der Konfiguration (Admin-Konfiguration, persönliche Zugangsdaten …) */
+  configSections?: ConfigSection[];
 }
 
 export function defineModule(m: ServerModule): ServerModule {

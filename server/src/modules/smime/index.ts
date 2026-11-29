@@ -9,6 +9,7 @@ import type { MessageDetail } from '@kuvert/shared';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { looksLikeSmime, parseRawMessage, type ParsedAttachment } from '../../core/mime.js';
 import { defineModule } from '../../core/module.js';
+import { userTableSection } from '../../core/config-transfer.js';
 import type { BinaryContent, MailProvider } from '../../core/providers.js';
 import { encryptMessage, processIncoming, signMessage } from './mime-ops.js';
 import { CertImportError, certDetails, keyMatchesCert, OpenSslError, opensslAvailable, readPkcs12, splitPem, toPem } from './openssl.js';
@@ -93,6 +94,32 @@ export default defineModule({
   description: 'Signieren und Verschlüsseln von E-Mails (X.509)',
   features: ['smime'],
   migrations,
+  configSections: [
+    // Eigene Zertifikate; der private Schlüssel kommt nur mit Passphrase mit (ohne: Zertifikat ohne Schlüssel bzw. bisheriger bleibt)
+    userTableSection({
+      id: 'smime.certs',
+      label: 'S/MIME: eigene Zertifikate',
+      order: 120,
+      table: 'smime_certs',
+      conflict: ['id'],
+      columns: ['id', 'email', 'emails_json', 'subject', 'issuer', 'not_before', 'not_after', 'fingerprint', 'cert_pem', 'chain_pem'],
+      secretColumns: ['key_enc'],
+      secretsOptional: true,
+      naturalKey: ['fingerprint'],
+      maxRows: 200,
+      prepare: (row) => (String(row.cert_pem ?? '').startsWith('-----BEGIN CERTIFICATE-----') ? null : 'Ungültiges Zertifikat übersprungen'),
+    }),
+    userTableSection({
+      id: 'smime.contacts',
+      label: 'S/MIME: Zertifikate von Empfängern',
+      order: 121,
+      table: 'smime_contacts',
+      conflict: ['user_id', 'email'],
+      columns: ['email', 'subject', 'not_after', 'cert_pem'],
+      maxRows: 10_000,
+      prepare: (row) => (String(row.cert_pem ?? '').startsWith('-----BEGIN CERTIFICATE-----') ? null : 'Ungültiges Zertifikat übersprungen'),
+    }),
+  ],
   isEnabled: () => opensslAvailable(),
 
   init(ctx) {

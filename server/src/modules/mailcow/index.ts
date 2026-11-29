@@ -22,6 +22,7 @@ import { verifyImapLogin, type ImapConfig, type ImapSecrets } from '../imap/conf
 import { buildMailcowSetup, mailcowAccountType } from './account.js';
 import { mapAlias, mapAppPassword, mapDomain, mapMailbox, mapQuarantine, mapStatus, mapSyncJob, mapTempAlias } from './map.js';
 import { hostnameOf, instances, links, migrations } from './store.js';
+import { mailcowConfigSection } from './transfer.js';
 
 type InstParams = { Params: { id: string } };
 type MeParams = { Params: { instanceId: string; mailbox: string } };
@@ -244,6 +245,7 @@ export default defineModule({
   features: ['mailcow'],
   migrations,
   accountTypes: [mailcowAccountType],
+  configSections: [mailcowConfigSection],
 
   init(ctx) {
     // Instanz aus Umgebungsvariablen vorbelegen

@@ -13,7 +13,7 @@ import { webhooks } from '../core/webhooks.js';
 import { chatStore } from '../modules/chat/store.js';
 import { parse } from './util.js';
 
-const profileSchema = z.object({
+export const profileSchema = z.object({
   jobTitle: z.string().max(200).optional(),
   department: z.string().max(200).optional(),
   company: z.string().max(200).optional(),
@@ -24,7 +24,7 @@ const profileSchema = z.object({
   bio: z.string().max(2000).optional(),
 });
 
-const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+export const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 
 /** Sichtbarkeit wie im Chat (chatStore.visibleUserIds); ohne Chat-Tabellen (Modul nie geladen) nur das eigene Bild */
 function guestCanSee(viewerId: string, userId: string): boolean {

@@ -13,6 +13,7 @@ import { fetchOwner } from './core/safe-fetch.js';
 import { webhooks } from './core/webhooks.js';
 import { systemSettings } from './core/system-settings.js';
 import { adminRoutes } from './routes/admin.js';
+import { configTransferRoutes } from './routes/config.js';
 import { profileRoutes } from './routes/profile.js';
 import { config } from './config.js';
 import { AccountService } from './core/accounts.js';
@@ -446,6 +447,7 @@ export async function buildServer(): Promise<{ app: FastifyInstance; ctx: Module
   await eventRoutes(app, ctx);
   await profileRoutes(app, ctx);
   await adminRoutes(app, ctx);
+  await configTransferRoutes(app, ctx);
   webhooks.install(bus, app.log);
   app.get('/api/health', { config: { public: true } }, async () => ({ ok: true, version: config.version }));
 

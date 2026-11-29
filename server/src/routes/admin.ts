@@ -24,6 +24,18 @@ import { parse } from './util.js';
 
 const startedAt = Date.now();
 
+/** Systemrichtlinien (auch für den Konfigurationsimport) */
+export const policiesSchema = z.object({
+  allowRegistration: z.boolean().optional(),
+  require2fa: z.boolean().optional(),
+  sessionDays: z.number().int().min(1).max(365).optional(),
+  allowedAccountTypes: z.array(z.string().max(100)).max(200).optional(),
+  maxAccountsPerUser: z.number().int().min(0).max(1000).optional(),
+  usersCanCreateApiTokens: z.boolean().optional(),
+  usersCanInviteGuests: z.boolean().optional(),
+  internalTargets: z.array(z.string().trim().min(1).max(255)).max(200).optional(),
+});
+
 /**
  * Admin-Sonderrechte für diese Anfrage? Administrator UND (Browser-Sitzung oder API-Token mit Scope "admin").
  * Für Stellen, an denen Admins mehr dürfen als andere (fremde Einladungen/Meetings, Stammdaten …) – ein
@@ -276,19 +288,7 @@ export async function adminRoutes(app: FastifyInstance, ctx: ModuleContext) {
   app.get('/api/admin/policies', async () => policies.get());
 
   app.put('/api/admin/policies', async (req) => {
-    const body = parse(
-      z.object({
-        allowRegistration: z.boolean().optional(),
-        require2fa: z.boolean().optional(),
-        sessionDays: z.number().int().min(1).max(365).optional(),
-        allowedAccountTypes: z.array(z.string().max(100)).max(200).optional(),
-        maxAccountsPerUser: z.number().int().min(0).max(1000).optional(),
-        usersCanCreateApiTokens: z.boolean().optional(),
-        usersCanInviteGuests: z.boolean().optional(),
-        internalTargets: z.array(z.string().trim().min(1).max(255)).max(200).optional(),
-      }),
-      req.body,
-    );
+    const body = parse(policiesSchema, req.body);
     const next = policies.set(body);
     audit.log('admin.policies_updated', { req, details: body });
     return next;

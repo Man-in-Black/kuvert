@@ -13,3 +13,4 @@ export * from './telephony';
 export * from './timetrack';
 export * from './meet';
 export * from './paperless';
+export * from './transfer';

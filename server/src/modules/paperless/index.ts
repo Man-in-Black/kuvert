@@ -24,6 +24,7 @@ import type {
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { defineModule } from '../../core/module.js';
+import { kvSection, userTableSection } from '../../core/config-transfer.js';
 import { uploads } from '../../core/uploads.js';
 import { requireAdmin } from '../../routes/admin.js';
 import { parse, sendFile } from '../../routes/util.js';
@@ -141,6 +142,26 @@ const searchSchema = z.object({
 
 export default defineModule({
   id: 'paperless',
+  configSections: [
+    kvSection({
+      id: 'paperless.admin',
+      label: 'Paperless: Anbindung',
+      order: 170,
+      kvScope: 'paperless',
+      key: 'admin',
+      schema: z.object({ enabled: z.boolean(), baseUrl: z.string().max(2000) }),
+      apply: (v) => adminConfig.set({ enabled: v.enabled, baseUrl: v.baseUrl.trim() ? normalizePaperlessUrl(v.baseUrl) : '' }),
+    }),
+    userTableSection({
+      id: 'paperless.credentials',
+      label: 'Paperless: persönlicher Zugang',
+      order: 170,
+      table: 'paperless_credentials',
+      conflict: ['user_id'],
+      columns: ['base_url', 'token_url'],
+      secretColumns: ['token_enc'],
+    }),
+  ],
   name: 'Paperless-ngx',
   description: 'Dokumente aus Paperless-ngx anhängen und Mail-Anhänge an Paperless übergeben',
   migrations,

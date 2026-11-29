@@ -17,6 +17,8 @@ import { cleanDisplayName, DISPLAY_NAME_MAX } from '@kuvert/shared';
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { defineModule, type ModuleContext } from '../../core/module.js';
+import { parseSection, tryDecrypt, type ConfigSection } from '../../core/config-transfer.js';
+import { kv } from '../../core/db.js';
 import { users } from '../../core/users.js';
 import { isAdminReq, requireAdmin } from '../../routes/admin.js';
 import { parse } from '../../routes/util.js';
@@ -193,8 +195,44 @@ const configSchema = z.object({
   guests: z.boolean().default(true),
 });
 
+/** Export/Import der LiveKit-Anbindung; meetConfig.set lehnt ein gespeichertes Secret für eine andere Adresse ab */
+const adminSection: ConfigSection = {
+  id: 'meet.admin',
+  label: 'Anrufe: LiveKit-Anbindung',
+  scope: 'system',
+  order: 210,
+  hasSecrets: true,
+  export() {
+    const s = kv.get<{ secretEnc?: string | null } & Record<string, unknown>>('meet', 'admin');
+    if (!s) return undefined;
+    const { secretEnc, ...data } = s;
+    const apiSecret = tryDecrypt(secretEnc);
+    return { data, secrets: apiSecret ? { apiSecret } : undefined };
+  },
+  async import(payload) {
+    const b = parseSection(configSchema.omit({ apiSecret: true }), payload.data, 'LiveKit');
+    const sec = payload.secrets as { apiSecret?: unknown } | undefined;
+    const input = {
+      enabled: b.enabled,
+      url: normalizeUrl(b.url),
+      publicUrl: normalizeUrl(b.publicUrl),
+      apiKey: b.apiKey.trim(),
+      apiSecret: typeof sec?.apiSecret === 'string' && sec.apiSecret.trim() ? sec.apiSecret.trim() : undefined,
+      screenShare: b.screenShare,
+      whiteboard: b.whiteboard,
+      guests: b.guests,
+    };
+    const wasReady = meetConfig.ready();
+    const hadGuests = meetConfig.get().guests;
+    meetConfig.set(input);
+    if (wasReady && !meetConfig.ready()) await meetCalls.endAll();
+    else if (hadGuests && !input.guests) meetCalls.closeGuestAccess();
+  },
+};
+
 export default defineModule({
   id: 'meet',
+  configSections: [adminSection],
   name: 'Anrufe (LiveKit)',
   description: 'Audio- und Videoanrufe mit Bildschirmfreigabe und Whiteboard im Team-Chat, auch mit Gästen',
   migrations,

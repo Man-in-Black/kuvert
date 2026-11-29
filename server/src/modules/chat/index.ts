@@ -34,6 +34,7 @@ import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError, NotFoundError } from '../../core/errors.js';
 import { byNet } from '../../core/ip.js';
 import { defineModule, type ModuleContext } from '../../core/module.js';
+import { userTableSection } from '../../core/config-transfer.js';
 import { uploads } from '../../core/uploads.js';
 import { sessions, users } from '../../core/users.js';
 import { isAdminReq } from '../../routes/admin.js';
@@ -41,7 +42,7 @@ import { parse, sendFile } from '../../routes/util.js';
 import { pushStore } from '../notifications/push.js';
 import { bridgeMigrations, extPrefs, isExternalId, parseExtId, previewText as extPreview } from './bridges/common.js';
 import { gifFile } from './bridges/gif.js';
-import { BridgeManager, requireBridgeUser } from './bridges/manager.js';
+import { BridgeManager, requireBridgeUser, syncUserBridges } from './bridges/manager.js';
 import { callHooks } from './calls.js';
 import { MAX_ATTACHMENTS, MAX_BODY, PAGE_SIZE, chatInvites, chatStore, migrations } from './store.js';
 
@@ -282,6 +283,32 @@ export default defineModule({
   description: 'Direktnachrichten und Gruppen zwischen Kuvert-Benutzern mit Echtzeit, Dateien und Reaktionen',
   features: bridgesEnabled() ? ['chat', 'chatBridges'] : ['chat'],
   migrations: [...migrations, ...bridgeMigrations],
+  configSections: [
+    userTableSection({
+      id: 'chat.connections',
+      label: 'Chat: verbundene Dienste (Mattermost, Talk, Teams)',
+      order: 140,
+      table: 'chat_connections',
+      conflict: ['id'],
+      columns: ['id', 'type', 'label', 'base_url', 'username', 'display_name', 'remote_user_id', 'config_json'],
+      secretColumns: ['secrets_enc'],
+      naturalKey: ['type', 'base_url', 'username'],
+      maxRows: 50,
+      prepare(row, ctx) {
+        if (!['mattermost', 'talk', 'teams'].includes(String(row.type))) return 'Unbekannter Chat-Dienst übersprungen';
+        let cfg = String(row.config_json ?? '{}');
+        try {
+          JSON.parse(cfg);
+        } catch {
+          return 'Ungültige Chat-Verbindung übersprungen';
+        }
+        // Verweise auf neu nummerierte Konten (Teams-Brücke) nachziehen
+        for (const [from, to] of ctx.idMap) cfg = cfg.split(from).join(to);
+        row.config_json = cfg;
+      },
+      afterImport: (userId) => syncUserBridges(userId),
+    }),
+  ],
 
   init(ctx) {
     ctxRef = ctx;
