@@ -39,6 +39,8 @@ import {
 import type { AccountInfo, MessageSummary } from '@kuvert/shared';
 import { errorMessage } from '@/lib/api';
 import { cn, displayAddress, formatListDate } from '@/lib/utils';
+import { useCoarsePointer } from '@/lib/useIsMobile';
+import { PULL_TRIGGER, usePullToRefresh, useSwipeRow, type SwipeRowAction } from '@/lib/gestures';
 import { Avatar, Dropdown, EmptyState, IconButton, Spinner, Tabs, type MenuItem } from '@/components/ui';
 import { SmimeIcon } from './SmimeIcon';
 import { deleteMessages, moveMessages, moveToRole, refKey, setFlags, toRef, type ListPage, type MessageRef } from './api';
@@ -145,6 +147,11 @@ export function MessageList(p: MessageListProps) {
   const [q, setQ] = useState(p.search);
   const [scope, setScope] = useState(p.searchScope);
   const sentinel = useRef<HTMLDivElement>(null);
+  // Touch: Wischen über Zeilen, langes Drücken wählt aus, Ziehen am Listenanfang aktualisiert
+  const touch = useCoarsePointer();
+  const listRef = useRef<HTMLDivElement>(null);
+  const [pull, setPull] = useState(0);
+  usePullToRefresh(listRef, { onRefresh: p.onRefresh, onPull: setPull, enabled: touch });
 
   useEffect(() => setQ(p.search), [p.search]);
   useEffect(() => setScope(p.searchScope), [p.searchScope]);
@@ -168,10 +175,16 @@ export function MessageList(p: MessageListProps) {
   const currentRow = p.currentKey ? p.rows.find((c) => c.key === p.currentKey || c.messages.some((m) => refKey(toRef(m)) === p.currentKey)) : undefined;
   const bulk = selectedRows.length > 1 || (selectedRows.length === 1 && selectedRows[0] !== currentRow);
   const sameAccount = new Set(selectedRefs.map((r) => r.accountId)).size === 1;
+  // Touch hat kein Strg/Umschalt: Ist eine Auswahl aktiv, schaltet Tippen Zeilen um statt sie zu öffnen
+  const selectMode = touch && bulk && selectedRefs.length > 0;
 
   const onRowClick = (e: ReactMouseEvent, c: Conversation, idx: number) => {
     const key = c.key;
     const m = c.latest;
+    if (selectMode) {
+      toggleCheck(c, idx);
+      return;
+    }
     if (e.shiftKey && anchor !== null) {
       const [a, b] = [Math.min(anchor, idx), Math.max(anchor, idx)];
       const next = new Set(p.selected);
@@ -288,12 +301,12 @@ export function MessageList(p: MessageListProps) {
                   ? 'In diesem Ordner suchen …'
                   : `${scope === 'account' ? 'Ganzes Konto' : 'Alle Konten'} durchsuchen${p.instantSearch ? ' – z. B. from:anna has:attachment' : ' …'}`
               }
-              className="h-8 w-full rounded-md border border-border bg-surface-2 pl-7 pr-7 text-sm outline-none focus:border-primary focus:bg-surface"
+              className="h-8 w-full rounded-md border border-border bg-surface-2 pl-7 pr-7 text-sm outline-none focus:border-primary focus:bg-surface pointer-coarse:h-10 pointer-coarse:rounded-lg pointer-coarse:pl-8 max-md:text-base"
             />
             {q && (
               <button
                 type="button"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted hover:text-fg"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted hover:text-fg pointer-coarse:right-1 pointer-coarse:p-2"
                 onClick={() => {
                   setQ('');
                   p.onSearch('', scope);
@@ -310,7 +323,7 @@ export function MessageList(p: MessageListProps) {
               onChange={(e) => changeScope(e.target.value as SearchScope)}
               title={SCOPE_TITLES[scope]}
               aria-label="Suchbereich"
-              className="h-8 shrink-0 cursor-pointer rounded-md border border-border bg-surface-2 px-1.5 text-xs text-muted outline-none hover:text-fg focus:border-primary"
+              className="h-8 shrink-0 cursor-pointer rounded-md border border-border bg-surface-2 px-1.5 text-xs text-muted outline-none hover:text-fg focus:border-primary pointer-coarse:h-10 pointer-coarse:rounded-lg pointer-coarse:px-2 pointer-coarse:text-sm"
             >
               {p.searchScopes.map((s) => (
                 <option key={s} value={s} title={SCOPE_TITLES[s]}>
@@ -323,6 +336,7 @@ export function MessageList(p: MessageListProps) {
         {!p.isSearchView && (
           <div className="mt-2 flex items-center gap-2">
             <Tabs
+              className="min-w-0 overflow-x-auto [scrollbar-width:none]"
               value={p.filter}
               onChange={p.onFilter}
               tabs={[
@@ -336,7 +350,7 @@ export function MessageList(p: MessageListProps) {
             {p.triage && <TriageListMenu {...p.triage} untriagedCount={untriaged.length} onTriageUntriaged={() => triageNow(untriaged)} />}
             <button
               type="button"
-              className="text-muted hover:text-fg"
+              className="text-muted hover:text-fg pointer-coarse:-m-2 pointer-coarse:p-2 pointer-coarse:[&_svg]:h-5 pointer-coarse:[&_svg]:w-5"
               title={allSelected ? 'Auswahl aufheben' : 'Alle auswählen'}
               onClick={() => p.setSelected(allSelected ? new Set() : new Set(p.rows.map((c) => c.key)))}
             >
@@ -349,7 +363,7 @@ export function MessageList(p: MessageListProps) {
       {/* Massenbearbeitung */}
       {bulk && n > 0 && (
         <div className="flex flex-wrap items-center gap-0.5 border-b border-border bg-primary-soft px-2 py-1 text-sm">
-          <span className="mr-2 px-1 font-medium text-primary">
+          <span className="mr-2 shrink-0 px-1 font-medium text-primary">
             {selectedRows.length === n ? `${n} ausgewählt` : `${selectedRows.length} Unterhaltungen (${n} Nachrichten)`}
           </span>
           <IconButton label="Als gelesen markieren" size="icon-sm" onClick={() => void run(() => setFlags(qc, selectedRefs, { seen: true }, selectedItems))}>
@@ -411,7 +425,21 @@ export function MessageList(p: MessageListProps) {
       )}
 
       {/* Liste */}
-      <div className="min-h-0 flex-1 overflow-y-auto" role="listbox" aria-multiselectable>
+      <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain" role="listbox" aria-multiselectable>
+        {touch && (pull > 0 || p.refreshing) && (
+          <div
+            className="flex items-end justify-center overflow-hidden text-muted"
+            style={{ height: pull > 0 ? pull : 44, transition: pull > 0 ? 'none' : 'height 200ms ease-out' }}
+            aria-hidden
+          >
+            <span className={cn('mb-2.5 flex h-7 w-7 items-center justify-center rounded-full bg-surface shadow-card ring-1 ring-border', pull >= PULL_TRIGGER && 'text-primary')}>
+              <RefreshCw
+                className={cn('h-4 w-4', pull === 0 && 'animate-spin')}
+                style={pull > 0 ? { transform: `rotate(${pull * 4}deg)` } : undefined}
+              />
+            </span>
+          </div>
+        )}
         {p.loading ? (
           <div className="flex justify-center p-8">
             <Spinner />
@@ -459,6 +487,31 @@ export function MessageList(p: MessageListProps) {
                     onDoubleClick={p.onOpenWindow ? (e) => dblClick(e, () => p.onOpenWindow!(c)) : undefined}
                     onCheck={() => toggleCheck(c, idx)}
                     dragRefs={() => (isSelected && selectedRefs.length ? selectedRefs : c.messages.map(toRef))}
+                    touch={touch}
+                    swipe={
+                      touch && !selectMode
+                        ? {
+                            right: {
+                              color: 'var(--k-success)',
+                              icon: <Archive />,
+                              label: 'Archivieren',
+                              removes: true,
+                              run: () => void run(() => moveToRole(qc, c.messages.map(toRef), 'archive')),
+                            },
+                            // Im Papierkorb wäre es endgültig – dort kein versehentliches Wegwischen
+                            left: p.permanentDelete
+                              ? undefined
+                              : {
+                                  color: 'var(--k-danger)',
+                                  icon: <Trash2 />,
+                                  label: 'Löschen',
+                                  removes: true,
+                                  run: () => void run(() => deleteMessages(qc, c.messages.map(toRef), false)),
+                                },
+                          }
+                        : undefined
+                    }
+                    onLongPress={touch ? () => toggleCheck(c, idx) : undefined}
                     onQuick={(action) => {
                       const r = c.messages.map(toRef);
                       if (action === 'archive') void run(() => moveToRole(qc, r, 'archive'));
@@ -518,6 +571,9 @@ function Row({
   onCheck,
   dragRefs,
   onQuick,
+  touch,
+  swipe,
+  onLongPress,
 }: {
   c: Conversation;
   expandable: boolean;
@@ -538,7 +594,21 @@ function Row({
   onCheck: () => void;
   dragRefs: () => MessageRef[];
   onQuick: (a: 'archive' | 'delete' | 'flag' | 'seen') => void;
+  touch: boolean;
+  /** Wischaktionen (nur Touch) */
+  swipe?: { left?: SwipeRowAction; right?: SwipeRowAction };
+  /** Langes Drücken (Touch): Zeile auswählen */
+  onLongPress?: () => void;
 }) {
+  const [reveal, setReveal] = useState<{ side: 'left' | 'right'; armed: boolean } | null>(null);
+  const sw = useSwipeRow({
+    left: swipe?.left,
+    right: swipe?.right,
+    onLongPress,
+    onReveal: (side, armed) =>
+      setReveal((prev) => (side ? (prev?.side === side && prev.armed === armed ? prev : { side, armed }) : null)),
+  });
+  const revealed = reveal ? (reveal.side === 'left' ? swipe?.left : swipe?.right) : undefined;
   const m = c.latest;
   const count = c.messages.length;
   const person = showRecipients
@@ -559,18 +629,46 @@ function Row({
   const { data: folderData } = useFolders(showFolder ? m.accountId : undefined);
   const folder = showFolder ? folderData?.folders.find((f) => f.id === m.folderId) : undefined;
   return (
+    <div className="relative overflow-hidden" style={touch ? { touchAction: 'pan-y' } : undefined} {...(touch ? sw.handlers : {})}>
+      {reveal && revealed && (
+        <div
+          aria-hidden
+          className={cn(
+            'absolute inset-0 flex items-center px-5 text-sm font-medium text-white transition-opacity [&_svg]:h-5 [&_svg]:w-5',
+            reveal.side === 'right' ? 'justify-start' : 'justify-end',
+            !reveal.armed && 'opacity-70',
+          )}
+          style={{ backgroundColor: revealed.color }}
+        >
+          <span className={cn('flex items-center gap-2 transition-transform duration-150', reveal.armed && 'scale-110')}>
+            {revealed.icon}
+            {revealed.label}
+          </span>
+        </div>
+      )}
     <div
+      ref={sw.content}
       role="option"
       aria-selected={selected}
-      draggable
+      draggable={!touch}
       onDragStart={(e) => startDrag(e, dragRefs(), m.subject)}
       onMouseDown={onDoubleClick ? noTextSelectOnDblClick : undefined}
+      onClickCapture={(e) => {
+        // Klick nach Wischen/langem Drücken nicht als Öffnen werten
+        if (sw.consumeClick()) {
+          e.stopPropagation();
+          e.preventDefault();
+        }
+      }}
       onClick={onClick}
       onDoubleClick={onDoubleClick}
+      onContextMenu={touch ? (e) => e.preventDefault() : undefined}
       className={cn(
         'group relative flex cursor-pointer gap-2.5 border-b border-border/60 px-3',
         compact ? 'py-1.5' : 'py-2.5',
-        current ? 'bg-primary-soft' : selected ? 'bg-primary-soft/60' : 'hover:bg-hover',
+        current ? 'bg-primary-soft' : selected ? 'bg-primary-soft/60' : 'bg-surface hover:bg-hover',
+        touch && 'select-none [-webkit-touch-callout:none] active:bg-hover',
+        touch && !compact && 'py-3',
       )}
     >
       {showAccount && account && <span className="absolute inset-y-0 left-0 w-1" style={{ backgroundColor: account.color }} title={account.name} />}
@@ -648,7 +746,7 @@ function Row({
               e.stopPropagation();
               onQuick('flag');
             }}
-            className={cn('shrink-0', flagged ? 'text-danger' : 'text-muted opacity-0 group-hover:opacity-100')}
+            className={cn('shrink-0', flagged ? 'text-danger' : 'text-muted opacity-0 group-hover:opacity-100 pointer-coarse:hidden')}
             title={flagged ? 'Markierung entfernen' : 'Markieren'}
           >
             <Flag className={cn('h-3.5 w-3.5', flagged && 'fill-current')} />
@@ -662,6 +760,7 @@ function Row({
           !compact && m.preview && <div className="truncate text-xs text-muted">{m.preview}</div>
         )}
       </div>
+    </div>
     </div>
   );
 }

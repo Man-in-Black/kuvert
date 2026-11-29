@@ -8,6 +8,7 @@ import { clearUserStorage, leaveAfterLogout, logoutOnServer, LOGOUT_FAILED_TEXT 
 import { unsubscribePushQuietly } from '@/features/notifications/push';
 import { useAppInfo, useSettings, useUpdateSettings } from '@/lib/queries';
 import { useModules } from '@/modules/context';
+import { useIsMobile } from '@/lib/useIsMobile';
 import type { NavItem, ShellAction, SidePanelDef } from '@/modules/types';
 import { toggleSidePanel, useSidePanelOpen } from './side-panel-store';
 import type { MenuItem } from '@/components/ui';
@@ -56,8 +57,12 @@ export function useSidePanels(): SidePanelDef[] {
 export function useShellActions(): ShellAction[] {
   const mods = useModules();
   const panels = useSidePanels();
+  const mobile = useIsMobile();
   return useMemo(() => {
-    const fromPanels = panels.map<ShellAction>((p) => ({
+    // Mobil öffnet ein Panel bildschirmfüllend – bei Modulen mit eigener Seite (Kalender, Chat …)
+    // wäre die „…-Leiste“ nur eine Dublette der Seite. Übrig bleiben Panels ohne Seite (KI-Chat).
+    const withPage = new Set(mods.filter((m) => m.nav?.length).flatMap((m) => (m.sidePanels ?? []).map((p) => p.id)));
+    const fromPanels = panels.filter((p) => !mobile || !withPage.has(p.id)).map<ShellAction>((p) => ({
       id: `panel-${p.id}`,
       label: p.actionLabel ?? `${p.label}-Leiste`,
       icon: p.icon,
@@ -68,7 +73,7 @@ export function useShellActions(): ShellAction[] {
       sidePanel: true,
     }));
     return [...mods.flatMap((m) => m.actions ?? []), ...fromPanels].sort((a, b) => a.order - b.order);
-  }, [mods, panels]);
+  }, [mods, panels, mobile]);
 }
 
 export const THEME_OPTIONS: { value: UserSettings['theme']; label: string; icon: typeof Sun }[] = [

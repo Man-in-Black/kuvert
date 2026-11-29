@@ -37,7 +37,8 @@ function composerFromInit(init: ComposeInit, inline?: boolean) {
 export function ComposerHost() {
   const composers = useComposers();
   const rect = useComposerRect();
-  const floating = !!rect && !useIsMobile();
+  const mobile = useIsMobile();
+  const floating = !!rect && !mobile;
   const qc = useQueryClient();
   const { settings } = useSettings();
 
@@ -112,8 +113,9 @@ export function ComposerHost() {
       )}
       {minimized.length > 0 && (
         <div
-          className="fixed bottom-0 z-30 flex max-w-[calc(100vw-5rem)] flex-row-reverse gap-2 overflow-x-auto"
-          style={{ right: hasOpen && !floating ? 'calc(min(720px, 100vw - 2rem) + 2rem)' : '1rem' }}
+          className="fixed bottom-0 z-30 flex max-w-[calc(100vw-5rem)] flex-row-reverse gap-2 overflow-x-auto max-md:bottom-[calc(60px+env(safe-area-inset-bottom))] max-md:max-w-[calc(100vw-1rem)]"
+          // Mobil liegt ein offener Composer ohnehin bildschirmfüllend darüber
+          style={{ right: hasOpen && !floating && !mobile ? 'calc(min(720px, 100vw - 2rem) + 2rem)' : mobile ? '0.5rem' : '1rem' }}
         >
           {minimized.map((c) => (
             <div

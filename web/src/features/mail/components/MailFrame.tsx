@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import { canCompose, openCompose } from '../compose-api';
 import { mailtoFromClick } from '../mailto';
+import { forwardFrameTouches } from '@/lib/gestures';
 
 /**
  * Isolierte Darstellung von Mail-HTML: sandboxed iframe OHNE Skripte
@@ -92,6 +93,13 @@ export function MailFrame({
     };
     doc.addEventListener('click', onClick);
     return () => doc.removeEventListener('click', onClick);
+  }, [loadedDoc]);
+
+  // Touch-Gesten (Wischen zum Blättern) auch über dem Nachrichteninhalt erkennen
+  useEffect(() => {
+    const iframe = ref.current;
+    if (!iframe || !loadedDoc || !window.matchMedia('(pointer: coarse)').matches) return;
+    return forwardFrameTouches(iframe, loadedDoc);
   }, [loadedDoc]);
 
   return (

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowDownUp, BellOff, ChevronDown, MessageSquarePlus, MessagesSquare, Phone, Search, Star, Users, UserRound, Zap } from 'lucide-react';
@@ -8,6 +8,7 @@ import { Button, Dropdown, EmptyState, IconButton, Input, Spinner } from '@/comp
 import { api, errorMessage } from '@/lib/api';
 import { cn, formatListDate } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
+import { useSwipeNav } from '@/lib/gestures';
 import { useAppInfo, useFeature } from '@/lib/queries';
 import { GuestBadge } from '@/components/GuestBadge';
 import { startAdhocMeeting } from '@/features/meet/store';
@@ -39,6 +40,9 @@ export default function ChatPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const isMobile = useIsMobile();
+  // Mobil: in einer Unterhaltung nach rechts wischen = zurück zur Übersicht
+  const detailBox = useRef<HTMLDivElement>(null);
+  useSwipeNav(detailBox, { onSwipeRight: () => navigate('/chat'), onEdgeBack: () => navigate('/chat') }, isMobile && !!id);
   const [newChat, setNewChat] = useState<NewChatMode | null>(null);
   const guest = !!useAppInfo().data?.user?.isGuest;
   const { data: list, isLoading, error } = useConversations();
@@ -104,7 +108,9 @@ export default function ChatPage() {
   return (
     <>
       {isMobile ? (
-        <div className="h-full min-h-0">{id ? detail : listPane}</div>
+        <div ref={detailBox} className="h-full min-h-0">
+          {id ? detail : listPane}
+        </div>
       ) : (
         <div className="flex h-full min-h-0">
           <aside className="flex w-[clamp(280px,30%,360px)] shrink-0 flex-col border-r border-border bg-surface">{listPane}</aside>

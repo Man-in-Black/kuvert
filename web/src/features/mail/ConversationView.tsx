@@ -19,7 +19,8 @@ import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { moveMessages, refKey, toRef } from './api';
 import { useFolders, useOwnAddresses } from './hooks';
 import { useMailActions } from './actions';
-import { MessageView } from './MessageView';
+import { MessageView, MobileReplyBar } from './MessageView';
+import { useIsMobile } from '@/lib/useIsMobile';
 import { SmimeIcon } from './SmimeIcon';
 import { MoveDialog } from './components/MoveDialog';
 import { FolderBadge } from './components/FolderBadge';
@@ -62,6 +63,7 @@ export function ConversationView({
   const triagePending = useTriagePending();
   const own = useOwnAddresses();
   const [moveOpen, setMoveOpen] = useState(false);
+  const mobile = useIsMobile();
   const accountId = conv.latest.accountId;
 
   // ── Ordnerübergreifend nachladen (Gesendet, Archiv, Papierkorb …) ──
@@ -137,7 +139,7 @@ export function ConversationView({
   return (
     <div className="flex h-full min-h-0 flex-col bg-surface">
       {/* Aktionsleiste für die ganze Unterhaltung (nur Nachrichten dieses Ordners) */}
-      <div className="flex flex-wrap items-center gap-0.5 border-b border-border px-2 py-1.5">
+      <div className="flex flex-wrap items-center gap-0.5 border-b border-border px-2 py-1.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none]">
         {onBack && (
           <IconButton label="Zurück" size="icon-sm" onClick={onBack}>
             <ArrowLeft className="h-4 w-4" />
@@ -176,7 +178,7 @@ export function ConversationView({
         >
           <ShieldAlert className="h-4 w-4" />
         </IconButton>
-        <span className="mx-1 h-5 w-px bg-border" />
+        <span className="mx-1 h-5 w-px shrink-0 bg-border" />
         <IconButton
           label={conv.flagged ? 'Markierung entfernen (S)' : 'Markieren (S)'}
           size="icon-sm"
@@ -256,6 +258,8 @@ export function ConversationView({
           })}
         </div>
       </div>
+
+      {mobile && <MobileReplyBar msgRef={toRef(latest)} />}
 
       <MoveDialog
         open={moveOpen}

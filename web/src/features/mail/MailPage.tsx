@@ -21,7 +21,8 @@ import { errorMessage } from '@/lib/api';
 import { useAccountMap, useFeature, useSettings } from '@/lib/queries';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
-import { EmptyState } from '@/components/ui';
+import { useSwipeNav } from '@/lib/gestures';
+import { EmptyState, SidebarSheet } from '@/components/ui';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { b64url, fetchListPage, folderLabel, folderPath, fromB64url, mailKeys, refKey, toRef, type ListView, type MessageRef } from './api';
 import { safeDecodeURIComponent } from './mailto';
@@ -181,7 +182,20 @@ export function MailPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const viewKey = JSON.stringify(view);
   useEffect(() => setSelected(new Set()), [viewKey]);
+  // Mobil: immer nur eine Ansicht (Liste oder Nachricht), Ordner als Schublade
+  const isMobile = useIsMobile();
+  // Ohne Lesebereich: Zurück zur Liste hebt die Auswahl der eben gelesenen Nachricht
+  // auf – sonst stünde sie als Mehrfachauswahl samt Massenbearbeitungs-Leiste da.
+  const hadCurrent = useRef(false);
+  useEffect(() => {
+    if ((isMobile || settings.readingPane === 'off') && hadCurrent.current && !currentKey) setSelected(new Set());
+    hadCurrent.current = !!currentKey;
+  }, [isMobile, settings.readingPane, currentKey]);
 
+  // Mobil öffnet eine Nachricht aus der Liste einen eigenen Verlaufseintrag: Zurück-Taste
+  // bzw. -Wischgeste des Systems führen dann zur Liste statt aus dem Postfach heraus.
+  // Blättern zur nächsten Nachricht ersetzt den Eintrag nur (Merker im history-state).
+  const fromList = (loc.state as { kMsg?: boolean } | null)?.kMsg === true;
   const openMessage = useCallback(
     (m: MessageSummary | MessageRef | null, focus?: MessageSummary) => {
       const next = new URLSearchParams(params);
@@ -189,10 +203,16 @@ export function MailPage() {
       else next.delete('m');
       if (m && focus) next.set('focus', encodeRef(toRef(focus)));
       else next.delete('focus');
-      setParams(next, { replace: true });
+      const push = isMobile && !!m && !params.get('m');
+      setParams(next, { replace: !push, state: m && (push || fromList) ? { kMsg: true } : undefined });
     },
-    [params, setParams],
+    [params, setParams, isMobile, fromList],
   );
+  /** Leseansicht schließen – mobil per Verlaufsschritt zurück, wenn sie aus der Liste kam */
+  const closeMessage = useCallback(() => {
+    if (fromList && params.get('m')) navigate(-1);
+    else openMessage(null);
+  }, [fromList, params, navigate, openMessage]);
 
   // Unterhaltung der geöffneten Nachricht. Wird genau diese Nachricht aus der
   // Unterhaltung entfernt (z. B. einzeln archiviert), bleibt der Rest offen.
@@ -226,8 +246,8 @@ export function MailPage() {
   const afterRemove = useCallback(() => {
     const next = rows[indexOfCurrent + 1] ?? rows[indexOfCurrent - 1];
     if (next && next !== currentConv) openMessage(next.latest);
-    else openMessage(null);
-  }, [rows, indexOfCurrent, currentConv, openMessage]);
+    else closeMessage();
+  }, [rows, indexOfCurrent, currentConv, openMessage, closeMessage]);
 
   /* ───────────── Titel ───────────── */
   let title = 'Alle Posteingänge';
@@ -374,8 +394,6 @@ export function MailPage() {
   openMessageRef.current = openMessage;
 
   /* ───────────── Layout ───────────── */
-  // Mobil: immer nur eine Ansicht (Liste oder Nachricht), Ordner als Schublade
-  const isMobile = useIsMobile();
   const [foldersOpen, setFoldersOpen] = useState(false);
   const drawerKey = JSON.stringify(view);
   useEffect(() => setFoldersOpen(false), [drawerKey]);
@@ -463,7 +481,7 @@ export function MailPage() {
           conv={currentConv}
           account={accountMap.get(current.accountId)}
           folderRole={readerRole}
-          onBack={pane === 'off' ? () => openMessage(null) : undefined}
+          onBack={pane === 'off' ? closeMessage : undefined}
           onAfterRemove={afterRemove}
           focusKey={focusKey}
           onOpenWindow={isMobile ? undefined : () => openInWindow(currentConv.latest, currentConv.messages)}
@@ -475,7 +493,7 @@ export function MailPage() {
           msgRef={readerRef}
           account={accountMap.get(readerRef.accountId)}
           folderRole={readerRole}
-          onBack={pane === 'off' ? () => openMessage(null) : undefined}
+          onBack={pane === 'off' ? closeMessage : undefined}
           onAfterRemove={afterRemove}
           onOpenWindow={isMobile ? undefined : () => openInWindow(readerRef)}
         />
@@ -488,11 +506,41 @@ export function MailPage() {
     </EmptyState>
   );
 
+  // Mobil: in der Leseansicht wischen = vorherige/nächste Nachricht, vom Rand = zurück
+  const readerBox = useRef<HTMLDivElement>(null);
+  const [slide, setSlide] = useState<{ dir: 1 | -1; n: number } | null>(null);
+  const swipeTo = (delta: 1 | -1) => {
+    const idx = indexOfCurrent + delta;
+    if (indexOfCurrent < 0 || !rows[idx]) {
+      navigator.vibrate?.([8, 40, 8]);
+      toast(delta > 0 ? 'Keine weitere Nachricht' : 'Keine neuere Nachricht', { duration: 1200 });
+      return;
+    }
+    setSlide((s) => ({ dir: delta, n: (s?.n ?? 0) + 1 }));
+    goRelative(delta);
+  };
+  useSwipeNav(
+    readerBox,
+    { onSwipeLeft: () => swipeTo(1), onSwipeRight: () => swipeTo(-1), onEdgeBack: closeMessage },
+    isMobile && !!current,
+  );
+
   const content =
     view === 'scheduled' ? (
       <div className="min-h-0 min-w-0 flex-1">{listEl}</div>
     ) : pane === 'off' ? (
-      <div className="min-h-0 min-w-0 flex-1">{current ? reader : listEl}</div>
+      current ? (
+        <div ref={readerBox} className="min-h-0 min-w-0 flex-1 overflow-hidden">
+          <div
+            key={slide ? `${slide.n}` : undefined}
+            className={cn('h-full', slide && (slide.dir > 0 ? 'animate-slide-in-right' : 'animate-slide-in-left'))}
+          >
+            {reader}
+          </div>
+        </div>
+      ) : (
+        <div className="min-h-0 min-w-0 flex-1">{listEl}</div>
+      )
     ) : (
       <div className={cn('flex min-h-0 min-w-0 flex-1', pane === 'bottom' ? 'flex-col' : 'flex-row')}>
         <div className={cn('min-h-0 min-w-0 border-border', pane === 'bottom' ? 'h-[42%] border-b' : 'w-[clamp(320px,34%,460px)] shrink-0 border-r')}>
@@ -506,24 +554,20 @@ export function MailPage() {
     return (
       <div className="flex h-full min-h-0 flex-col">
         {!current && (
-          <div className="flex h-10 shrink-0 items-center border-b border-border bg-surface px-2">
+          <div className="flex h-12 shrink-0 items-center border-b border-border bg-surface px-1.5">
             <button
               type="button"
               onClick={() => setFoldersOpen(true)}
-              className="inline-flex items-center gap-2 rounded-md px-2 py-1 text-sm font-medium text-muted hover:bg-hover hover:text-fg"
+              className="inline-flex h-10 items-center gap-2.5 rounded-lg px-3 text-[15px] font-medium text-muted active:bg-hover"
             >
-              <Menu className="h-4 w-4" /> Ordner &amp; Konten
+              <Menu className="h-5 w-5" /> Ordner &amp; Konten
             </button>
           </div>
         )}
         {content}
-        {foldersOpen && (
-          <div className="fixed inset-0 z-40 flex animate-fade-in bg-slate-950/40 backdrop-blur-sm" onClick={() => setFoldersOpen(false)}>
-            <div className="h-full max-w-[85vw] shadow-pop" onClick={(e) => e.stopPropagation()}>
-              <MailSidebar current={view} />
-            </div>
-          </div>
-        )}
+        <SidebarSheet open={foldersOpen} onClose={() => setFoldersOpen(false)} className="w-auto">
+          <MailSidebar current={view} />
+        </SidebarSheet>
       </div>
     );
   }

@@ -57,7 +57,7 @@ function TB({ active, onClick, label, children, disabled }: { active?: boolean; 
       onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       className={cn(
-        'inline-flex h-7 w-7 items-center justify-center rounded text-fg/80 hover:bg-hover disabled:opacity-40 [&_svg]:h-4 [&_svg]:w-4',
+        'inline-flex h-7 w-7 items-center justify-center rounded text-fg/80 hover:bg-hover disabled:opacity-40 [&_svg]:h-4 [&_svg]:w-4 pointer-coarse:h-10 pointer-coarse:w-10 pointer-coarse:rounded-lg',
         active && 'bg-primary-soft text-primary',
       )}
     >
@@ -72,28 +72,50 @@ function Sep() {
 
 /** Kleines Popover für Farbauswahl */
 function Popover({ trigger, children, label }: { trigger: ReactNode; children: (close: () => void) => ReactNode; label: string }) {
-  const [open, setOpen] = useState(false);
+  // Fest positioniert (am Auslöser ausgerichtet): Mobil scrollt die Werkzeugleiste
+  // waagerecht und würde ein absolut positioniertes Popover abschneiden.
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const open = !!pos;
   useEffect(() => {
     if (!open) return;
-    const h = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const h = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setPos(null);
+    const close = () => setPos(null);
     document.addEventListener('mousedown', h);
-    return () => document.removeEventListener('mousedown', h);
+    window.addEventListener('resize', close);
+    // Scrollt die Leiste oder der Inhalt, passt die Position nicht mehr
+    document.addEventListener('scroll', close, true);
+    return () => {
+      document.removeEventListener('mousedown', h);
+      window.removeEventListener('resize', close);
+      document.removeEventListener('scroll', close, true);
+    };
   }, [open]);
+  const toggle = () => {
+    if (open) return setPos(null);
+    const r = ref.current?.getBoundingClientRect();
+    if (!r) return;
+    // Breite des Inhalts ≈ 11 rem + Rand; nicht über den rechten Bildschirmrand hinaus
+    setPos({ left: Math.max(8, Math.min(r.left, window.innerWidth - 240)), top: r.bottom + 4 });
+  };
   return (
     <div ref={ref} className="relative">
-      <TB label={label} onClick={() => setOpen((o) => !o)}>
+      <TB label={label} onClick={toggle}>
         {trigger}
       </TB>
-      {open && <div className="absolute left-0 top-8 z-50 rounded-lg border border-border bg-surface p-2 shadow-xl">{children(() => setOpen(false))}</div>}
+      {pos && (
+        <div className="fixed z-50 rounded-lg border border-border bg-surface p-2 shadow-xl" style={{ left: pos.left, top: pos.top }}>
+          {children(() => setPos(null))}
+        </div>
+      )}
     </div>
   );
 }
 
 function Swatches({ colors, onPick, onClear, clearLabel }: { colors: string[]; onPick: (c: string) => void; onClear: () => void; clearLabel: string }) {
   return (
-    <div className="w-44">
-      <div className="grid grid-cols-6 gap-1">
+    <div className="w-44 pointer-coarse:w-[13.5rem]">
+      <div className="grid grid-cols-6 gap-1 pointer-coarse:gap-1.5">
         {colors.map((c) => (
           <button
             key={c}
@@ -101,7 +123,7 @@ function Swatches({ colors, onPick, onClear, clearLabel }: { colors: string[]; o
             title={c}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onPick(c)}
-            className="h-6 w-6 rounded border border-border"
+            className="h-6 w-6 rounded border border-border pointer-coarse:h-8 pointer-coarse:w-8"
             style={{ backgroundColor: c }}
           />
         ))}
@@ -178,10 +200,10 @@ export function EditorToolbar({
     setLinkOpen(false);
   };
 
-  const selectCls = 'h-7 rounded border border-transparent bg-transparent px-1 text-xs text-fg hover:border-border focus:border-primary focus:outline-none';
+  const selectCls = 'h-7 rounded border border-transparent bg-transparent px-1 text-xs text-fg hover:border-border focus:border-primary focus:outline-none pointer-coarse:h-10 pointer-coarse:text-sm';
 
   return (
-    <div className="flex flex-wrap items-center gap-0.5 border-b border-border bg-surface px-2 py-1">
+    <div className="flex flex-wrap items-center gap-0.5 border-b border-border bg-surface px-2 py-1 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none] [&>*]:shrink-0">
       <TB label="Rückgängig (Strg+Z)" onClick={() => editor.chain().focus().undo().run()} disabled={!s.canUndo}>
         <Undo2 />
       </TB>

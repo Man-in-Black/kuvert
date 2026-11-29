@@ -49,6 +49,7 @@ import { hasRemoteContent } from './sanitize';
 import { safeDecodeURIComponent } from './mailto';
 import { MoveDialog } from './components/MoveDialog';
 import { useQueryClient } from '@tanstack/react-query';
+import { useIsMobile } from '@/lib/useIsMobile';
 
 export function MessageView({
   msgRef,
@@ -84,6 +85,9 @@ export function MessageView({
   const messageBanners = useExtensions('messageBanners');
   const [showDetails, setShowDetails] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
+  // Mobil: Antworten & Co. als große Leiste am unteren Rand (eingebettet übernimmt das die Unterhaltung)
+  const mobile = useIsMobile();
+  const replyBar = mobile && !embedded;
 
   const { data: msg, isLoading, error } = useQuery({
     queryKey: mailKeys.message(msgRef.accountId, msgRef.folderId, msgRef.id),
@@ -192,17 +196,19 @@ export function MessageView({
   return (
     <div className={cn('bg-surface', embedded ? 'rounded-lg border border-border shadow-sm' : 'flex h-full min-h-0 flex-col')}>
       {/* Aktionsleiste */}
-      <div className={cn('flex flex-wrap items-center gap-0.5 border-b border-border px-2', embedded ? 'py-1' : 'py-1.5')}>
+      <div className={cn('flex items-center gap-0.5 border-b border-border px-2', embedded ? 'py-1' : 'py-1.5')}>
         {onBack && (
           <IconButton label="Zurück" size="icon-sm" onClick={onBack}>
             <ArrowLeft className="h-4 w-4" />
           </IconButton>
         )}
+        {/* Mobil eine waagerecht scrollbare Zeile statt mehrerer umbrechender */}
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:[scrollbar-width:none]">
         {isDraft ? (
           <Button size="sm" variant="primary" icon={<PenLine className="h-4 w-4" />} onClick={() => actions.editDraft(msg, ref, true)}>
             Entwurf bearbeiten
           </Button>
-        ) : (
+        ) : replyBar ? null : (
           <>
             <IconButton label="Antworten (R)" size="icon-sm" onClick={() => actions.reply(msg, ref, 'reply')}>
               <Reply className="h-4 w-4" />
@@ -215,7 +221,7 @@ export function MessageView({
             </IconButton>
           </>
         )}
-        <span className="mx-1 h-5 w-px bg-border" />
+        {(isDraft || !replyBar) && <span className="mx-1 h-5 w-px shrink-0 bg-border" />}
         <IconButton
           label="Archivieren (E)"
           size="icon-sm"
@@ -242,7 +248,7 @@ export function MessageView({
         >
           <ShieldAlert className="h-4 w-4" />
         </IconButton>
-        <span className="mx-1 h-5 w-px bg-border" />
+        <span className="mx-1 h-5 w-px shrink-0 bg-border" />
         <IconButton label={msg.flagged ? 'Markierung entfernen (S)' : 'Markieren (S)'} size="icon-sm" onClick={() => void actions.toggleFlag([msg])}>
           <Flag className={cn('h-4 w-4', msg.flagged && 'fill-danger text-danger')} />
         </IconButton>
@@ -254,7 +260,7 @@ export function MessageView({
             <C accountId={msgRef.accountId} folderId={msgRef.folderId} message={msg} />
           </Fragment>
         ))}
-        <span className="flex-1" />
+        </div>
         {onOpenWindow && (
           <IconButton label="In neuem Fenster öffnen" size="icon-sm" onClick={onOpenWindow}>
             <ExternalLink className="h-4 w-4" />
@@ -387,7 +393,7 @@ export function MessageView({
 
         <AttachmentList attachments={msg.attachments} msgRef={ref} />
 
-        {!isDraft && showReplyButtons && (
+        {!isDraft && showReplyButtons && !mobile && (
           <div className="mt-6 flex flex-wrap gap-2">
             <Button icon={<Reply className="h-4 w-4" />} onClick={() => actions.reply(msg, ref, 'reply')}>
               Antworten
@@ -401,6 +407,8 @@ export function MessageView({
           </div>
         )}
       </div>
+
+      {replyBar && !isDraft && <MobileReplyBar msgRef={msgRef} />}
 
       <MoveDialog
         open={moveOpen}
@@ -609,4 +617,37 @@ function printSrcDoc(html: string) {
   );
   frame.srcdoc = html;
   document.body.appendChild(frame);
+}
+
+/**
+ * Mobil: Antworten, Allen antworten und Weiterleiten als große Schaltflächen am
+ * unteren Rand – mit dem Daumen erreichbar, unabhängig von der Scrollposition.
+ */
+export function MobileReplyBar({ msgRef }: { msgRef: MessageRef }) {
+  const actions = useMailActions();
+  const { data: msg } = useQuery({
+    queryKey: mailKeys.message(msgRef.accountId, msgRef.folderId, msgRef.id),
+    queryFn: () => fetchMessage(msgRef),
+    staleTime: 5 * 60_000,
+  });
+  if (!msg) return null;
+  const ref = toRef(msg);
+  const btn =
+    'flex h-12 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl text-[12px] font-medium text-fg/85 transition-colors active:bg-hover [&_svg]:h-5 [&_svg]:w-5';
+  return (
+    <div className="flex shrink-0 gap-1 border-t border-border bg-surface px-2 py-1.5">
+      <button type="button" className={cn(btn, 'bg-primary-soft text-primary')} onClick={() => actions.reply(msg, ref, 'reply')}>
+        <Reply />
+        Antworten
+      </button>
+      <button type="button" className={btn} onClick={() => actions.reply(msg, ref, 'replyAll')}>
+        <ReplyAll />
+        Allen antworten
+      </button>
+      <button type="button" className={btn} onClick={() => actions.reply(msg, ref, 'forward')}>
+        <Forward />
+        Weiterleiten
+      </button>
+    </div>
+  );
 }

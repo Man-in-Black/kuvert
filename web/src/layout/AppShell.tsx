@@ -54,7 +54,7 @@ export function AppShell() {
     <div className="flex h-full flex-col md:flex-row">
       <Sidebar main={main} system={system} collapsed={collapsed} onToggle={toggle} />
 
-      <main className="min-h-0 min-w-0 flex-1 pb-[60px] md:pb-0">
+      <main className="min-h-0 min-w-0 flex-1 pb-[calc(60px+env(safe-area-inset-bottom))] md:pb-0">
         <Routes>
           {routes.map((r) => (
             // Eigene Fehlergrenze je Modulroute: ein Renderfehler (z. B. in Kalender oder Dateien) legt nur diesen
@@ -337,7 +337,7 @@ function MobileNav({ main, system }: { main: NavItem[]; system: NavItem[] }) {
 
   return (
     <>
-      <nav className="fixed inset-x-0 bottom-0 z-30 flex h-[60px] items-stretch border-t border-border bg-surface/90 px-1 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl md:hidden">
+      <nav className="fixed inset-x-0 bottom-0 z-30 flex h-[calc(60px+env(safe-area-inset-bottom))] items-stretch border-t border-border bg-surface/90 px-1 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl md:hidden">
         {primary.map((n) => (
           <NavLink
             key={n.path}
@@ -369,7 +369,7 @@ function MobileNav({ main, system }: { main: NavItem[]; system: NavItem[] }) {
                 <div className="truncate font-medium">{app?.user?.name}</div>
                 <div className="truncate text-xs text-muted">{app?.user?.email}</div>
               </div>
-              <button type="button" className="rounded-md p-1.5 text-muted hover:bg-hover" onClick={() => setMore(false)} aria-label="Schließen">
+              <button type="button" className="rounded-lg p-2.5 text-muted hover:bg-hover" onClick={() => setMore(false)} aria-label="Schließen">
                 <X className="h-5 w-5" />
               </button>
             </div>

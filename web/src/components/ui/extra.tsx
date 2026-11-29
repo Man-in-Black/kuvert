@@ -2,7 +2,7 @@
  * Ergänzende UI-Bausteine: Karten, Seitenköpfe, Kennzahlen, Tabellen,
  * Skeletons, Tastenkürzel, Tooltip, Seitenpanel (Drawer), Kopieren-Button.
  */
-import { useEffect, useState, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -233,19 +233,56 @@ export function CodeBox({ value, className, multiline }: { value: string; classN
 /* ───────────────────────────── Mobile Seitenleiste ───────────────────────────── */
 
 /** Seitenleiste als Schublade von links – für schmale Bildschirme */
-export function SidebarSheet({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {
+export function SidebarSheet({ open, onClose, children, className }: { open: boolean; onClose: () => void; children: ReactNode; className?: string }) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+  // Nach links wischen schließt die Schublade (sie folgt dabei dem Finger)
+  const panel = useRef<HTMLElement>(null);
+  const drag = useRef<{ x: number; y: number; dx: number; axis: 'x' | 'y' | null } | null>(null);
+  const setX = (x: number, animate: boolean) => {
+    const el = panel.current;
+    if (!el) return;
+    el.style.transition = animate ? 'transform 180ms ease-out' : 'none';
+    el.style.transform = x ? `translateX(${x}px)` : '';
+  };
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-40 flex animate-fade-in bg-slate-950/40 backdrop-blur-sm" onClick={onClose}>
       <aside
-        className="flex h-full w-72 max-w-[85vw] flex-col bg-surface pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-pop"
+        ref={panel}
+        className={cn('flex h-full w-72 max-w-[85vw] flex-col bg-surface pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-pop', className)}
         onClick={(e) => e.stopPropagation()}
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          drag.current = t && e.touches.length === 1 ? { x: t.clientX, y: t.clientY, dx: 0, axis: null } : null;
+        }}
+        onTouchMove={(e) => {
+          const d = drag.current;
+          const t = e.touches[0];
+          if (!d || !t) return;
+          const dx = t.clientX - d.x;
+          const dy = t.clientY - d.y;
+          if (!d.axis) {
+            if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+            d.axis = dx < 0 && Math.abs(dx) > Math.abs(dy) * 1.3 ? 'x' : 'y';
+          }
+          if (d.axis !== 'x') return;
+          d.dx = Math.min(0, dx);
+          setX(d.dx, false);
+        }}
+        onTouchEnd={() => {
+          const d = drag.current;
+          drag.current = null;
+          if (!d || d.axis !== 'x') return;
+          if (d.dx < -70) {
+            setX(-(panel.current?.offsetWidth ?? 300), true);
+            setTimeout(onClose, 160);
+          } else setX(0, true);
+        }}
       >
         {children}
       </aside>

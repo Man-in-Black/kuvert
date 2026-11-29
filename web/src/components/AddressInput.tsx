@@ -79,7 +79,7 @@ export function AddressInput({
   return (
     <div className={cn('relative', className)}>
       <div
-        className="flex min-h-9 flex-wrap items-center gap-1 rounded-md px-1 py-1"
+        className="flex min-h-9 flex-wrap items-center gap-1 rounded-md px-1 py-1 pointer-coarse:min-h-11"
         onClick={() => inputRef.current?.focus()}
       >
         {value.map((a) => (
@@ -95,7 +95,7 @@ export function AddressInput({
             <span className="truncate">{a.name || a.address}</span>
             <button
               type="button"
-              className="rounded-full p-0.5 text-muted hover:bg-hover hover:text-fg"
+              className="rounded-full p-0.5 text-muted hover:bg-hover hover:text-fg pointer-coarse:p-1.5"
               onClick={(e) => {
                 e.stopPropagation();
                 onChange(value.filter((v) => v !== a));
@@ -128,7 +128,7 @@ export function AddressInput({
               add(parseAddressList(t));
             }
           }}
-          className="min-w-[120px] flex-1 bg-transparent px-1 py-0.5 text-sm outline-none placeholder:text-muted"
+          className="min-w-[120px] flex-1 bg-transparent px-1 py-0.5 text-sm outline-none placeholder:text-muted max-md:text-base"
         />
       </div>
       {showList && (
@@ -142,7 +142,7 @@ export function AddressInput({
                 add([{ name: s.name, address: s.address }]);
               }}
               onMouseEnter={() => setActive(i)}
-              className={cn('flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm', i === active && 'bg-hover')}
+              className={cn('flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm pointer-coarse:py-2.5', i === active && 'bg-hover')}
             >
               <Avatar name={s.name} email={s.address} size={24} />
               <span className="min-w-0 flex-1">

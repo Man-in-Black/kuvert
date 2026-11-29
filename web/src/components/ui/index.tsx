@@ -16,6 +16,7 @@ import {
 import { createPortal } from 'react-dom';
 import { Check, Inbox, Loader2, X } from 'lucide-react';
 import { cn, colorFromString, initials } from '@/lib/utils';
+import { useIsMobile } from '@/lib/useIsMobile';
 
 export * from './extra';
 
@@ -33,12 +34,14 @@ const variants: Record<Variant, string> = {
   soft: 'bg-primary-soft text-primary hover:brightness-95 dark:hover:brightness-125',
   danger: 'bg-danger text-white shadow-soft hover:brightness-110 active:translate-y-px',
 };
+// Auf Touch-Geräten (grober Zeiger) wachsen die Schaltflächen auf fingertaugliche
+// 40–44 px; Maus-Bedienung behält die kompakten Maße.
 const sizes: Record<Size, string> = {
-  sm: 'h-8 px-3 text-xs gap-1.5 rounded-lg',
-  md: 'h-9 px-3.5 text-sm gap-2 rounded-lg',
-  lg: 'h-11 px-5 text-[15px] gap-2 rounded-xl',
-  icon: 'h-9 w-9 justify-center rounded-lg',
-  'icon-sm': 'h-7 w-7 justify-center rounded-md',
+  sm: 'h-8 px-3 text-xs gap-1.5 rounded-lg pointer-coarse:h-10 pointer-coarse:px-3.5 pointer-coarse:text-sm',
+  md: 'h-9 px-3.5 text-sm gap-2 rounded-lg pointer-coarse:h-11 pointer-coarse:px-4',
+  lg: 'h-11 px-5 text-[15px] gap-2 rounded-xl pointer-coarse:h-12',
+  icon: 'h-9 w-9 justify-center rounded-lg pointer-coarse:h-11 pointer-coarse:w-11',
+  'icon-sm': 'h-7 w-7 justify-center rounded-md pointer-coarse:h-10 pointer-coarse:w-10 pointer-coarse:rounded-lg pointer-coarse:[&_svg]:h-5 pointer-coarse:[&_svg]:w-5',
 };
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -85,11 +88,12 @@ export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: s
 
 /* ───────────────────────────── Formular ───────────────────────────── */
 
+// max-md:text-base: unter 16 px zoomt iOS beim Fokussieren eines Felds die ganze Seite heran
 const fieldBase =
-  'w-full rounded-lg border border-input-border bg-input px-3 text-sm text-fg shadow-[inset_0_1px_1px_rgb(15_23_42/0.03)] placeholder:text-subtle transition-[border-color,box-shadow] duration-150 hover:border-border-strong focus:border-primary focus:outline-none focus:shadow-glow disabled:cursor-not-allowed disabled:opacity-60';
+  'max-md:text-base w-full rounded-lg border border-input-border bg-input px-3 text-sm text-fg shadow-[inset_0_1px_1px_rgb(15_23_42/0.03)] placeholder:text-subtle transition-[border-color,box-shadow] duration-150 hover:border-border-strong focus:border-primary focus:outline-none focus:shadow-glow disabled:cursor-not-allowed disabled:opacity-60';
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, ...rest }, ref) {
-  return <input ref={ref} className={cn(fieldBase, 'h-9', className)} {...rest} />;
+  return <input ref={ref} className={cn(fieldBase, 'h-9 pointer-coarse:h-11', className)} {...rest} />;
 });
 
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea(
@@ -104,7 +108,7 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
   ref,
 ) {
   return (
-    <select ref={ref} className={cn(fieldBase, 'k-select h-9 cursor-pointer appearance-none pr-8', className)} {...rest}>
+    <select ref={ref} className={cn(fieldBase, 'k-select h-9 pointer-coarse:h-11 cursor-pointer appearance-none pr-8', className)} {...rest}>
       {children}
     </select>
   );
@@ -373,9 +377,16 @@ export function Dropdown({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
+  // Mobil: Menü als Aktionsblatt am unteren Rand (große Einträge, wird nicht von
+  // scrollenden Werkzeugleisten abgeschnitten)
+  const mobile = useIsMobile();
   useEffect(() => {
     if (!open) return;
-    const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
+    const close = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!ref.current?.contains(t) && !sheetRef.current?.contains(t)) setOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
     document.addEventListener('mousedown', close);
     document.addEventListener('keydown', onKey);
@@ -384,45 +395,66 @@ export function Dropdown({
       document.removeEventListener('keydown', onKey);
     };
   }, [open]);
+  const entries = items.map((it, i) =>
+    it.divider ? (
+      <div key={i} className="mx-1 my-1 border-t border-border" />
+    ) : (
+      <button
+        key={i}
+        type="button"
+        disabled={it.disabled}
+        onClick={() => {
+          setOpen(false);
+          it.onClick?.();
+        }}
+        className={cn(
+          'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-hover disabled:cursor-default disabled:hover:bg-transparent',
+          'pointer-coarse:gap-3 pointer-coarse:px-3 pointer-coarse:py-3 pointer-coarse:text-[15px] pointer-coarse:active:bg-hover',
+          it.danger ? 'text-danger hover:bg-danger/10' : 'text-fg',
+          it.disabled && !it.onClick && 'opacity-100',
+          it.disabled && it.onClick && 'opacity-50',
+        )}
+      >
+        {it.icon && (
+          <span className={cn('[&_svg]:h-4 [&_svg]:w-4 pointer-coarse:[&_svg]:h-5 pointer-coarse:[&_svg]:w-5', it.danger ? 'text-danger' : 'text-muted')}>{it.icon}</span>
+        )}
+        <span className="min-w-0 flex-1 truncate">{it.label}</span>
+        {it.checked && <Check className="h-4 w-4 text-primary" />}
+        {it.hint && <span className="ml-3 text-xs text-subtle">{it.hint}</span>}
+      </button>
+    ),
+  );
   return (
     <div ref={ref} className={cn('relative inline-block', className)}>
       <div onClick={() => setOpen((o) => !o)}>{trigger}</div>
-      {open && (
-        <div
-          className={cn(
-            'absolute z-40 min-w-52 animate-scale-in overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-pop',
-            align === 'right' ? 'right-0' : 'left-0',
-            side === 'top' ? 'bottom-full mb-1.5 origin-bottom' : 'mt-1.5 origin-top',
-          )}
-        >
-          {items.map((it, i) =>
-            it.divider ? (
-              <div key={i} className="mx-1 my-1 border-t border-border" />
-            ) : (
-              <button
-                key={i}
-                type="button"
-                disabled={it.disabled}
-                onClick={() => {
-                  setOpen(false);
-                  it.onClick?.();
-                }}
-                className={cn(
-                  'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm transition-colors hover:bg-hover disabled:cursor-default disabled:hover:bg-transparent',
-                  it.danger ? 'text-danger hover:bg-danger/10' : 'text-fg',
-                  it.disabled && !it.onClick && 'opacity-100',
-                  it.disabled && it.onClick && 'opacity-50',
-                )}
+      {open &&
+        (mobile ? (
+          createPortal(
+            <div className="fixed inset-0 z-[60] flex animate-fade-in items-end bg-slate-950/40" onClick={() => setOpen(false)}>
+              <div
+                ref={sheetRef}
+                role="menu"
+                className="max-h-[75vh] w-full animate-slide-up overflow-y-auto rounded-t-2xl border-t border-border bg-surface p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-pop"
+                onClick={(e) => e.stopPropagation()}
               >
-                {it.icon && <span className={cn('[&_svg]:h-4 [&_svg]:w-4', it.danger ? 'text-danger' : 'text-muted')}>{it.icon}</span>}
-                <span className="min-w-0 flex-1 truncate">{it.label}</span>
-                {it.checked && <Check className="h-4 w-4 text-primary" />}
-                {it.hint && <span className="ml-3 text-xs text-subtle">{it.hint}</span>}
-              </button>
-            ),
-          )}
-        </div>
-      )}
+                <div className="mx-auto mb-1 h-1 w-10 rounded-full bg-border-strong" aria-hidden />
+                {entries}
+              </div>
+            </div>,
+            document.body,
+          )
+        ) : (
+          <div
+            role="menu"
+            className={cn(
+              'absolute z-40 min-w-52 animate-scale-in overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-pop',
+              align === 'right' ? 'right-0' : 'left-0',
+              side === 'top' ? 'bottom-full mb-1.5 origin-bottom' : 'mt-1.5 origin-top',
+            )}
+          >
+            {entries}
+          </div>
+        ))}
     </div>
   );
 }
@@ -438,7 +470,7 @@ export function Tabs<T extends string>({ value, onChange, tabs, className }: { v
           type="button"
           onClick={() => onChange(t.value)}
           className={cn(
-            'rounded-md px-3 py-1 text-xs font-medium transition-all duration-150',
+            'shrink-0 whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-all duration-150 pointer-coarse:px-2.5 pointer-coarse:py-2 pointer-coarse:text-[13px]',
             value === t.value ? 'bg-surface text-fg shadow-soft ring-1 ring-border' : 'text-muted hover:text-fg',
           )}
         >

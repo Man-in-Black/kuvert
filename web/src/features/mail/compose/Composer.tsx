@@ -801,18 +801,21 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
         'flex flex-col overflow-hidden bg-surface',
         inWindow
           ? 'h-full w-full'
-          : cn(
-              'fixed z-40 border border-border shadow-2xl',
-              maximized
-                ? 'inset-4 rounded-xl md:inset-8'
-                : rect
-                  ? 'rounded-xl'
-                  : 'bottom-0 right-4 h-[min(680px,92vh)] w-[min(720px,calc(100vw-2rem))] rounded-t-xl',
-            ),
+          : isMobile
+            ? // Handy: Vollbild statt schwebendem Fenster
+              'fixed inset-0 z-40 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)]'
+            : cn(
+                'fixed z-40 border border-border shadow-2xl',
+                maximized
+                  ? 'inset-4 rounded-xl md:inset-8'
+                  : rect
+                    ? 'rounded-xl'
+                    : 'bottom-0 right-4 h-[min(680px,92vh)] w-[min(720px,calc(100vw-2rem))] rounded-t-xl',
+              ),
         frame.interacting && '[&_iframe]:pointer-events-none',
         entry.minimized && 'hidden',
       )}
-      style={rect && !inWindow ? { left: rect.x, top: rect.y, width: rect.w, height: rect.h } : undefined}
+      style={rect && !inWindow && !isMobile ? { left: rect.x, top: rect.y, width: rect.w, height: rect.h } : undefined}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault();
@@ -859,9 +862,11 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
             <IconButton label="Minimieren" size="icon-sm" onClick={() => setComposerMinimized(entry.key, true)}>
               <Minus className="h-4 w-4" />
             </IconButton>
-            <IconButton label={maximized ? 'Verkleinern' : 'Maximieren'} size="icon-sm" onClick={() => setMaximized(!maximized)}>
-              {maximized ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-            </IconButton>
+            {!isMobile && (
+              <IconButton label={maximized ? 'Verkleinern' : 'Maximieren'} size="icon-sm" onClick={() => setMaximized(!maximized)}>
+                {maximized ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              </IconButton>
+            )}
           </>
         )}
         <IconButton label={noPlainDraft ? 'Schließen' : 'Schließen (als Entwurf speichern)'} size="icon-sm" onClick={() => void close()}>
@@ -901,7 +906,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
             autoFocus={init.mode === 'new' && !to.length}
             className="min-w-0 flex-1"
           />
-          <div className="flex shrink-0 gap-1 pt-2 text-xs text-muted">
+          <div className="flex shrink-0 gap-1 pt-2 text-xs text-muted pointer-coarse:gap-0 pointer-coarse:pt-0.5 pointer-coarse:text-sm [&>button]:pointer-coarse:px-2.5 [&>button]:pointer-coarse:py-2">
             {!showCc && (
               <button type="button" className="hover:text-fg" onClick={() => setShowCc(true)}>
                 Cc
@@ -949,7 +954,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
               touch();
             }}
             autoFocus={init.mode === 'new' && to.length > 0}
-            className="h-9 min-w-0 flex-1 bg-transparent px-1 text-sm outline-none"
+            className="h-9 min-w-0 flex-1 bg-transparent px-1 text-sm outline-none pointer-coarse:h-11 max-md:text-base"
             placeholder="Betreff"
           />
           {importance === 'high' && <Badge color="#dc2626">Wichtig</Badge>}
@@ -1200,7 +1205,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
                 touch();
               }}
               className={cn(
-                'inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs disabled:opacity-40',
+                'inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs disabled:opacity-40 pointer-coarse:h-10',
                 smime.sign ? 'bg-success/15 text-success' : 'text-muted hover:bg-hover',
               )}
             >
@@ -1213,7 +1218,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
                 setSmime((s) => ({ ...s, encrypt: !s.encrypt }));
                 touch();
               }}
-              className={cn('inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs', smime.encrypt ? 'bg-primary-soft text-primary' : 'text-muted hover:bg-hover')}
+              className={cn('inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs pointer-coarse:h-10', smime.encrypt ? 'bg-primary-soft text-primary' : 'text-muted hover:bg-hover')}
             >
               <Lock className="h-4 w-4" /> Verschlüsseln
             </button>
