@@ -99,6 +99,29 @@ export interface TaskSource {
   provider(userId: string): TasksProvider;
 }
 
+/** Treffer einer Wissensquelle (z. B. Wiki-Seite) für den KI-Chat */
+export interface KnowledgeHit {
+  title: string;
+  url: string;
+  /** Fundort, z. B. „Buch › Kapitel“ */
+  location?: string;
+  /** Inhalt (reiner Text, bereits gekürzt) */
+  text: string;
+}
+
+/**
+ * Zusätzliche Wissensquelle für den KI-Chat (z. B. BookStack). Wird durchsucht, wenn der Benutzer
+ * im Chat „Wiki durchsuchen“ eingeschaltet hat.
+ */
+export interface KnowledgeSource {
+  id: string;
+  /** Anzeigename, z. B. „BookStack“ */
+  name: string;
+  /** Für diesen Benutzer eingerichtet? */
+  available(userId: string): boolean;
+  search(userId: string, query: string, opts: { limit: number; signal?: AbortSignal }): Promise<KnowledgeHit[]>;
+}
+
 /** Zentrale Hook-Sammlung – Module registrieren sich in `init()`. */
 export class Hooks {
   readonly messageView: MessageViewHook[] = [];
@@ -109,6 +132,7 @@ export class Hooks {
   readonly attachmentResolvers: AttachmentResolver[] = [];
   readonly contactSources: ContactSource[] = [];
   readonly taskSources: TaskSource[] = [];
+  readonly knowledgeSources: KnowledgeSource[] = [];
   /** Wird vom Suchmodul gesetzt, wenn ein Index verfügbar ist */
   searchIndex: SearchIndexHook | null = null;
 

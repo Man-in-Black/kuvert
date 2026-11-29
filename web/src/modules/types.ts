@@ -78,6 +78,22 @@ export interface TimeEntryExtensionProps {
   compact?: boolean;
 }
 
+/** Dialog, der Links einfügt (z. B. Wiki-Seiten im Chat) */
+export interface LinkSourceDialogProps {
+  open: boolean;
+  onClose: () => void;
+  /** Link an der Cursorposition einfügen */
+  insertLink: (name: string, url: string) => void;
+}
+
+/** Zusätzlicher Eintrag im Menü „Anhängen“ der Chat-Eingabe (z. B. „Wiki-Seite verlinken …“) */
+export interface ChatLinkSource {
+  id: string;
+  label: string;
+  icon: ReactNode;
+  dialog: ComponentType<LinkSourceDialogProps>;
+}
+
 export interface RouteDef {
   /** z. B. "mail/*" */
   path: string;
@@ -124,6 +140,8 @@ export interface WebModule {
   composerOptions?: ComponentType<ComposerExtensionProps>[];
   /** Weitere Quellen im Menü „Anhängen“ des Editors (z. B. Paperless) */
   composerAttachSources?: ComposerAttachSource[];
+  /** Weitere Einträge im Menü „Anhängen“ der Chat-Eingabe, die Links einfügen (z. B. BookStack) */
+  chatLinkSources?: ChatLinkSource[];
   /** Knöpfe an Mail-Anhängen in der Nachrichtenansicht (z. B. „An Paperless senden“) */
   attachmentActions?: ComponentType<AttachmentExtensionProps>[];
   /** Aktionen in der Nachrichtenansicht (z. B. "Zusammenfassen") */

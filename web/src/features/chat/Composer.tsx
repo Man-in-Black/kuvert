@@ -6,6 +6,7 @@ import type { ChatBridgeType, ChatCapabilities, ChatConversation, ChatMessage, C
 import { Button, IconButton } from '@/components/ui';
 import { api, errorMessage, uploadFile } from '@/lib/api';
 import { useAccountsWith } from '@/lib/queries';
+import { useExtensions } from '@/modules/context';
 import { StoragePickerDialog, type StoragePickResult } from '@/features/files/StorageBrowser';
 import { cn, formatSize } from '@/lib/utils';
 import { FULL_CAPS, applyNewMessage, chatApi, drafts, upsertMessage, useChatSettings, useParticipants, userName } from './api';
@@ -89,6 +90,10 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const hasCloud = useAccountsWith('storage').length > 0;
   const [attachOpen, setAttachOpen] = useState(false);
   const [cloudMode, setCloudMode] = useState<'attach' | 'link' | null>(null);
+  /** Link-Quellen anderer Module (z. B. BookStack-Wiki) und der gerade geöffnete Dialog */
+  const linkSources = useExtensions('chatLinkSources');
+  const [linkSource, setLinkSource] = useState<string | null>(null);
+  const ActiveLinkDialog = linkSources.find((s) => s.id === linkSource)?.dialog;
   const lastTyping = useRef(0);
   const stash = useRef<string | null>(null);
 
@@ -192,11 +197,25 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
     ...(caps.files
       ? [
           { label: 'Datei hochladen …', icon: <Upload />, onClick: () => fileInput.current?.click() },
-          { label: 'Aus Cloud anhängen …', icon: <Cloud />, onClick: () => setCloudMode('attach') },
+          ...(hasCloud ? [{ label: 'Aus Cloud anhängen …', icon: <Cloud />, onClick: () => setCloudMode('attach') }] : []),
         ]
       : []),
-    { label: 'Cloud-Link einfügen …', icon: <Link2 />, onClick: () => setCloudMode('link') },
+    ...(hasCloud ? [{ label: 'Cloud-Link einfügen …', icon: <Link2 />, onClick: () => setCloudMode('link') }] : []),
+    ...linkSources.map((s) => ({ label: s.label, icon: s.icon, onClick: () => setLinkSource(s.id) })),
   ];
+
+  /** Link einer Link-Quelle an der Cursorposition einfügen */
+  const insertLink = (name: string, url: string) => {
+    const ed = editorRef.current?.editor;
+    if (!ed || ed.isDestroyed) return;
+    ed.chain()
+      .focus()
+      .insertContent([
+        { type: 'text', text: name, marks: [{ type: 'link', attrs: { href: url } }] },
+        { type: 'text', text: ' ' },
+      ])
+      .run();
+  };
 
   useImperativeHandle(ref, () => ({ addFiles, focus: () => editorRef.current?.focus() }));
 
@@ -342,7 +361,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
       <div className="overflow-hidden rounded-2xl border border-input-border bg-input transition-[border-color,box-shadow] focus-within:border-primary focus-within:shadow-glow">
         {showFormat && !preview && <FormatBar editor={editor} />}
         <div className="flex items-end gap-1 py-1 pl-1 pr-1">
-          {!p.editing && hasCloud ? (
+          {!p.editing && (hasCloud || linkSources.length > 0) ? (
             <Popover
               open={attachOpen}
               onOpenChange={setAttachOpen}
@@ -484,6 +503,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
           e.target.value = '';
         }}
       />
+      {ActiveLinkDialog && <ActiveLinkDialog open onClose={() => setLinkSource(null)} insertLink={insertLink} />}
       <StoragePickerDialog
         open={cloudMode !== null}
         onClose={() => setCloudMode(null)}

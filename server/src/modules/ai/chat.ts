@@ -5,6 +5,7 @@
  */
 import type { AiChatRequest, AiChatSource, MessageSummary, User } from '@kuvert/shared';
 import type { AccountRecord, ModuleContext } from '../../core/module.js';
+import type { KnowledgeHit } from '../../core/hooks.js';
 import { htmlToText } from '../../core/mime.js';
 import { settleByAccount } from '../../routes/util.js';
 import { chatComplete, type ChatMessage } from './backends.js';
@@ -56,6 +57,10 @@ export function buildChatSystem(opts: {
   sources?: string;
   searchQuery?: string;
   searched: boolean;
+  /** Treffer aus Wissensquellen (Wiki) als fertiger Textblock (Nummern schließen an die Mails an) */
+  knowledge?: string;
+  knowledgeQuery?: string;
+  knowledgeSearched?: boolean;
 }): string {
   const parts = [
     'Du bist der KI-Assistent in Kuvert, einer selbst gehosteten App für E-Mail, Kalender, Kontakte, Aufgaben und Dateien.',
@@ -84,6 +89,15 @@ export function buildChatSystem(opts: {
     );
   } else if (opts.searched) {
     parts.push(`Für die aktuelle Frage wurde das Postfach durchsucht (Suchanfrage: ${opts.searchQuery}), aber es gab keine Treffer. Sag das dem Benutzer.`);
+  }
+  if (opts.knowledge) {
+    parts.push(
+      `Für die aktuelle Frage wurde das interne Wiki (Dokumentation, Anleitungen) durchsucht (Suchanfrage: ${opts.knowledgeQuery}). Gefundene Seiten:\n"""\n${opts.knowledge}\n"""\n` +
+        'Stütze dich bei Fachfragen auf diese Seiten und nenne bei Aussagen die Nummer der Seite in eckigen Klammern, z. B. [3]. ' +
+        'Wenn die Seiten die Frage nicht beantworten, sag das, statt etwas zu erfinden.',
+    );
+  } else if (opts.knowledgeSearched) {
+    parts.push(`Für die aktuelle Frage wurde das interne Wiki durchsucht (Suchanfrage: ${opts.knowledgeQuery}), aber es gab keine passenden Seiten.`);
   }
   return parts.join('\n\n');
 }
@@ -257,4 +271,71 @@ export async function formatSources(ctx: ModuleContext, userId: string, items: M
     text: blocks.join('\n\n'),
     sources: items.map((m) => ({ accountId: m.accountId, folderId: m.folderId, id: m.id, subject: m.subject, from: m.from, date: m.date })),
   };
+}
+
+/* ───────────────────────────── Wissensquellen (Wiki) ───────────────────────────── */
+
+const KNOWLEDGE_HITS = 6;
+
+/**
+ * Lässt das Modell Stichwörter für die Wiki-Suche formulieren. null, wenn die Frage kein
+ * Wissen aus der Dokumentation braucht (z. B. reine Formulierungshilfe).
+ */
+export async function planKnowledgeSearch(model: string, history: ChatMessage[], signal: AbortSignal): Promise<string | null> {
+  const convo = history
+    .slice(-6)
+    .map((m) => `${m.role === 'user' ? 'Benutzer' : 'Assistent'}: ${m.content.slice(0, 1500)}`)
+    .join('\n\n');
+  const system = [
+    'Du formulierst Suchanfragen für das interne Wiki des Benutzers (Dokumentation, Anleitungen, Prozesse, Kundeninfos).',
+    'Die Suche ist eine Volltextsuche: 1 bis 4 aussagekräftige Stichwörter (Fachbegriffe, Produkt- oder Kundennamen), keine Füllwörter, keine ganzen Sätze.',
+    'Antworte ausschließlich mit JSON: {"search": true, "query": "…"} oder {"search": false}.',
+    'search=false, wenn die letzte Frage kein Wissen aus der Dokumentation braucht (Smalltalk, Formulierungshilfe, Fragen nur zu Mails).',
+  ].join('\n');
+  const raw = await chatComplete(
+    model,
+    [
+      { role: 'system', content: system },
+      { role: 'user', content: `Gespräch:\n${convo}\n\nErzeuge die Wiki-Suchanfrage für die letzte Nachricht des Benutzers.` },
+    ],
+    { temperature: 0, signal, json: true },
+  );
+  const cleaned = removeThinkBlocks(raw);
+  const open = cleaned.indexOf('{');
+  const close = cleaned.lastIndexOf('}');
+  if (open < 0 || close < open) return null;
+  try {
+    const parsed = JSON.parse(cleaned.slice(open, close + 1)) as { search?: boolean; query?: unknown };
+    if (parsed.search === false || typeof parsed.query !== 'string') return null;
+    return parsed.query.trim().slice(0, 200) || null;
+  } catch {
+    return null;
+  }
+}
+
+export type SourcedHit = KnowledgeHit & { source: string };
+
+/** Alle verfügbaren Wissensquellen des Benutzers durchsuchen; Fehler einzelner Quellen werden übersprungen */
+export async function searchKnowledge(ctx: ModuleContext, userId: string, query: string, signal: AbortSignal): Promise<{ hits: SourcedHit[]; failed: string[] }> {
+  const sources = ctx.hooks.knowledgeSources.filter((s) => s.available(userId));
+  const failed: string[] = [];
+  const results = await Promise.all(
+    sources.map((s) =>
+      s
+        .search(userId, query, { limit: KNOWLEDGE_HITS, signal })
+        .then((hits) => hits.map((h) => ({ ...h, source: s.name })))
+        .catch(() => {
+          failed.push(s.name);
+          return [] as SourcedHit[];
+        }),
+    ),
+  );
+  return { hits: results.flat().slice(0, KNOWLEDGE_HITS * 2), failed };
+}
+
+/** Treffer als Textblock; die Nummern schließen an die Mail-Quellen an (offset = Anzahl Mails) */
+export function formatKnowledge(hits: SourcedHit[], offset: number): string {
+  return hits
+    .map((h, i) => [`[${offset + i + 1}] Seite: ${h.title}`, h.location ? `Ort: ${h.location}` : '', `Inhalt: ${h.text || '(leer)'}`].filter(Boolean).join('\n'))
+    .join('\n\n');
 }

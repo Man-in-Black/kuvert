@@ -6,8 +6,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { ArrowRight, CalendarPlus, CornerDownLeft, LogOut, Mail, PenSquare, Search } from 'lucide-react';
-import type { SearchResult } from '@kuvert/shared';
+import { ArrowRight, BookOpen, CalendarPlus, CornerDownLeft, LogOut, Mail, PenSquare, Search } from 'lucide-react';
+import type { BookStackSearchResult, SearchResult } from '@kuvert/shared';
 import { api } from '@/lib/api';
 import { useAppInfo, useFeature } from '@/lib/queries';
 import { cn, displayAddress, formatListDate } from '@/lib/utils';
@@ -135,6 +135,17 @@ export function CommandPalette() {
     placeholderData: keepPreviousData,
   });
 
+  // Mit BookStack: passende Wiki-Seiten (nur wenn ein Token hinterlegt ist – sonst schlägt die Abfrage still fehl)
+  const wikiOn = useFeature('bookstack');
+  const wikiHits = useQuery({
+    queryKey: ['bookstack', 'palette', debounced],
+    queryFn: () => api<BookStackSearchResult>('/bookstack/search', { query: { q: debounced, type: 'page', pageSize: 5 } }),
+    enabled: open && wikiOn && debounced.length >= 2,
+    staleTime: 30_000,
+    retry: false,
+    placeholderData: keepPreviousData,
+  });
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return commands;
@@ -143,7 +154,21 @@ export function CommandPalette() {
       const hay = `${c.label} ${c.group} ${c.keywords ?? ''}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
-    if (!searchOn || q.length < 2) return matching;
+    if (q.length < 2) return matching;
+    const wiki: Command[] = wikiOn
+      ? (wikiHits.data?.results ?? []).map((p) => ({
+          id: `wiki-${p.id}`,
+          group: 'Wiki',
+          label: p.name,
+          hint: p.bookName ?? undefined,
+          icon: <BookOpen />,
+          run: () => navigate(`/wiki?page=${p.id}${p.bookId ? `&book=${p.bookId}` : ''}`),
+        }))
+      : [];
+    if (wiki.length) {
+      wiki.push({ id: 'wiki-all', group: 'Wiki', label: `Im Wiki nach „${query.trim()}“ suchen`, icon: <Search />, run: () => navigate(`/wiki?q=${encodeURIComponent(query.trim())}`) });
+    }
+    if (!searchOn) return [...matching, ...wiki];
     const mails: Command[] = (mailHits.data?.items ?? []).map((m) => ({
       id: `mail-${m.accountId}-${m.folderId}-${m.id}`,
       group: mailHits.data ? `E-Mails · ${mailHits.data.total.toLocaleString('de-DE')} Treffer in ${mailHits.data.processingTimeMs} ms` : 'E-Mails',
@@ -162,8 +187,8 @@ export function CommandPalette() {
         run: () => navigate(`/mail/search?q=${encodeURIComponent(query.trim())}`),
       });
     }
-    return [...matching, ...mails];
-  }, [commands, query, searchOn, mailHits.data, navigate]);
+    return [...matching, ...mails, ...wiki];
+  }, [commands, query, searchOn, mailHits.data, wikiOn, wikiHits.data, navigate]);
 
   useEffect(() => setActive(0), [query]);
   useEffect(() => {

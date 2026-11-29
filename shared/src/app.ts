@@ -239,7 +239,21 @@ export interface AiChatRequest {
   context?: AiChatContext;
   /** Postfach (Suchindex bzw. Live-Suche) nach passenden Mails durchsuchen und als Quellen mitgeben */
   searchMailbox?: boolean;
+  /** Wissensquellen (z. B. BookStack-Wiki) durchsuchen und Treffer als Quellen mitgeben */
+  searchKnowledge?: boolean;
   model?: string;
+}
+
+/** Eine Seite einer Wissensquelle (z. B. Wiki), die als Quelle in die Antwort eingeflossen ist */
+export interface AiKnowledgeSource {
+  /** Nummer, unter der die KI die Quelle zitiert ([n]) */
+  n: number;
+  title: string;
+  url: string;
+  /** Fundort, z. B. Buchname */
+  location?: string;
+  /** Name der Quelle, z. B. „BookStack“ */
+  source: string;
 }
 
 /** Eine Mail, die als Quelle in die Antwort eingeflossen ist */
@@ -259,6 +273,7 @@ export interface AiChatSource {
 export type AiChatEvent =
   | { t: 'status'; text: string }
   | { t: 'sources'; items: AiChatSource[]; query: string }
+  | { t: 'knowledge'; items: AiKnowledgeSource[]; query: string }
   | { t: 'delta'; v: string }
   | { t: 'error'; message: string }
   | { t: 'done' };
@@ -270,6 +285,9 @@ export interface AiChatStoredMessage {
   content: string;
   sources?: AiChatSource[];
   searchQuery?: string;
+  /** Treffer aus Wissensquellen (z. B. Wiki) */
+  knowledge?: AiKnowledgeSource[];
+  knowledgeQuery?: string;
   error?: string;
 }
 
@@ -285,6 +303,8 @@ export interface AiChatRecord {
   /** Nachricht, auf die "Als Antwort" antwortet */
   replyRef?: { accountId: string; folderId: string; id: string } | null;
   searchMailbox: boolean;
+  /** Wissensquellen (z. B. Wiki) einbeziehen */
+  searchKnowledge?: boolean;
   model?: string | null;
   messages: AiChatStoredMessage[];
   createdAt: string;

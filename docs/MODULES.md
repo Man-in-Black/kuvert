@@ -66,6 +66,7 @@ Vorgänge mit `audit.log('modul.aktion', { req, details })` protokollieren.
 | `afterSend` | nach erfolgreichem Versand | Statistik, CRM-Ablage |
 | `newMail` | neue Nachrichten im Posteingang erkannt (nur einreihen, nicht blockieren!) | Regeln/Filter, KI-Triage |
 | `messageList` | vor Auslieferung einer Nachrichtenliste (Ordner, gemeinsamer Posteingang, Suche) | KI-Triage hängt `triage` an |
+| `knowledgeSources` | zusätzliche Wissensquelle für den KI-Chat (Schalter „Wiki“): `search(userId, query)` liefert Seiten mit Titel, URL und Text | BookStack |
 | `taskSources` | zusätzliche Aufgabenquelle ohne Mailkonto (eigene Pseudo-Konto-ID, voller `TasksProvider`) | Kuvert-eigene Aufgaben (`localtasks`) |
 
 ### Neuen Kontotyp (Provider) hinzufügen
@@ -144,6 +145,7 @@ export default mod;
 | `composerAttachSources` | `ComposerAttachSource` (Dialog mit `AttachSourceDialogProps`) | weitere Einträge im Menü „Anhängen“, z. B. „Aus Paperless …“: `attach()` hängt eine Datei mit Fortschrittsanzeige an, `insertLink()` fügt einen Link ein |
 | `messageActions` | `MessageExtensionProps` | „Zusammenfassen“ |
 | `messageBanners` | `MessageExtensionProps` | Hinweise über dem Inhalt |
+| `chatLinkSources` | `ChatLinkSource` (Dialog mit `LinkSourceDialogProps`) | weitere Einträge im Menü „Anhängen“ der Chat-Eingabe, die Links einfügen, z. B. „Wiki-Seite verlinken …“ |
 | `attachmentActions` | `AttachmentExtensionProps` | Knöpfe an jedem Mail-Anhang, z. B. „An Paperless senden“ |
 | `conversationActions` | `ConversationExtensionProps` | Aktionen für eine ganze Unterhaltung (KI-Zusammenfassung, Triage) |
 | `services` | – | unsichtbare Dienste (Benachrichtigungen, Chat-Ereignisse) |

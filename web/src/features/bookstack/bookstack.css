@@ -1,0 +1,134 @@
+/* Inhalt einer BookStack-Seite (bereinigtes HTML) */
+.wiki-content {
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--k-fg);
+  overflow-wrap: anywhere;
+}
+.wiki-content > :first-child {
+  margin-top: 0;
+}
+.wiki-content h1,
+.wiki-content h2,
+.wiki-content h3,
+.wiki-content h4,
+.wiki-content h5,
+.wiki-content h6 {
+  margin: 1.4em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+.wiki-content h1 {
+  font-size: 1.6em;
+}
+.wiki-content h2 {
+  font-size: 1.35em;
+}
+.wiki-content h3 {
+  font-size: 1.15em;
+}
+.wiki-content h4,
+.wiki-content h5,
+.wiki-content h6 {
+  font-size: 1em;
+}
+.wiki-content p,
+.wiki-content ul,
+.wiki-content ol,
+.wiki-content pre,
+.wiki-content blockquote,
+.wiki-content table,
+.wiki-content details {
+  margin: 0 0 0.9em;
+}
+.wiki-content ul {
+  padding-left: 1.5em;
+  list-style: disc;
+}
+.wiki-content ol {
+  padding-left: 1.6em;
+  list-style: decimal;
+}
+.wiki-content li > ul,
+.wiki-content li > ol {
+  margin: 0.2em 0;
+}
+.wiki-content a {
+  color: var(--k-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.wiki-content img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+.wiki-content code {
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--k-fg) 9%, transparent);
+  padding: 1px 4px;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+.wiki-content pre {
+  overflow-x: auto;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--k-fg) 7%, transparent);
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.wiki-content pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+}
+.wiki-content blockquote {
+  border-left: 3px solid var(--k-border-strong);
+  padding-left: 12px;
+  color: var(--k-muted);
+}
+.wiki-content table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+.wiki-content th,
+.wiki-content td {
+  border: 1px solid var(--k-border);
+  padding: 6px 10px;
+  vertical-align: top;
+}
+.wiki-content th {
+  background: var(--k-surface-2);
+  font-weight: 600;
+}
+.wiki-content hr {
+  margin: 1.5em 0;
+  border: 0;
+  border-top: 1px solid var(--k-border);
+}
+/* BookStack-Hinweisboxen (callout info/success/warning/danger) */
+.wiki-content .callout {
+  margin: 0 0 0.9em;
+  border-left: 3px solid var(--k-primary);
+  border-radius: 6px;
+  background: var(--k-surface-2);
+  padding: 8px 12px;
+}
+.wiki-content .callout.success {
+  border-color: var(--k-success);
+}
+.wiki-content .callout.warning {
+  border-color: #d97706;
+}
+.wiki-content .callout.danger {
+  border-color: var(--k-danger);
+}
+.wiki-content details > summary {
+  cursor: pointer;
+  font-weight: 500;
+}

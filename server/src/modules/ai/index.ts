@@ -15,7 +15,7 @@ import { isAdminReq } from '../../routes/admin.js';
 import { AppError, NotFoundError, publicErrorMessage } from '../../core/errors.js';
 import { getBackend } from './backends.js';
 import { buildMessages, createFenceFilter } from './prompts.js';
-import { buildChatSystem, formatSources, planSearch, searchMailbox, trimHistory } from './chat.js';
+import { buildChatSystem, formatKnowledge, formatSources, planKnowledgeSearch, planSearch, searchKnowledge, searchMailbox, trimHistory } from './chat.js';
 import { chatStore, migrations } from './store.js';
 
 let pruneTimer: NodeJS.Timeout | null = null;
@@ -42,7 +42,16 @@ const chatSchema = z.object({
     .refine((m) => m[m.length - 1]!.role === 'user', 'Die letzte Nachricht muss vom Benutzer sein'),
   context: z.object({ kind: z.enum(['message', 'conversation', 'meeting']), title: z.string().max(500), text: z.string().max(100_000) }).optional(),
   searchMailbox: z.boolean().optional(),
+  searchKnowledge: z.boolean().optional(),
   model: z.string().max(200).optional(),
+});
+
+const knowledgeSchema = z.object({
+  n: z.number().int().min(1).max(1000),
+  title: z.string().max(2000),
+  url: z.string().max(4000),
+  location: z.string().max(2000).optional(),
+  source: z.string().max(200),
 });
 
 const sourceSchema = z.object({
@@ -61,6 +70,7 @@ const storedChatSchema = z.object({
   context: z.object({ kind: z.enum(['message', 'conversation', 'meeting']), title: z.string().max(500), text: z.string().max(100_000) }).nullish(),
   replyRef: z.object({ accountId: z.string().max(500), folderId: z.string().max(2000), id: z.string().max(2000) }).nullish(),
   searchMailbox: z.boolean(),
+  searchKnowledge: z.boolean().optional(),
   model: z.string().max(200).nullish(),
   messages: z
     .array(
@@ -70,6 +80,8 @@ const storedChatSchema = z.object({
         content: z.string().max(100_000),
         sources: z.array(sourceSchema).max(50).optional(),
         searchQuery: z.string().max(1000).optional(),
+        knowledge: z.array(knowledgeSchema).max(50).optional(),
+        knowledgeQuery: z.string().max(1000).optional(),
         error: z.string().max(2000).optional(),
       }),
     )
@@ -187,6 +199,9 @@ export default defineModule({
 
     app.get('/chats', async (req) => chatStore.list(req.user.id));
 
+    /** Für den Benutzer eingerichtete Wissensquellen (Schalter „Wiki durchsuchen“ im Chat) */
+    app.get('/knowledge-sources', async (req) => ctx.hooks.knowledgeSources.filter((s) => s.available(req.user.id)).map((s) => ({ id: s.id, name: s.name })));
+
     /** Neuester Chat zu einem Kontext (z. B. derselben Mail) – null, wenn keiner existiert */
     app.get<{ Querystring: { key?: string } }>('/chats/by-key', async (req) => (req.query.key ? chatStore.byKey(req.user.id, req.query.key) : null));
 
@@ -250,6 +265,7 @@ export default defineModule({
         let sources: string | undefined;
         let searchQuery: string | undefined;
         let searched = false;
+        let sourceCount = 0;
         if (body.searchMailbox) {
           send({ t: 'status', text: 'Überlege, wonach gesucht werden soll …' });
           const planned = await planSearch(model, history, !!body.context, controller.signal);
@@ -262,6 +278,7 @@ export default defineModule({
               send({ t: 'status', text: `${found.items.length} Mails gefunden, lese die relevantesten …` });
               const formatted = await formatSources(ctx, req.user.id, found.items);
               sources = formatted.text;
+              sourceCount = formatted.sources.length;
               send({ t: 'sources', items: formatted.sources, query: found.query });
             } else {
               send({ t: 'sources', items: [], query: found.query });
@@ -270,7 +287,36 @@ export default defineModule({
         }
         if (controller.signal.aborted) return;
 
-        const messages = [{ role: 'system' as const, content: buildChatSystem({ user: req.user, language, context: body.context, sources, searchQuery, searched }) }, ...history];
+        // Wissensquellen (z. B. BookStack-Wiki); Nummern schließen an die gefundenen Mails an
+        let knowledge: string | undefined;
+        let knowledgeQuery: string | undefined;
+        let knowledgeSearched = false;
+        if (body.searchKnowledge && ctx.hooks.knowledgeSources.some((s) => s.available(req.user.id))) {
+          send({ t: 'status', text: 'Überlege, wonach im Wiki gesucht werden soll …' });
+          const planned = await planKnowledgeSearch(model, history, controller.signal);
+          if (planned) {
+            send({ t: 'status', text: `Durchsuche Wiki: ${planned}` });
+            const found = await searchKnowledge(ctx, req.user.id, planned, controller.signal);
+            knowledgeSearched = true;
+            knowledgeQuery = planned;
+            const offset = sources ? sourceCount : 0;
+            if (found.hits.length) knowledge = formatKnowledge(found.hits, offset);
+            send({
+              t: 'knowledge',
+              query: planned,
+              items: found.hits.map((h, i) => ({ n: offset + i + 1, title: h.title, url: h.url, location: h.location, source: h.source })),
+            });
+          }
+        }
+        if (controller.signal.aborted) return;
+
+        const messages = [
+          {
+            role: 'system' as const,
+            content: buildChatSystem({ user: req.user, language, context: body.context, sources, searchQuery, searched, knowledge, knowledgeQuery, knowledgeSearched }),
+          },
+          ...history,
+        ];
         send({ t: 'status', text: 'Die KI denkt nach …' });
         for await (const chunk of getBackend().chatStream(model, messages, { temperature: config.ai.temperature, signal: controller.signal })) {
           send({ t: 'delta', v: chunk });

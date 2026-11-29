@@ -5,7 +5,7 @@
  */
 import { useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
-import type { AiChatContext, AiChatEvent, AiChatRecord, AiChatRequest, AiChatSource, MessageDetail } from '@kuvert/shared';
+import type { AiChatContext, AiChatEvent, AiChatRecord, AiChatRequest, AiChatSource, AiKnowledgeSource, MessageDetail } from '@kuvert/shared';
 import { ApiError, api, apiUrl, errorMessage } from '@/lib/api';
 import { pathId, type MessageRef } from '@/features/mail/api';
 import { closeSidePanelIf, openSidePanel } from '@/layout/side-panel-store';
@@ -21,6 +21,9 @@ export interface AiChatMessage {
   status?: string;
   sources?: AiChatSource[];
   searchQuery?: string;
+  /** Treffer aus Wissensquellen (Wiki) */
+  knowledge?: AiKnowledgeSource[];
+  knowledgeQuery?: string;
   error?: string;
   streaming?: boolean;
 }
@@ -42,6 +45,8 @@ export interface AiChatSession {
   target: AiChatTarget | null;
   messages: AiChatMessage[];
   searchMailbox: boolean;
+  /** Wissensquellen (z. B. BookStack-Wiki) einbeziehen */
+  searchKnowledge: boolean;
 }
 
 interface State {
@@ -63,6 +68,16 @@ function chatId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Zuletzt gewählter Wiki-Schalter (gilt für neue Chats) */
+const KNOWLEDGE_KEY = 'kuvert.ai.searchKnowledge';
+let knowledgeDefault = (() => {
+  try {
+    return localStorage.getItem(KNOWLEDGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+})();
+
 const newSession = (target: AiChatTarget | null): AiChatSession => ({
   id: chatId(),
   title: '',
@@ -71,7 +86,9 @@ const newSession = (target: AiChatTarget | null): AiChatSession => ({
   messages: [],
   // Global: Postfach standardmäßig einbeziehen; mit geöffneter Mail reicht meist der Kontext
   searchMailbox: !target,
+  searchKnowledge: knowledgeDefault,
 });
+
 
 let state: State = { session: newSession(null), model: null, historyVersion: 0, loading: false };
 const listeners = new Set<() => void>();
@@ -115,8 +132,18 @@ function toPayload(s: AiChatSession) {
     context: s.target?.context ?? null,
     replyRef: s.target?.replyTo?.ref ?? null,
     searchMailbox: s.searchMailbox,
+    searchKnowledge: s.searchKnowledge,
     model: state.model,
-    messages: s.messages.map(({ id, role, content, sources, searchQuery, error }) => ({ id, role, content, sources, searchQuery, error })),
+    messages: s.messages.map(({ id, role, content, sources, searchQuery, knowledge, knowledgeQuery, error }) => ({
+      id,
+      role,
+      content,
+      sources,
+      searchQuery,
+      knowledge,
+      knowledgeQuery,
+      error,
+    })),
   };
 }
 
@@ -170,7 +197,7 @@ function fromRecord(r: AiChatRecord, target?: AiChatTarget): AiChatSession {
     ? { context: r.context, key: r.contextKey ?? `chat|${r.id}`, replyTo: r.replyRef ? { ref: r.replyRef } : undefined }
     : null;
   const messages = r.messages.map((m) => ({ ...m }));
-  lastSaved.set(r.id, JSON.stringify(toPayload({ id: r.id, title: r.title, titleManual: !!r.titleManual, target: stored, messages, searchMailbox: r.searchMailbox })));
+  lastSaved.set(r.id, JSON.stringify(toPayload({ id: r.id, title: r.title, titleManual: !!r.titleManual, target: stored, messages, searchMailbox: r.searchMailbox, searchKnowledge: !!r.searchKnowledge })));
   return {
     id: r.id,
     title: r.title,
@@ -179,6 +206,7 @@ function fromRecord(r: AiChatRecord, target?: AiChatTarget): AiChatSession {
     target: target ?? stored,
     messages,
     searchMailbox: r.searchMailbox,
+    searchKnowledge: !!r.searchKnowledge,
   };
 }
 
@@ -300,6 +328,16 @@ export function setAiChatSearch(on: boolean) {
   set({ session: { ...state.session, searchMailbox: on } });
 }
 
+export function setAiChatKnowledge(on: boolean) {
+  knowledgeDefault = on;
+  try {
+    localStorage.setItem(KNOWLEDGE_KEY, on ? '1' : '0');
+  } catch {
+    /* privater Modus */
+  }
+  set({ session: { ...state.session, searchKnowledge: on } });
+}
+
 export function setAiChatModel(model: string | null) {
   set({ model });
 }
@@ -352,7 +390,7 @@ async function streamEvents(body: AiChatRequest, onEvent: (e: AiChatEvent) => vo
 }
 
 /** Frage senden (oder mit text=undefined die letzte Antwort neu erzeugen) */
-export async function sendAiChat(text: string | undefined, opts: { model?: string; search: boolean }) {
+export async function sendAiChat(text: string | undefined, opts: { model?: string; search: boolean; knowledge?: boolean }) {
   if (state.session.messages.some((m) => m.streaming)) return;
   let messages = state.session.messages;
   if (text === undefined) {
@@ -376,6 +414,7 @@ export async function sendAiChat(text: string | undefined, opts: { model?: strin
     messages: messages.filter((m) => !m.error && m.content).map((m) => ({ role: m.role, content: m.content })),
     context: session.target?.context,
     searchMailbox: opts.search,
+    searchKnowledge: opts.knowledge,
     model: state.model || opts.model,
   };
 
@@ -389,6 +428,9 @@ export async function sendAiChat(text: string | undefined, opts: { model?: strin
             break;
           case 'sources':
             patchMessage(sid, answer.id, (m) => ({ ...m, sources: e.items, searchQuery: e.query }));
+            break;
+          case 'knowledge':
+            patchMessage(sid, answer.id, (m) => ({ ...m, knowledge: e.items, knowledgeQuery: e.query }));
             break;
           case 'delta':
             patchMessage(sid, answer.id, (m) => ({ ...m, content: m.content + e.v, status: undefined }));

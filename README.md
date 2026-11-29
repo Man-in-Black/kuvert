@@ -4,7 +4,7 @@
 für Microsoft 365, Google Workspace/Gmail, IMAP/SMTP, CalDAV/CardDAV und Nextcloud.
 Mit gemeinsamem Posteingang, überlagerten Kalendern, S/MIME, Teams/Meet-Meetings,
 lokalem KI-Assistenten (Ollama), Push-Benachrichtigungen, Mehrbenutzer- und Admin-Bereich,
-Zwei-Faktor-Anmeldung, REST-API mit Webhooks, Team-Chat mit Audio-/Videoanrufen sowie mailcow-, Mail-Archiver-, Paperless-ngx- und 3CX-Anbindung.
+Zwei-Faktor-Anmeldung, REST-API mit Webhooks, Team-Chat mit Audio-/Videoanrufen sowie mailcow-, Mail-Archiver-, Paperless-ngx-, BookStack- und 3CX-Anbindung.
 Läuft als ein Docker-Container.
 
 ---
@@ -37,6 +37,7 @@ Läuft als ein Docker-Container.
 | **Anrufe** | Audio- und Videoanrufe im Team-Chat (direkt und in Gruppen) über einen selbst gehosteten LiveKit-Server: **Bildschirmfreigabe**, gemeinsames **Whiteboard** (Excalidraw, als Bild in den Chat stellbar), Klingeln mit Annehmen/Ablehnen, Web Push, verpasste Anrufe mit „Zurückrufen“, Anruf-Karte mit Dauer im Verlauf, verkleinerbares Anruf-Fenster, Hintergrund weichzeichnen oder ersetzen, für alle beenden; weitere Personen dazuholen, **Gäste ohne Konto** per Link mit Wartebereich, **Meeting-Links im Kalender** |
 | **Mail-Archiver** | Archiv durchsuchen (Volltext, Zeitraum, Konto, Ordner), Mails lesen, Anhänge/.eml laden, aus dem Archiv weiterleiten oder antworten – per persönlichem API-Schlüssel |
 | **Paperless-ngx** | Eigener Bereich zum Durchsuchen, Ansehen und Versenden per Mail; im Editor Dokumente per Volltext, Korrespondent, Typ und Tag suchen und **anhängen** (Archiv-PDF oder Original) oder als **Freigabelink** mit Ablaufdatum einfügen; Mail-Anhänge per Klick **an Paperless übergeben** (Titel, Korrespondent, Dokumenttyp, Tags optional) – per persönlichem API-Token |
+| **BookStack** | Bereich **Wiki**: Bücher, Kapitel und Seiten durchblättern, durchsuchen und lesen, Seiten per Mail senden (Link oder Inhalt); Wiki-Treffer in der Befehlspalette; im Editor und im Team-Chat **Seitenlinks einfügen**; Mails **als Wiki-Seite ablegen** (mit eingebetteten Bildern, Anhängen und Schlagworten); im **KI-Chat** das Wiki als Quelle („Wiki“) mit klickbaren Zitaten – per persönlichem API-Token |
 | **3CX** | Click-to-Call über die eigene Nebenstelle (3CX V20): Klick auf eine Telefonnummer startet den Anruf; eingehende Anrufe in Echtzeit mit Namen aus den Kontakten, verpasste mit „Zurückrufen“; Bereich **Telefon** mit Wahlfeld, laufendem Gespräch (Auflegen), eigenem Status, Anrufliste, 3CX-Telefonbuch und Kollegen mit Status; Zuordnung der Nebenstellen durch den Admin – auch automatisch per E-Mail-Adresse |
 | **Zeiterfassung** | Timer mit Start/Stopp – auch mehrere gleichzeitig, laufende Timer links im Menü sichtbar (links als Bereich **Zeiterfassung**, rechts als Panel in der Seitenleiste), Aufrunden auf 15 Minuten (einstellbar), Projektsuche auch nach Kunden, Zeiten nachtragen und bearbeiten (Dauer direkt, ±15 min, Zeitleiste), Wochen-/Monats-/Jahresansicht mit Tagessummen, gemeinsame Kunden → Projekte → Tätigkeiten mit Stundensätzen, Schlagworte, Auswertung mit Beträgen und CSV-Export; **Import aus Kimai 2** (API-Token oder API-Passwort, wiederholbar ohne Dubletten) |
 | **Oberfläche** | Modernes, responsives Design (Desktop, Tablet, Smartphone mit eigener Mobil-Navigation), Hell/Dunkel/System, Befehlspalette (Strg/⌘+K), einklappbare Seitenleiste, installierbar als PWA oder als [Desktop-App](#desktop-app) |
@@ -334,7 +335,7 @@ curl -H "Authorization: Bearer kvt_…" "https://kuvert.example.com/api/mail/uni
   weiter mitgesendet. Webhooks folgen keinen Weiterleitungen; Ziele in internen Netzen sind gesperrt, sofern die
   Administration sie nicht unter *Richtlinien → Interne Ziele* freigibt (oder per `INTERNAL_TARGETS`).
 
-## mailcow, Mail-Archiver & Paperless
+## mailcow, Mail-Archiver, Paperless & BookStack
 
 Details zur Einrichtung: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 
@@ -344,6 +345,8 @@ Details zur Einrichtung: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
   jeder Benutzer hinterlegt seinen persönlichen API-Schlüssel unter *Einstellungen → Mail-Archiv*.
 - **Paperless-ngx:** Basis-URL unter *Admin → Paperless* setzen (oder `PAPERLESS_URL`), jeder Benutzer hinterlegt
   seinen API-Token aus Paperless (*Mein Profil → API-Auth-Token*) unter *Einstellungen → Paperless*.
+- **BookStack:** Basis-URL unter *Admin → BookStack* setzen (oder `BOOKSTACK_URL`), jeder Benutzer hinterlegt
+  Token-ID und Secret aus BookStack (*Mein Konto → Zugriff & Sicherheit → API-Token*) unter *Einstellungen → BookStack*.
 
 ## Team-Chat
 

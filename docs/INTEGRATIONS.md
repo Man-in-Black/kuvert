@@ -1,4 +1,4 @@
-# Integrationen: mailcow, Mail-Archiver, Paperless-ngx, 3CX, Mattermost, Nextcloud Talk & Teams
+# Integrationen: mailcow, Mail-Archiver, Paperless-ngx, BookStack, 3CX, Mattermost, Nextcloud Talk & Teams
 
 ## mailcow
 
@@ -112,6 +112,40 @@ Anbindung an [Paperless-ngx](https://docs.paperless-ngx.com) über dessen REST-A
 - Die Tokens werden verschlüsselt gespeichert und nie an den Browser zurückgegeben.
 - Freigabelinks zeigen auf die eigene Paperless-Instanz (`/share/…`) – sie muss für die Empfänger erreichbar sein.
 - Übergaben an Paperless und erzeugte Freigabelinks landen im Audit-Log.
+
+## BookStack (Wiki)
+
+Anbindung an das Wiki [BookStack](https://www.bookstackapp.com) über dessen REST-API:
+
+| Wo | Funktion |
+|---|---|
+| **Bereich „Wiki“** (Menü links) | Bücher mit Kapiteln und Seiten durchblättern, im Wiki suchen (Seiten, Kapitel, Bücher), Seiten lesen (mit Tags, Buch › Kapitel, letzter Änderung), **per Mail senden** – als Link oder mit dem Seiteninhalt –, Link kopieren und in BookStack öffnen. Deep-Links: `/wiki?book=3&page=42`, `/wiki?q=VPN` |
+| **Befehlspalette** (Strg/⌘+K) | Passende Wiki-Seiten erscheinen beim Tippen, „Im Wiki suchen“ öffnet die volle Suche |
+| **Editor** (*Anhängen → Aus BookStack …*) | Seiten suchen oder im Buch auswählen und als **Link** einfügen (mehrere auf einmal, Doppelklick fügt direkt ein) |
+| **Team-Chat** (*Anhängen → Wiki-Seite verlinken …*) | Derselbe Auswahldialog – die Seiten landen als Links in der Nachricht (auch in Mattermost, Nextcloud Talk und Teams) |
+| **Nachrichtenansicht** (Buch-Symbol) | Mail **als Wiki-Seite ablegen**: Buch und Kapitel wählen, Titel, Schlagworte (`Name: Wert`), Kopf mit Absender/Empfängern/Datum, eingebettete Bilder werden übernommen, Anhänge auf Wunsch als Dateianhänge der Seite. Externe Bilder werden entfernt |
+| **KI-Chat** (Schalter „Wiki“) | Die KI sucht zu jeder Frage passende Seiten (die Stichwörter wählt das Modell), liest die besten vier im Volltext und zitiert sie mit Nummern; die Zitate führen direkt zur Seite in BookStack. Kombinierbar mit „Postfach durchsuchen“ |
+| **Einstellungen → BookStack** | Eigener API-Token (Token-ID + Secret) |
+
+### Einrichtung
+
+1. In Kuvert: **Admin → BookStack** – Standard-Adresse der BookStack-Oberfläche eintragen
+   (z. B. `https://wiki.example.com`, ohne `/api`) und „BookStack anbieten“ aktivieren.
+   Alternativ `BOOKSTACK_URL=…` setzen (aktiviert die Anbindung).
+2. In BookStack braucht die Rolle der Benutzer die Berechtigung **„Auf System-API zugreifen“**
+   (*Einstellungen → Rollen*).
+3. Jeder Benutzer erstellt in BookStack unter **Mein Konto → Zugriff & Sicherheit → API-Token** einen Token und
+   hinterlegt Token-ID und Secret unter **Einstellungen → BookStack** (oder direkt im Wiki-Bereich). So gelten
+   die Berechtigungen aus BookStack – jeder sieht nur, was er dort sehen darf.
+
+### Hinweise
+
+- Das Secret wird verschlüsselt gespeichert und nie an den Browser zurückgegeben; es geht nur an die Adresse,
+  unter der es hinterlegt wurde (nach einer Änderung der Admin-URL muss es neu eingegeben werden).
+- Bilder in Wiki-Seiten lädt der Browser direkt von BookStack – mit der Speicheroption `local_secure` erscheinen
+  sie nur, wenn man im selben Browser auch in BookStack angemeldet ist.
+- BookStack-API-Tokens laufen ab (Standard: ein Jahr) – danach in BookStack verlängern und neu hinterlegen.
+- Abgelegte Mails landen im Audit-Log (Seite, Buch, Anzahl Anhänge).
 
 ## 3CX (Click-to-Call, eingehende Anrufe)
 

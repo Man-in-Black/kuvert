@@ -7,9 +7,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { Link } from 'react-router-dom';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ArrowLeft, ArrowUp, Copy, History, Mail, MessagesSquare, Mic, PenSquare, Pencil, RefreshCw, Reply, Search, Sparkles, Square, SquarePen, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, BookOpen, Copy, ExternalLink, History, Mail, MessagesSquare, Mic, PenSquare, Pencil, RefreshCw, Reply, Search, Sparkles, Square, SquarePen, Trash2, X } from 'lucide-react';
 import { isToday, isYesterday, subDays } from 'date-fns';
-import type { AiChatContext, AiChatSource, AiChatSummary, AiStatus } from '@kuvert/shared';
+import type { AiChatContext, AiChatSource, AiChatSummary, AiKnowledgeSource, AiStatus } from '@kuvert/shared';
 import { api, errorMessage } from '@/lib/api';
 import { useSettings } from '@/lib/queries';
 import { cn, displayAddress, formatListDate } from '@/lib/utils';
@@ -33,6 +33,7 @@ import {
   dropAiChatContext,
   resetAiChat,
   sendAiChat,
+  setAiChatKnowledge,
   setAiChatModel,
   setAiChatSearch,
   stopAiChat,
@@ -75,11 +76,20 @@ export default function AiChatPanel() {
   const busy = session.messages.some((m) => m.streaming);
   const kind = session.target?.context.kind ?? 'global';
   const searching = hasMail && session.searchMailbox;
+  // Eingerichtete Wissensquellen (z. B. BookStack) → Schalter „Wiki durchsuchen“
+  const knowledgeSources = useQuery({
+    queryKey: ['ai', 'knowledge-sources'],
+    queryFn: () => api<{ id: string; name: string }[]>('/ai/knowledge-sources'),
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+  const hasKnowledge = (knowledgeSources.data?.length ?? 0) > 0;
+  const knowledgeOn = hasKnowledge && session.searchKnowledge;
 
   const status = useQuery({ queryKey: ['ai', 'status'], queryFn: () => api<AiStatus>('/ai/status'), staleTime: 60_000 });
   const models = status.data?.models ?? [];
   const defaultModel = defaults.model || status.data?.model;
-  const sendOpts = { model: defaults.model, search: searching };
+  const sendOpts = { model: defaults.model, search: searching, knowledge: knowledgeOn };
 
   useEffect(() => {
     setView('chat');
@@ -195,6 +205,22 @@ export default function AiChatPanel() {
           >
             <Search className="h-3.5 w-3.5" />
             Postfach durchsuchen
+          </button>
+        )}
+        {hasKnowledge && (
+          <button
+            type="button"
+            onClick={() => setAiChatKnowledge(!session.searchKnowledge)}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors',
+              !hasMail && 'ml-auto',
+              session.searchKnowledge ? 'border-primary/40 bg-primary-soft text-primary' : 'border-border text-muted hover:text-fg',
+            )}
+            title={`Für jede Frage passende Seiten im Wiki (${knowledgeSources.data!.map((k) => k.name).join(', ')}) suchen und als Quellen mitgeben`}
+            aria-pressed={session.searchKnowledge}
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            Wiki
           </button>
         )}
       </div>
@@ -358,11 +384,27 @@ function AssistantMessage({
   const actions = useMailActions();
   const { text, thinking } = normalizeAiMarkdown(message.content);
   const sources = message.sources ?? [];
+  const knowledge = message.knowledge ?? [];
   const replyTo = session.target?.replyTo;
   const done = !message.streaming && !message.error && !!text;
 
-  const cite = sources.length
+  const cite =
+    sources.length || knowledge.length
     ? (n: number) => {
+        const k = knowledge.find((x) => x.n === n);
+        if (k) {
+          return (
+            <a
+              href={k.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`${k.title}${k.location ? ` – ${k.location}` : ''} (${k.source})`}
+              className="mx-px inline-flex h-4 min-w-4 -translate-y-px items-center justify-center rounded bg-success/15 px-1 align-middle text-[10px] font-semibold text-success no-underline hover:bg-success hover:text-white"
+            >
+              {n}
+            </a>
+          );
+        }
         const s = sources[n - 1];
         if (!s) return null;
         return (
@@ -390,6 +432,7 @@ function AssistantMessage({
   return (
     <div className="group/msg">
       {message.searchQuery !== undefined && <SourceList sources={sources} query={message.searchQuery} onNavigate={onNavigate} />}
+      {message.knowledgeQuery !== undefined && <KnowledgeList items={knowledge} query={message.knowledgeQuery} />}
       <div className="text-sm leading-relaxed text-fg">
         {text ? <AiMarkdown text={text} cite={cite} /> : null}
         {message.streaming && (message.status || thinking || !text) && (
@@ -479,6 +522,44 @@ function SourceList({ sources, query, onNavigate }: { sources: AiChatSource[]; q
                   </span>
                 </span>
               </Link>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+function KnowledgeList({ items, query }: { items: AiKnowledgeSource[]; query: string }) {
+  const [open, setOpen] = useState(false);
+  if (!items.length) {
+    return (
+      <div className="mb-2 flex items-center gap-1.5 text-xs text-muted">
+        <BookOpen className="h-3.5 w-3.5" /> Keine Wiki-Seiten gefunden für <code className="rounded bg-surface-2 px-1">{query}</code>
+      </div>
+    );
+  }
+  return (
+    <div className="mb-2 rounded-lg border border-border bg-surface-2/60 text-xs">
+      <button type="button" onClick={() => setOpen((o) => !o)} className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-muted hover:text-fg">
+        <BookOpen className="h-3.5 w-3.5 shrink-0" />
+        <span className="min-w-0 flex-1 truncate">
+          {items.length} {items.length === 1 ? 'Wiki-Seite' : 'Wiki-Seiten'} gefunden · <code className="rounded bg-surface px-1">{query}</code>
+        </span>
+        <span className="shrink-0">{open ? 'ausblenden' : 'anzeigen'}</span>
+      </button>
+      {open && (
+        <ol className="space-y-0.5 border-t border-border px-1.5 py-1.5">
+          {items.map((k) => (
+            <li key={k.n}>
+              <a href={k.url} target="_blank" rel="noopener noreferrer" className="flex items-baseline gap-2 rounded-md px-1.5 py-1 hover:bg-hover">
+                <span className="w-4 shrink-0 text-right font-semibold text-success">{k.n}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-fg">{k.title}</span>
+                  <span className="block truncate text-muted">{[k.location, k.source].filter(Boolean).join(' · ')}</span>
+                </span>
+                <ExternalLink className="h-3 w-3 shrink-0 self-center text-subtle" />
+              </a>
             </li>
           ))}
         </ol>
