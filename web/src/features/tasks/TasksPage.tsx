@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { AlertTriangle, CalendarClock, CheckSquare, Circle, CircleCheck, ListTodo, Mail, Menu, MoreHorizontal, Pencil, Plus, Star, Trash2, X } from 'lucide-react';
@@ -47,7 +47,14 @@ export default function TasksPage() {
   const accountMap = useAccountMap();
   const { data: listData, isLoading: listsLoading } = useTaskLists();
   const lists = listData?.lists ?? [];
-  const [view, setViewState] = useState<View | null>(loadView);
+  // Sprung aus der zentralen Suche: /tasks?acc=…&list=…&task=… öffnet die Liste und die Aufgabe
+  const [params, setParams] = useSearchParams();
+  const urlAcc = params.get('acc');
+  const urlList = params.get('list');
+  const urlTask = params.get('task');
+  const [view, setViewState] = useState<View | null>(() => (urlAcc && urlList ? { kind: 'list', accountId: urlAcc, listId: urlList } : loadView()));
+  /** Aufgabe aus dem Link – wird geöffnet, sobald die Liste geladen ist */
+  const [pendingTask, setPendingTask] = useState<string | null>(null);
   const [showCompleted, setShowCompletedState] = useState(() => localStorage.getItem(SHOW_DONE_KEY) === '1');
   const [selected, setSelected] = useState<string | null>(null);
   const [newTitle, setNewTitle] = useState('');
@@ -73,6 +80,14 @@ export default function TasksPage() {
       /* egal */
     }
   };
+
+  useEffect(() => {
+    if (!urlAcc || !urlList) return;
+    setView({ kind: 'list', accountId: urlAcc, listId: urlList });
+    setPendingTask(urlTask ? `${urlAcc}|${urlList}|${urlTask}` : null);
+    setParams({}, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlAcc, urlList, urlTask]);
   const setShowCompleted = (v: boolean) => {
     setShowCompletedState(v);
     try {
@@ -115,6 +130,13 @@ export default function TasksPage() {
   const loading = view?.kind === 'due' ? dueQueries.some((q) => q.isLoading) : listQuery.isLoading;
   const taskKey = (t: Task) => `${t.accountId}|${t.listId}|${t.id}`;
   const current = tasks.find((t) => taskKey(t) === selected) ?? null;
+  useEffect(() => {
+    if (pendingTask && tasks.some((t) => taskKey(t) === pendingTask)) {
+      setSelected(pendingTask);
+      setPendingTask(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingTask, tasks]);
 
   const grouped = useMemo(() => {
     const m = new Map<string, TaskList[]>();

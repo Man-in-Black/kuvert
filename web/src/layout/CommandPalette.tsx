@@ -1,24 +1,25 @@
 /**
- * Befehlspalette (Strg/⌘ + K): schnell zu Bereichen, Einstellungs- und
- * Admin-Seiten springen oder Aktionen ausführen (neue E-Mail, neuer Termin, Theme …).
+ * Befehlspalette und zentrale Suche (Strg/⌘ + K): schnell zu Bereichen, Einstellungs- und
+ * Admin-Seiten springen, Aktionen ausführen (neue E-Mail, neuer Termin, Theme …) und
+ * über alle Module hinweg suchen – jede Quelle steuert ihr Modul bei (WebModule.search).
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { ArrowRight, BookOpen, CalendarPlus, CornerDownLeft, LogOut, Mail, PenSquare, Search } from 'lucide-react';
-import type { BookStackSearchResult, SearchResult } from '@kuvert/shared';
-import { api } from '@/lib/api';
-import { useAppInfo, useFeature } from '@/lib/queries';
-import { cn, displayAddress, formatListDate } from '@/lib/utils';
+import { keepPreviousData, useQueries, useQueryClient } from '@tanstack/react-query';
+import { ArrowRight, CalendarPlus, CornerDownLeft, Loader2, LogOut, PenSquare, Search } from 'lucide-react';
+import { ApiError } from '@/lib/api';
+import { useAppInfo } from '@/lib/queries';
+import { cn } from '@/lib/utils';
 import { Highlighted } from '@/features/mail/Highlight';
-import { messageUrl } from '@/features/mail/links';
-import { useModules } from '@/modules/context';
+import { useExtensions, useModules } from '@/modules/context';
+import type { SearchGroup } from '@/modules/types';
 import { openCompose } from '@/features/mail/compose-api';
 import { Kbd } from '@/components/ui';
 import { THEME_OPTIONS, useLogout, useShellActions, useThemeSwitch } from './shell-helpers';
 
 const OPEN_EVENT = 'kuvert:command-palette';
+const FAILED_PAUSE_MS = 5 * 60_000;
 
 export function openCommandPalette() {
   window.dispatchEvent(new Event(OPEN_EVENT));
@@ -48,6 +49,7 @@ export function CommandPalette() {
   const { setTheme } = useThemeSwitch();
   const logout = useLogout();
   const shellActions = useShellActions();
+  const searchProviders = useExtensions('search');
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -120,33 +122,41 @@ export function CommandPalette() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mods, shellActions, app?.user?.isAdmin]);
 
-  // Mit Suchindex: passende E-Mails direkt in der Palette (Millisekunden)
-  const searchOn = useFeature('search');
+  // Zentrale Suche: alle aktiven Quellen (E-Mails, Kontakte, Termine, Chat, Wiki …) parallel abfragen
+  const qc = useQueryClient();
+  const providers = useMemo(() => [...searchProviders].sort((a, b) => a.order - b.order), [searchProviders]);
   const [debounced, setDebounced] = useState('');
   useEffect(() => {
-    const t = setTimeout(() => setDebounced(query.trim()), 120);
+    const t = setTimeout(() => setDebounced(query.trim()), 150);
     return () => clearTimeout(t);
   }, [query]);
-  const mailHits = useQuery({
-    queryKey: ['search', 'palette', debounced],
-    queryFn: () => api<SearchResult>('/search/query', { query: { q: debounced, limit: 6 } }),
-    enabled: open && searchOn && debounced.length >= 2,
-    staleTime: 10_000,
-    placeholderData: keepPreviousData,
+  /** Quellen, die mit einem Client-Fehler antworten (z. B. kein Token hinterlegt), 5 Minuten lang nicht mehr fragen */
+  const [failed, setFailed] = useState<ReadonlyMap<string, number>>(new Map());
+  const failedRecently = (id: string) => (failed.get(id) ?? 0) > Date.now() - FAILED_PAUSE_MS;
+  const features = app?.features;
+  const userId = app?.user?.id;
+  const results = useQueries({
+    queries: providers.map((p) => ({
+      queryKey: ['palette', p.id, debounced],
+      queryFn: async ({ signal }: { signal: AbortSignal }): Promise<SearchGroup> => {
+        try {
+          const r = await p.search(debounced, { signal, qc, features: features ?? {}, userId });
+          return Array.isArray(r) ? { hits: r } : r;
+        } catch (err) {
+          if (err instanceof ApiError && err.status >= 400 && err.status < 500) setFailed((f) => new Map(f).set(p.id, Date.now()));
+          throw err;
+        }
+      },
+      enabled: open && debounced.length >= (p.minLength ?? 2) && !failedRecently(p.id),
+      staleTime: 15_000,
+      retry: false,
+      placeholderData: keepPreviousData,
+    })),
   });
+  const searching = results.some((r) => r.isFetching);
 
-  // Mit BookStack: passende Wiki-Seiten (nur wenn ein Token hinterlegt ist – sonst schlägt die Abfrage still fehl)
-  const wikiOn = useFeature('bookstack');
-  const wikiHits = useQuery({
-    queryKey: ['bookstack', 'palette', debounced],
-    queryFn: () => api<BookStackSearchResult>('/bookstack/search', { query: { q: debounced, type: 'page', pageSize: 5 } }),
-    enabled: open && wikiOn && debounced.length >= 2,
-    staleTime: 30_000,
-    retry: false,
-    placeholderData: keepPreviousData,
-  });
-
-  const filtered = useMemo(() => {
+  // Bei jedem Render neu (wenige Dutzend Einträge) – die Ergebnisse von useQueries sind kein stabiler Wert
+  const filtered = ((): Command[] => {
     const q = query.trim().toLowerCase();
     if (!q) return commands;
     const terms = q.split(/\s+/);
@@ -154,41 +164,32 @@ export function CommandPalette() {
       const hay = `${c.label} ${c.group} ${c.keywords ?? ''}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
-    if (q.length < 2) return matching;
-    const wiki: Command[] = wikiOn
-      ? (wikiHits.data?.results ?? []).map((p) => ({
-          id: `wiki-${p.id}`,
-          group: 'Wiki',
-          label: p.name,
-          hint: p.bookName ?? undefined,
-          icon: <BookOpen />,
-          run: () => navigate(`/wiki?page=${p.id}${p.bookId ? `&book=${p.bookId}` : ''}`),
-        }))
-      : [];
-    if (wiki.length) {
-      wiki.push({ id: 'wiki-all', group: 'Wiki', label: `Im Wiki nach „${query.trim()}“ suchen`, icon: <Search />, run: () => navigate(`/wiki?q=${encodeURIComponent(query.trim())}`) });
-    }
-    if (!searchOn) return [...matching, ...wiki];
-    const mails: Command[] = (mailHits.data?.items ?? []).map((m) => ({
-      id: `mail-${m.accountId}-${m.folderId}-${m.id}`,
-      group: mailHits.data ? `E-Mails · ${mailHits.data.total.toLocaleString('de-DE')} Treffer in ${mailHits.data.processingTimeMs} ms` : 'E-Mails',
-      label: m.subject || '(ohne Betreff)',
-      highlight: m.highlight?.subject,
-      hint: `${displayAddress(m.from)} · ${formatListDate(m.date)}`,
-      icon: <Mail />,
-      run: () => navigate(messageUrl({ accountId: m.accountId, folderId: m.folderId, id: m.id })),
-    }));
-    if (mails.length) {
-      mails.push({
-        id: 'mail-all',
-        group: mails[0]!.group,
-        label: `Alle Treffer für „${query.trim()}“ anzeigen`,
-        icon: <Search />,
-        run: () => navigate(`/mail/search?q=${encodeURIComponent(query.trim())}`),
-      });
-    }
-    return [...matching, ...mails, ...wiki];
-  }, [commands, query, searchOn, mailHits.data, wikiOn, wikiHits.data, navigate]);
+    const found: Command[] = [];
+    /** Gruppen ohne Treffer, nur mit Weiter-Link (z. B. Live-Suche in E-Mails ohne Index) – ans Ende */
+    const linksOnly: Command[] = [];
+    providers.forEach((p, i) => {
+      const r = results[i];
+      if (!r?.data || r.isError || Math.min(debounced.length, q.length) < (p.minLength ?? 2)) return;
+      const group = r.data.title ?? p.label;
+      for (const h of r.data.hits) {
+        found.push({
+          id: `${p.id}:${h.id}`,
+          group,
+          label: h.label,
+          highlight: h.highlight,
+          hint: h.hint,
+          icon: h.icon,
+          run: h.run ?? (() => h.to && navigate(h.to)),
+        });
+      }
+      const more = r.data.more;
+      if (more) {
+        const to = more.to;
+        (r.data.hits.length ? found : linksOnly).push({ id: `${p.id}:more`, group, label: more.label ?? `Alle Treffer für „${query.trim()}“ anzeigen`, icon: <Search />, run: () => navigate(to) });
+      }
+    });
+    return [...matching, ...found, ...linksOnly];
+  })();
 
   useEffect(() => setActive(0), [query]);
   useEffect(() => {
@@ -231,13 +232,14 @@ export function CommandPalette() {
                 run(filtered[active]);
               } else if (e.key === 'Escape') setOpen(false);
             }}
-            placeholder={searchOn ? 'E-Mails, Befehle oder Bereiche suchen …' : 'Wohin möchtest du? Befehl oder Bereich suchen …'}
+            placeholder="Alles durchsuchen: E-Mails, Kontakte, Termine, Befehle …"
             className="h-12 min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-subtle"
           />
+          {searching && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-subtle" />}
           <Kbd>Esc</Kbd>
         </div>
         <div ref={listRef} className="max-h-[50vh] overflow-y-auto p-1.5">
-          {filtered.length === 0 && <div className="px-3 py-8 text-center text-sm text-muted">Keine Treffer für „{query}“</div>}
+          {filtered.length === 0 && <div className="px-3 py-8 text-center text-sm text-muted">{searching ? 'Suche läuft …' : `Keine Treffer für „${query}“`}</div>}
           {filtered.map((c, i) => {
             const header = c.group !== lastGroup ? c.group : null;
             lastGroup = c.group;

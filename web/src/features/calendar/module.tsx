@@ -3,6 +3,7 @@ import { CalendarDays } from 'lucide-react';
 import type { WebModule } from '@/modules/types';
 import { Spinner } from '@/components/ui';
 import { MailEventAction } from './MailEventAction';
+import { calendarSearch } from './search';
 
 const CalendarPage = lazy(() => import('./CalendarPage'));
 /** Panel der Seitenleiste rechts (erst beim Aufklappen geladen) */
@@ -10,6 +11,7 @@ const CalendarPanel = lazy(() => import('./CalendarPanel'));
 
 const mod: WebModule = {
   id: 'calendar',
+  search: [calendarSearch],
   nav: [{ path: 'calendar', label: 'Kalender', icon: CalendarDays, order: 20 }],
   routes: [
     {

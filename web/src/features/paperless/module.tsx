@@ -11,6 +11,7 @@ import type { WebModule } from '@/modules/types';
 import { Skeleton } from '@/components/ui';
 import type { AttachSourceDialogProps } from '@/features/mail/extension-types';
 import { SaveToPaperlessAction } from './SaveToPaperless';
+import { paperlessSearch } from './search';
 
 const PageLazy = lazy(() => import('./PaperlessPage').then((m) => ({ default: m.PaperlessPage })));
 const SettingsLazy = lazy(() => import('./PaperlessSettings').then((m) => ({ default: m.PaperlessSettingsSection })));
@@ -61,6 +62,7 @@ export const paperlessAdminModule: WebModule = {
 
 const mod: WebModule = {
   id: 'paperless',
+  search: [paperlessSearch],
   feature: 'paperless',
   nav: [{ path: 'paperless', label: 'Paperless', icon: Leaf, order: 45.5 }],
   routes: [{ path: 'paperless/*', element: <PaperlessRoute /> }],

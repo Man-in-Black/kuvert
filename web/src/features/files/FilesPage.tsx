@@ -1,5 +1,5 @@
-import { useRef, useState, type DragEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
@@ -46,6 +46,18 @@ export default function FilesPage() {
   const qc = useQueryClient();
   const accounts = useAccountsWith('storage');
   const nav = useStorageNav(accounts, 'kuvert.files.account');
+
+  // Sprung aus der zentralen Suche: /files?acc=…&q=… zeigt den Treffer im richtigen Konto
+  const [params, setParams] = useSearchParams();
+  const wantAcc = params.get('acc');
+  const accountReady = !!wantAcc && accounts.some((a) => a.id === wantAcc);
+  useEffect(() => {
+    if (!wantAcc || !accountReady) return;
+    nav.setAccountId(wantAcc);
+    nav.setSearch(params.get('q') ?? '');
+    setParams({}, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wantAcc, accountReady]);
   const [view, setView] = useState<'list' | 'grid'>(() => (localStorage.getItem('kuvert.files.view') === 'grid' ? 'grid' : 'list'));
   const [selected, setSelected] = useState<string | null>(null);
   const [uploads, setUploads] = useState<UploadProgress[]>([]);

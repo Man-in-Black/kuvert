@@ -5,6 +5,7 @@ import { Spinner } from '@/components/ui';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ComposerHost } from './compose/ComposerHost';
 import { useUnifiedUnread } from './hooks';
+import { mailSearch } from './search';
 
 const MailPage = lazy(() => import('./MailPage').then((m) => ({ default: m.MailPage })));
 const ComposeWindowPage = lazy(() => import('./compose/ComposeWindow').then((m) => ({ default: m.ComposeWindowPage })));
@@ -23,6 +24,7 @@ const fallback = (
  */
 const mod: WebModule = {
   id: 'mail',
+  search: [mailSearch],
   nav: [{ path: 'mail', label: 'Mail', icon: Mail, order: 10, useBadge: useUnifiedUnread }],
   routes: [
     {

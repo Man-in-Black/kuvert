@@ -24,6 +24,9 @@ export function useAddressBooks() {
   });
 }
 
+/** Eindeutiger Schlüssel eines Kontakts über alle Adressbücher (Auswahl, Links aus der Suche) */
+export const contactKey = (c: Pick<Contact, 'accountId' | 'addressBookId' | 'id'>) => `${c.accountId}|${c.addressBookId}|${c.id}`;
+
 export function useContactList(book: BookSelection | null, search: string) {
   return useQuery({
     queryKey: ['contacts', 'list', book?.accountId ?? 'all', book?.addressBookId ?? 'all', search],

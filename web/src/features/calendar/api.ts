@@ -18,11 +18,30 @@ export interface CalendarRef {
 export const calKey = (c: CalendarRef) => `${c.accountId}|${c.calendarId}`;
 export const calKeyOf = (c: CalendarInfo) => calKey({ accountId: c.accountId, calendarId: c.id });
 
+export const calendarsQuery = {
+  queryKey: ['calendar', 'calendars'],
+  queryFn: () => api<{ calendars: CalendarInfo[]; errors: AccountError[] }>('/calendar/calendars'),
+  staleTime: 5 * 60_000,
+};
+
 export function useCalendars() {
-  return useQuery({
-    queryKey: ['calendar', 'calendars'],
-    queryFn: () => api<{ calendars: CalendarInfo[]; errors: AccountError[] }>('/calendar/calendars'),
+  return useQuery(calendarsQuery);
+}
+
+/** Termine für die zentrale Suche (ein halbes Jahr zurück, gut ein Jahr voraus) – einmal laden, dann lokal filtern */
+export const SEARCH_POOL_KEY = ['calendar', 'search-pool'] as const;
+
+export function fetchSearchPool(qc: QueryClient) {
+  return qc.fetchQuery({
+    queryKey: SEARCH_POOL_KEY,
     staleTime: 5 * 60_000,
+    queryFn: async () => {
+      const { calendars } = await qc.fetchQuery(calendarsQuery);
+      if (!calendars.length) return [] as CalendarEvent[];
+      const now = Date.now();
+      const range = { start: new Date(now - 183 * 86_400_000).toISOString(), end: new Date(now + 400 * 86_400_000).toISOString() };
+      return (await fetchEvents(range, calendars.map((c) => ({ accountId: c.accountId, calendarId: c.id })))).events;
+    },
   });
 }
 
@@ -85,5 +104,6 @@ export function respondToEvent(accountId: string, calendarId: string, eventId: s
 }
 
 export function invalidateEvents(qc: QueryClient) {
+  void qc.invalidateQueries({ queryKey: SEARCH_POOL_KEY });
   return qc.invalidateQueries({ queryKey: ['calendar', 'events'] });
 }

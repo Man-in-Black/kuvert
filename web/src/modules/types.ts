@@ -5,6 +5,7 @@
  */
 import type { ComponentType, ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
+import type { QueryClient } from '@tanstack/react-query';
 import type { AppInfo, AccountInfo, TtEntry, TtLink } from '@kuvert/shared';
 import type {
   AttachmentExtensionProps,
@@ -108,6 +109,53 @@ export interface SettingsSection {
   component: ComponentType;
 }
 
+/** Ein Treffer der zentralen Suche (Strg/⌘ + K) */
+export interface SearchHit {
+  /** Eindeutig innerhalb der Quelle */
+  id: string;
+  label: string;
+  /** Label mit Treffer-Markierungen (HIGHLIGHT_START/END, siehe Highlighted) */
+  highlight?: string;
+  /** Kleiner Zusatz rechts (Absender, Datum, Ordner …) */
+  hint?: string;
+  icon?: ReactNode;
+  /** Ziel in der App … */
+  to?: string;
+  /** … oder eine eigene Aktion (z. B. externen Link öffnen) */
+  run?: () => void;
+}
+
+export interface SearchGroup {
+  hits: SearchHit[];
+  /** Überschrift statt des Quellennamens, z. B. mit Trefferzahl */
+  title?: string;
+  /** Eintrag „Alle Treffer anzeigen“ am Ende der Gruppe */
+  more?: { label?: string; to: string };
+}
+
+export interface SearchContext {
+  signal: AbortSignal;
+  qc: QueryClient;
+  features: Record<string, boolean>;
+  /** Angemeldete Person */
+  userId?: string;
+}
+
+/**
+ * Quelle der zentralen Suche: Die Befehlspalette fragt alle aktiven Quellen parallel ab
+ * und zeigt die Treffer gruppiert an. Fehler (z. B. kein Token hinterlegt) blenden die Gruppe still aus.
+ */
+export interface SearchProvider {
+  id: string;
+  /** Gruppenüberschrift, z. B. „Kontakte“ */
+  label: string;
+  /** Reihenfolge der Gruppen (klein = weiter oben) */
+  order: number;
+  /** Mindestlänge des Suchbegriffs (Standard 2) */
+  minLength?: number;
+  search(q: string, ctx: SearchContext): Promise<SearchHit[] | SearchGroup>;
+}
+
 export interface ModuleActivationContext {
   app: AppInfo;
   accounts: AccountInfo[];
@@ -152,6 +200,8 @@ export interface WebModule {
   conversationActions?: ComponentType<ConversationExtensionProps>[];
   /** Knöpfe an jedem Zeiteintrag der Zeiterfassung (z. B. Ticket oder Lead verknüpfen) */
   timeEntryActions?: ComponentType<TimeEntryExtensionProps>[];
+  /** Quellen der zentralen Suche in der Befehlspalette (siehe SearchProvider) */
+  search?: SearchProvider[];
   /** Wird einmal nach dem Login gerendert (unsichtbare Dienste, z. B. Benachrichtigungen) */
   services?: ComponentType[];
 }

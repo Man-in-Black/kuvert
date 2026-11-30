@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import FullCalendar from '@fullcalendar/react';
@@ -26,7 +26,7 @@ import { errorMessage } from '@/lib/api';
 import { useAccountMap, useSettings, useUpdateSettings } from '@/lib/queries';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
-import { calKey, calKeyOf, getEvent, invalidateEvents, updateEvent, useCalendars, useEvents, type AccountError } from './api';
+import { SEARCH_POOL_KEY, calKey, calKeyOf, getEvent, invalidateEvents, updateEvent, useCalendars, useEvents, type AccountError } from './api';
 import { EventDetails } from './EventDetails';
 import { eventMeta, renderEventContent } from './EventContent';
 import { EventEditor, type EditorInit } from './EventEditor';
@@ -197,6 +197,39 @@ export default function CalendarPage() {
     const pick = w.find((c) => c.isDefault) ?? w[0] ?? calendars.find((c) => !c.readOnly);
     return pick ? calKeyOf(pick) : '';
   }, [visible, calendars]);
+
+  // Links von außen (Befehlspalette/zentrale Suche): ?new=1 = neuer Termin, ?event=…&acc=…&cal=…&date=… = Termin öffnen
+  const [params, setParams] = useSearchParams();
+  useEffect(() => {
+    const isNew = params.get('new') === '1';
+    const eventId = params.get('event');
+    const acc = params.get('acc');
+    const cal = params.get('cal');
+    if (!isNew && !eventId) return;
+    if (isNew && calLoading) return; // Standardkalender steht erst nach dem Laden fest
+    setParams({}, { replace: true });
+    if (isNew) {
+      setDetail(null);
+      setEditor({ calendarKey: writableDefault });
+      return;
+    }
+    if (!eventId || !acc || !cal) return;
+    const d = new Date(params.get('date') ?? '');
+    if (!Number.isNaN(d.getTime())) {
+      currentDate.current = d;
+      forEachApi((a) => a.gotoDate(d));
+    }
+    // Aus dem Suchpool (exakt das gefundene Vorkommen einer Serie), sonst einzeln laden
+    const pooled = qc
+      .getQueryData<CalendarEvent[]>(SEARCH_POOL_KEY)
+      ?.find((e) => e.id === eventId && e.accountId === acc && e.calendarId === cal && (!params.get('date') || e.start === params.get('date')));
+    if (pooled) setDetail(pooled);
+    else
+      getEvent(acc, cal, eventId)
+        .then((e) => setDetail({ ...e, accountId: acc }))
+        .catch((err) => toast.error(errorMessage(err)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params, calLoading]);
 
   const onSelect = (arg: DateSelectArg, columnKey?: string) => {
     arg.view.calendar.unselect();

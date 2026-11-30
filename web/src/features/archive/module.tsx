@@ -8,6 +8,7 @@ import { lazy, Suspense } from 'react';
 import { Archive } from 'lucide-react';
 import type { WebModule } from '@/modules/types';
 import { Skeleton } from '@/components/ui';
+import { archiveSearch } from './search';
 
 const ArchivePageLazy = lazy(() => import('./ArchivePage').then((m) => ({ default: m.ArchivePage })));
 const SettingsLazy = lazy(() => import('./ArchiveSettings').then((m) => ({ default: m.ArchiveSettingsSection })));
@@ -36,6 +37,7 @@ function ArchiveSettings() {
 
 const mod: WebModule = {
   id: 'archive',
+  search: [archiveSearch],
   feature: 'mailarchiver',
   nav: [{ path: 'archive', label: 'Archiv', icon: Archive, order: 45 }],
   routes: [{ path: 'archive/*', element: <ArchiveRoute /> }],

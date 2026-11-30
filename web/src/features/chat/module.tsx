@@ -5,6 +5,7 @@ import { Spinner } from '@/components/ui';
 import { useUnreadTotal } from './api';
 import { ChatService } from './ChatService';
 import { ChatSettingsSection } from './ChatSettingsSection';
+import { chatConversationSearch, chatMessageSearch } from './search';
 
 const ChatPage = lazy(() => import('./ChatPage'));
 const ChatPanel = lazy(() => import('./ChatPanel'));
@@ -12,6 +13,7 @@ const ChatPanel = lazy(() => import('./ChatPanel'));
 /** Team-Chat zwischen Kuvert-Benutzern (Server-Modul "chat"). */
 const mod: WebModule = {
   id: 'chat',
+  search: [chatConversationSearch, chatMessageSearch],
   feature: 'chat',
   nav: [{ path: 'chat', label: 'Chat', icon: MessagesSquare, order: 15, useBadge: useUnreadTotal }],
   routes: [

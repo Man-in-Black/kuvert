@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowDownUp, BellOff, ChevronDown, MessageSquarePlus, MessagesSquare, Phone, Search, Star, Users, UserRound, Zap } from 'lucide-react';
 import type { ChatCategory, ChatConversation, ChatUser } from '@kuvert/shared';
@@ -156,6 +156,22 @@ export function ConversationList({
     const t = setTimeout(() => setDebounced(q.trim()), 250);
     return () => clearTimeout(t);
   }, [q]);
+  // „Alle Chat-Treffer“ aus der zentralen Suche: /chat?q=… belegt die Suche vor (nur im Chat-Bereich, nicht im Seitenpanel)
+  const location = useLocation();
+  const [urlParams, setUrlParams] = useSearchParams();
+  const urlQ = location.pathname.startsWith('/chat') ? urlParams.get('q') : null;
+  useEffect(() => {
+    if (urlQ === null) return;
+    setQ(urlQ);
+    setUrlParams(
+      (p) => {
+        const next = new URLSearchParams(p);
+        next.delete('q');
+        return next;
+      },
+      { replace: true },
+    );
+  }, [urlQ, setUrlParams]);
   const hits = useChatSearch(debounced);
 
   const { settings, update: updateSettings } = useChatSettings();

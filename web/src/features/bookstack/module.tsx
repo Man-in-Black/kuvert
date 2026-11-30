@@ -10,6 +10,7 @@ import { BookOpen } from 'lucide-react';
 import type { LinkSourceDialogProps, WebModule } from '@/modules/types';
 import { Skeleton } from '@/components/ui';
 import type { AttachSourceDialogProps } from '@/features/mail/extension-types';
+import { wikiSearch } from './search';
 
 const PageLazy = lazy(() => import('./BookStackPage').then((m) => ({ default: m.BookStackPage })));
 const SettingsLazy = lazy(() => import('./BookStackSettings').then((m) => ({ default: m.BookStackSettingsSection })));
@@ -60,6 +61,7 @@ export const bookstackAdminModule: WebModule = {
 
 const mod: WebModule = {
   id: 'bookstack',
+  search: [wikiSearch],
   feature: 'bookstack',
   nav: [{ path: 'wiki', label: 'Wiki', icon: BookOpen, order: 45.6 }],
   routes: [{ path: 'wiki/*', element: <WikiRoute /> }],

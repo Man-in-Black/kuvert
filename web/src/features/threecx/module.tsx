@@ -9,6 +9,7 @@ import { Phone, PhoneCall } from 'lucide-react';
 import type { WebModule } from '@/modules/types';
 import { Skeleton } from '@/components/ui';
 import { CallService } from './CallService';
+import { phonebookSearch } from './search';
 
 const SettingsLazy = lazy(() => import('./ThreeCxSettings').then((m) => ({ default: m.ThreeCxSettingsSection })));
 const PhoneLazy = lazy(() => import('./PhonePage').then((m) => ({ default: m.PhonePage })));
@@ -52,6 +53,7 @@ const mod: WebModule = {
 /** Bereich „Telefon“ und Panel rechts nur mit aktiver Anbindung */
 export const phoneModule: WebModule = {
   id: 'phone',
+  search: [phonebookSearch],
   feature: 'threecx',
   nav: [{ path: 'phone', label: 'Telefon', icon: Phone, order: 32 }],
   routes: [{ path: 'phone/*', element: <PhoneRoute /> }],

@@ -2,12 +2,14 @@ import { lazy, Suspense } from 'react';
 import { Users } from 'lucide-react';
 import type { WebModule } from '@/modules/types';
 import { Spinner } from '@/components/ui';
+import { contactsSearch } from './search';
 
 const ContactsPage = lazy(() => import('./ContactsPage'));
 const ContactsPanel = lazy(() => import('./ContactsPanel'));
 
 const mod: WebModule = {
   id: 'contacts',
+  search: [contactsSearch],
   nav: [{ path: 'contacts', label: 'Kontakte', icon: Users, order: 30 }],
   routes: [
     {

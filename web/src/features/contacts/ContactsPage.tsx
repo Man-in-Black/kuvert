@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
@@ -33,11 +33,11 @@ import { cn, safeImageSrc, openExternal } from '@/lib/utils';
 import { PhoneLink } from '@/features/threecx/PhoneLink';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { openCompose } from '@/features/mail/compose-api';
-import { ADDRESS_TYPES, EMAIL_TYPES, PHONE_TYPES, bookKey, deleteContact, typeLabel, useAddressBooks, useContactList, type BookSelection } from './api';
+import { ADDRESS_TYPES, EMAIL_TYPES, PHONE_TYPES, bookKey, contactKey, deleteContact, typeLabel, useAddressBooks, useContactList, type BookSelection } from './api';
 import { ContactEditor } from './ContactEditor';
 import { downloadVCard } from './vcard';
 
-export const contactKey = (c: Contact) => `${c.accountId}|${c.addressBookId}|${c.id}`;
+export { contactKey };
 
 export function letterOf(name: string): string {
   const ch = name.trim().charAt(0).toLocaleUpperCase('de');
@@ -69,6 +69,22 @@ export default function ContactsPage() {
     const t = setTimeout(() => setDebounced(search.trim()), 250);
     return () => clearTimeout(t);
   }, [search]);
+
+  // Sprung aus der zentralen Suche: /contacts?q=<Name>&id=<contactKey> – Kontakt suchen und öffnen
+  const [params, setParams] = useSearchParams();
+  useEffect(() => {
+    const q = params.get('q');
+    const id = params.get('id');
+    if (q === null && !id) return;
+    setBook(null);
+    setCompany('');
+    if (q !== null) {
+      setSearch(q);
+      setDebounced(q.trim());
+    }
+    if (id) setSelected(id);
+    setParams({}, { replace: true });
+  }, [params, setParams]);
 
   const { data, isLoading, isFetching, error } = useContactList(book, debounced);
   const activeBook = book ? books.find((b) => b.accountId === book.accountId && b.id === book.addressBookId) : undefined;
