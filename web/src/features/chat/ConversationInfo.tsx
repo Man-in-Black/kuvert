@@ -2,9 +2,9 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ExternalLink, Link2, LogOut, Mail, MoreHorizontal, Shield, ShieldOff, UserMinus, UserPlus } from 'lucide-react';
+import { Copy, ExternalLink, Link2, LogOut, Mail, MessageSquare, MoreHorizontal, Shield, ShieldOff, UserMinus, UserPlus } from 'lucide-react';
 import type { ChatConversation } from '@kuvert/shared';
-import { Badge, Button, Dropdown, Field, Input, Modal, Spinner, Textarea, useConfirm } from '@/components/ui';
+import { Badge, Button, Dropdown, Field, Input, Modal, Spinner, Textarea, copyText, useConfirm, useContextMenu, type MenuItem } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
 import { openExternal, safeHttpUrl } from '@/lib/utils';
 import { canCompose, openCompose } from '@/features/mail/compose-api';
@@ -13,6 +13,7 @@ import { useAppInfo } from '@/lib/queries';
 import {
   chatApi,
   chatKeys,
+  chatPath,
   conversationTitle,
   otherMember,
   patchConversations,
@@ -149,6 +150,7 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
   // Gäste verwalten keine Gruppen (Name, Beschreibung, Mitglieder, Rollen) – der Server lehnt es ab; verlassen dürfen sie
   const guest = !!useAppInfo().data?.user?.isGuest;
   const isOwner = c.myRole === 'owner' && !guest;
+  const ctx = useContextMenu();
   const dirty = name.trim() !== (c.name ?? '') || description.trim() !== (c.description ?? '');
 
   const run = async (fn: () => Promise<ChatConversation | unknown>) => {
@@ -257,8 +259,44 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
             {members.map((m) => {
               const u = users.get(m.userId);
               const self = m.userId === me;
+              const adminItems: MenuItem[] = isOwner && !self ? [
+                        m.role === 'owner'
+                          ? { label: 'Admin-Rechte entziehen', icon: <ShieldOff />, onClick: () => void run(() => chatApi.setRole(c.id, m.userId, 'member')) }
+                          : { label: 'Zum Admin machen', icon: <Shield />, onClick: () => void run(() => chatApi.setRole(c.id, m.userId, 'owner')) },
+                        {
+                          label: 'Aus Gruppe entfernen',
+                          icon: <UserMinus />,
+                          danger: true,
+                          onClick: async () => {
+                            if (await confirm(`${u?.name ?? 'Dieses Mitglied'} aus der Gruppe entfernen?`, { danger: true })) {
+                              if (await run(() => chatApi.removeMember(c.id, m.userId))) void qc.invalidateQueries({ queryKey: chatKeys.conversations });
+                            }
+                          },
+                        },
+] : [];
+              // Rechtsklick: Direktnachricht, E-Mail und – für Admins – die Verwaltungsaktionen
+              const memberMenu = (): MenuItem[] => [
+                ...(!self && u && !u.guest
+                  ? [
+                      {
+                        label: 'Direktnachricht',
+                        icon: <MessageSquare />,
+                        onClick: () =>
+                          void run(async () => {
+                            const conv = await chatApi.openDirect(m.userId);
+                            replaceConversation(qc, conv);
+                            onClose();
+                            navigate(chatPath(conv.id));
+                          }),
+                      },
+                    ]
+                  : []),
+                ...(u?.email && canCompose() ? [{ label: 'E-Mail schreiben', icon: <Mail />, onClick: () => openCompose({ to: [{ name: u.name, address: u.email }] }) }] : []),
+                ...(u?.email ? [{ label: 'E-Mail-Adresse kopieren', icon: <Copy />, onClick: () => void copyText(u.email, 'Adresse kopiert') }] : []),
+                ...(adminItems.length ? [{ divider: true, label: '' }, ...adminItems] : []),
+              ];
               return (
-                <div key={m.userId} className="flex items-center gap-3 px-3 py-2">
+                <div key={m.userId} className="flex items-center gap-3 px-3 py-2" onContextMenu={(e) => ctx.open(e, memberMenu)}>
                   <UserAvatar user={u} size={34} />
                   <span className="min-w-0 flex-1">
                     <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium">
@@ -279,21 +317,7 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
                           <MoreHorizontal className="h-4 w-4" />
                         </button>
                       }
-                      items={[
-                        m.role === 'owner'
-                          ? { label: 'Admin-Rechte entziehen', icon: <ShieldOff />, onClick: () => void run(() => chatApi.setRole(c.id, m.userId, 'member')) }
-                          : { label: 'Zum Admin machen', icon: <Shield />, onClick: () => void run(() => chatApi.setRole(c.id, m.userId, 'owner')) },
-                        {
-                          label: 'Aus Gruppe entfernen',
-                          icon: <UserMinus />,
-                          danger: true,
-                          onClick: async () => {
-                            if (await confirm(`${u?.name ?? 'Dieses Mitglied'} aus der Gruppe entfernen?`, { danger: true })) {
-                              if (await run(() => chatApi.removeMember(c.id, m.userId))) void qc.invalidateQueries({ queryKey: chatKeys.conversations });
-                            }
-                          },
-                        },
-                      ]}
+                      items={adminItems}
                     />
                   )}
                 </div>
@@ -303,6 +327,7 @@ function GroupInfo({ c, onClose }: { c: ChatConversation; onClose: () => void })
         )}
       </div>
 
+      {ctx.menu}
       <div className="flex justify-between border-t border-border pt-4">
         <Button variant="ghost" className="text-danger hover:bg-danger/10" icon={<LogOut className="h-4 w-4" />} onClick={() => void leave()}>
           Gruppe verlassen

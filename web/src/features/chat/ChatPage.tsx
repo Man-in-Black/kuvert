@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowDownUp, BellOff, ChevronDown, Lock, X, MessageSquarePlus, MessagesSquare, Phone, Search, Star, Users, UserRound, Zap } from 'lucide-react';
+import { ArrowDownUp, Bell, BellOff, CheckCheck, ChevronDown, Copy, Lock, LogOut, Mail, MessageSquare, X, MessageSquarePlus, MessagesSquare, Phone, Search, Star, Users, UserRound, Zap } from 'lucide-react';
 import type { ChatCategory, ChatConversation, ChatRevokedConversation, ChatUser } from '@kuvert/shared';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
-import { Button, Dropdown, EmptyState, IconButton, Input, Spinner } from '@/components/ui';
+import { Button, Dropdown, EmptyState, IconButton, Input, Spinner, copyText, useConfirm, useContextMenu, type MenuItem } from '@/components/ui';
+import { canCompose, openCompose } from '@/features/mail/compose-api';
+import { toast } from 'sonner';
 import { api, errorMessage } from '@/lib/api';
 import { cn, formatListDate } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
@@ -18,6 +20,8 @@ import {
   chatPath,
   conversationGuest,
   conversationTitle,
+  otherMember,
+  patchConversations,
   replaceConversation,
   sourceShort,
   useCategories,
@@ -179,6 +183,52 @@ export function ConversationList({
     );
   }, [urlQ, setUrlParams]);
   const hits = useChatSearch(debounced);
+
+  /* Rechtsklick auf eine Unterhaltung */
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const ctx = useContextMenu();
+  const { confirm, dialog: confirmDialog } = useConfirm();
+  const guard = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+  const setPrefs = (c: ChatConversation, prefs: { muted?: boolean; pinned?: boolean }) =>
+    void guard(async () => replaceConversation(qc, await chatApi.prefs(c.id, prefs)));
+  const markRead = (c: ChatConversation) =>
+    void guard(async () => {
+      await chatApi.read(c.id);
+      patchConversations(qc, (l) => l.map((x) => (x.id === c.id ? { ...x, unread: 0 } : x)));
+    });
+  const leave = (c: ChatConversation) =>
+    void guard(async () => {
+      if (!me || !(await confirm(`Gruppe „${c.name ?? 'Gruppe'}“ verlassen? Du erhältst danach keine Nachrichten mehr.`, { danger: true }))) return;
+      await chatApi.removeMember(c.id, me);
+      patchConversations(qc, (l) => l.filter((x) => x.id !== c.id));
+      qc.removeQueries({ queryKey: chatKeys.messages(c.id) });
+      if (c.id === activeId) navigate('/chat');
+    });
+  const conversationMenu = (c: ChatConversation): MenuItem[] => {
+    const title = conversationTitle(c, me, users);
+    const other = c.kind === 'direct' ? users.get(otherMember(c, me) ?? '') : undefined;
+    const email = other?.email;
+    return [
+      { label: 'Öffnen', icon: <MessageSquare />, onClick: () => onOpen(c.id) },
+      ...(c.unread > 0 ? [{ label: 'Als gelesen markieren', icon: <CheckCheck />, onClick: () => markRead(c) }] : []),
+      { divider: true, label: '' },
+      { label: c.pinned ? 'Aus Favoriten entfernen' : 'Zu Favoriten hinzufügen', icon: <Star />, onClick: () => setPrefs(c, { pinned: !c.pinned }) },
+      { label: c.muted ? 'Benachrichtigungen einschalten' : 'Stummschalten', icon: c.muted ? <Bell /> : <BellOff />, onClick: () => setPrefs(c, { muted: !c.muted }) },
+      { divider: true, label: '' },
+      ...(email && canCompose() ? [{ label: 'E-Mail schreiben', icon: <Mail />, onClick: () => openCompose({ to: [{ name: other?.name, address: email }] }) }] : []),
+      ...(email ? [{ label: 'E-Mail-Adresse kopieren', icon: <Copy />, onClick: () => void copyText(email, 'Adresse kopiert') }] : []),
+      { label: 'Namen kopieren', icon: <Copy />, onClick: () => void copyText(title, 'Name kopiert') },
+      // Gruppen verbundener Dienste werden dort verwaltet
+      ...(c.kind === 'group' && !c.source ? [{ divider: true, label: '' }, { label: 'Gruppe verlassen', icon: <LogOut />, danger: true, onClick: () => leave(c) }] : []),
+    ];
+  };
 
   const { settings, update: updateSettings } = useChatSettings();
   const sortMode = settings.listSort;
@@ -358,7 +408,15 @@ export function ConversationList({
                     </button>
                   )}
                   {visible.map((c) => (
-                    <ConversationRow key={c.id} c={c} me={me} users={users} active={c.id === activeId} onClick={() => onOpen(c.id)} />
+                    <ConversationRow
+                      key={c.id}
+                      c={c}
+                      me={me}
+                      users={users}
+                      active={c.id === activeId}
+                      onClick={() => onOpen(c.id)}
+                      onContextMenu={(e) => ctx.open(e, () => conversationMenu(c))}
+                    />
                   ))}
                 </div>
               );
@@ -408,6 +466,8 @@ export function ConversationList({
           </div>
         )}
       </div>
+      {ctx.menu}
+      {confirmDialog}
     </div>
   );
 }
@@ -488,7 +548,21 @@ function RevokedRow({ r }: { r: ChatRevokedConversation }) {
   );
 }
 
-function ConversationRow({ c, me, users, active, onClick }: { c: ChatConversation; me?: string; users: Map<string, ChatUser>; active: boolean; onClick: () => void }) {
+function ConversationRow({
+  c,
+  me,
+  users,
+  active,
+  onClick,
+  onContextMenu,
+}: {
+  c: ChatConversation;
+  me?: string;
+  users: Map<string, ChatUser>;
+  active: boolean;
+  onClick: () => void;
+  onContextMenu: (e: ReactMouseEvent) => void;
+}) {
   const typing = useTyping(c.id).filter((id) => id !== me);
   const last = c.lastMessage;
   let preview = '';
@@ -507,6 +581,7 @@ function ConversationRow({ c, me, users, active, onClick }: { c: ChatConversatio
     <button
       type="button"
       onClick={onClick}
+      onContextMenu={onContextMenu}
       className={cn(
         'flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors',
         active ? 'bg-primary-soft' : 'hover:bg-hover',
