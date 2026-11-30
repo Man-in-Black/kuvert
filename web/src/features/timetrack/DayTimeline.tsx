@@ -1,7 +1,7 @@
 /**
  * Kleiner Zeitstrahl eines Tages im Kopf der Tagesliste: zeigt, wann etwas erfasst ist (gebucht = grün,
  * offen = gelb, läuft = blau) und wo Lücken sind (schraffiert). Klick auf einen Eintrag öffnet ihn,
- * Klick auf eine Lücke legt dafür einen neuen Eintrag an.
+ * Klick auf eine Lücke legt dafür einen neuen Eintrag an. Überlappende Einträge stehen auf 2–3 Spuren übereinander.
  */
 import { useMemo, type CSSProperties } from 'react';
 import { format, isToday } from 'date-fns';
@@ -9,6 +9,7 @@ import type { TtEntry } from '@kuvert/shared';
 import { cn } from '@/lib/utils';
 import { formatDuration, useNow } from './api';
 import { useQuickTags } from './EntryTags';
+import { assignLanes, laneLayout } from './lanes';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -50,7 +51,7 @@ export function DayTimeline({
   const today = isToday(dayStart);
   const now = useNow(today);
 
-  const { segs, gaps, from, to, sums } = useMemo(() => {
+  const { segs, gaps, from, to, sums, laneOf, lanes } = useMemo(() => {
     const dayEnd = dayStart + 24 * HOUR;
     const segs: Seg[] = list
       .map((e): Seg => {
@@ -82,7 +83,8 @@ export function DayTimeline({
     const ceilH = (t: number) => dayStart + Math.ceil((t - dayStart) / HOUR) * HOUR;
     const from = Math.max(dayStart, Math.min(dayStart + 8 * HOUR, floorH(first)));
     const to = Math.min(dayEnd, Math.max(dayStart + 18 * HOUR, ceilH(last)));
-    return { segs, gaps, from, to, sums };
+    const { laneOf, lanes } = assignLanes(segs);
+    return { segs, gaps, from, to, sums, laneOf, lanes };
   }, [list, dayStart, today, now, doneTag]);
 
   if (!segs.length) return null;
@@ -92,12 +94,13 @@ export function DayTimeline({
   const width = (a: number, b: number) => `max(2px, ${((b - a) / span) * 100}%)`;
   const hours = Math.round(span / HOUR);
   const step = compact ? (hours > 8 ? 3 : 2) : hours > 14 ? 2 : 1;
+  const { barH, style: laneStyle } = laneLayout(lanes);
   const ticks: number[] = [];
   for (let t = from; t <= to; t += step * HOUR) ticks.push(t);
 
   return (
     <div className={cn('select-none', compact ? 'px-1 pb-2' : 'px-4 pb-2 pt-0.5')}>
-      <div className="relative h-3 rounded-full bg-surface-2">
+      <div className={cn('relative bg-surface-2 transition-[height]', lanes === 1 ? 'rounded-full' : 'rounded-md')} style={{ height: barH }}>
         {gaps.map((g) => (
           <button
             key={`g${g.from}`}
@@ -108,12 +111,12 @@ export function DayTimeline({
             onClick={() => onFillGap?.(new Date(g.from), Math.round((g.to - g.from) / 1000))}
           />
         ))}
-        {segs.map((s) => (
+        {segs.map((s, i) => (
           <button
             key={s.e.id}
             type="button"
-            className={cn('absolute inset-y-0 rounded-sm opacity-90 ring-1 ring-surface transition hover:opacity-100 hover:ring-fg/40', STATE_CLASS[s.state], !onSelect && 'cursor-default')}
-            style={{ left: pct(s.from), width: width(s.from, s.to) }}
+            className={cn('absolute rounded-sm opacity-90 ring-1 ring-surface transition hover:opacity-100 hover:ring-fg/40', STATE_CLASS[s.state], !onSelect && 'cursor-default')}
+            style={{ left: pct(s.from), width: width(s.from, s.to), ...laneStyle(laneOf[i]!) }}
             title={[
               `${hhmm(s.from)}–${s.state === 'running' ? 'läuft' : hhmm(s.to)}`,
               [s.e.customerName, s.e.projectName].filter(Boolean).join(' › '),

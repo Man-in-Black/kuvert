@@ -3,16 +3,21 @@
  * im 5-Minuten-Raster), Tageszeitleiste mit ziehbaren Griffen für Beginn und Ende (15-Minuten-
  * Schritte), Schnellknöpfe (−15 min … +1 h), Dauer-Vorgaben, „Ende = jetzt“ und Runden auf ¼ Stunde.
  *
+ * Im Zeitstrahl stehen auch die übrigen Einträge des Tages (gebucht = grün, offen = gelb, läuft = blau)
+ * und Lücken (schraffiert, Klick übernimmt die Lücke als Zeitraum).
+ *
  * Regeln: Beginn ändern lässt das Ende stehen (Dauer passt sich an), Ende oder Dauer
  * ändern verschiebt nur das Ende. Ein Ende vor dem Beginn gilt als „über Mitternacht“.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { addDays, format, isToday, isYesterday, startOfDay } from 'date-fns';
-import { Clock, Minus, Plus } from 'lucide-react';
+import { AlertTriangle, Clock, Minus, Plus } from 'lucide-react';
 import { Input, Select } from '@/components/ui';
 import { cn } from '@/lib/utils';
-import { formatDuration, roundUpSeconds, useNow, useTtSettings } from './api';
+import { formatDuration, roundUpSeconds, useEntries, useNow, useTtSettings } from './api';
+import { useQuickTags } from './EntryTags';
+import { assignLanes, laneLayout } from './lanes';
 
 const MIN = 60;
 const DAY_MIN = 24 * 60;
@@ -52,7 +57,16 @@ export interface TimeRangeValue {
   duration: number | null;
 }
 
-export function TimeRangeEditor({ value, onChange }: { value: TimeRangeValue; onChange: (v: TimeRangeValue) => void }) {
+export function TimeRangeEditor({
+  value,
+  onChange,
+  entryId,
+}: {
+  value: TimeRangeValue;
+  onChange: (v: TimeRangeValue) => void;
+  /** Bearbeiteter Eintrag – wird im Zeitstrahl nicht als „anderer Eintrag“ gezeigt */
+  entryId?: string;
+}) {
   const running = value.duration == null;
   const now = useNow(running);
   const roundUp = useTtSettings().data?.roundUp ?? 15;
@@ -125,7 +139,15 @@ export function TimeRangeEditor({ value, onChange }: { value: TimeRangeValue; on
       </div>
 
       {/* Zeitleiste */}
-      <Timeline begin={begin} end={running ? new Date(now) : end} running={running} onBegin={setBegin} onEnd={setEndMinute} />
+      <Timeline
+        begin={begin}
+        end={running ? new Date(now) : end}
+        running={running}
+        entryId={entryId}
+        onBegin={setBegin}
+        onEnd={setEndMinute}
+        onRange={(b, sec) => onChange({ begin: b, duration: Math.min(MAX_SEC, Math.max(MIN, Math.round(sec / MIN) * MIN)) })}
+      />
 
       {/* Schnellknöpfe */}
       {running ? (
@@ -438,15 +460,85 @@ function DurationField({ seconds, onChange }: { seconds: number; onChange: (sec:
   );
 }
 
+/** Kürzere Lücken (z. B. durch Rundung) nicht anzeigen */
+const MIN_GAP = 5;
+const HATCH = {
+  backgroundImage: 'repeating-linear-gradient(135deg, color-mix(in srgb, var(--color-danger) 45%, transparent) 0 2px, transparent 2px 5px)',
+};
+type OtherState = 'done' | 'open' | 'running';
+const STATE_CLASS: Record<OtherState, string> = { done: 'bg-success', open: 'bg-warning', running: 'bg-info' };
+const hm = (m: number) => `${pad(Math.floor(m / 60) % 24)}:${pad(Math.round(m) % 60)}`;
+
+/** Übrige Einträge des Tages (in Minuten seit Tagesbeginn) samt Lücken dazwischen */
+function useDayContext(day: Date, entryId: string | undefined) {
+  const dayStart = startOfDay(day);
+  const dayEnd = addDays(dayStart, 1);
+  const { data } = useEntries({ from: dayStart.toISOString(), to: dayEnd.toISOString(), limit: 500 });
+  const doneTag = useQuickTags()[0];
+  const today = isToday(dayStart);
+  const anyRunning = !!data?.items.some((e) => !e.end && e.id !== entryId);
+  const now = useNow(today && anyRunning);
+  return useMemo(() => {
+    const t0 = dayStart.getTime();
+    const toMin = (t: number) => Math.min(DAY_MIN, Math.max(0, (t - t0) / 60_000));
+    const lc = (x: string) => x.toLowerCase();
+    const others = (data?.items ?? [])
+      .filter((e) => e.id !== entryId)
+      .map((e) => {
+        const running = !e.end;
+        const done = !!doneTag && e.tags.some((t) => lc(t) === lc(doneTag));
+        const state: OtherState = running ? 'running' : done ? 'done' : 'open';
+        return { e, from: toMin(Date.parse(e.begin)), to: toMin(running ? now : Date.parse(e.end!)), state };
+      })
+      .filter((s) => s.to > s.from)
+      .sort((a, b) => a.from - b.from);
+    const gaps: { from: number; to: number }[] = [];
+    let cursor = others[0]?.from ?? 0;
+    for (const s of others) {
+      if (s.from - cursor >= MIN_GAP) gaps.push({ from: cursor, to: s.from });
+      cursor = Math.max(cursor, s.to);
+    }
+    return { others, gaps };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, entryId, doneTag, now, dayStart.getTime()]);
+}
+
 /**
  * Tag als Leiste (0–24 Uhr) mit zwei Griffen (15-Minuten-Schritte). Endet der Eintrag am Folgetag,
- * steht der rechte Griff am Tagesende und lässt sich nur zurückziehen.
+ * steht der rechte Griff am Tagesende und lässt sich nur zurückziehen. Dahinter die übrigen Einträge
+ * des Tages; Klick auf eine Lücke übernimmt sie als Zeitraum.
  */
-function Timeline({ begin, end, running, onBegin, onEnd }: { begin: Date; end: Date; running: boolean; onBegin: (d: Date) => void; onEnd: (minutes: number) => void }) {
+function Timeline({
+  begin,
+  end,
+  running,
+  entryId,
+  onBegin,
+  onEnd,
+  onRange,
+}: {
+  begin: Date;
+  end: Date;
+  running: boolean;
+  entryId?: string;
+  onBegin: (d: Date) => void;
+  onEnd: (minutes: number) => void;
+  onRange: (begin: Date, durationSec: number) => void;
+}) {
   const b = minuteOfDay(begin);
   const e = startOfDay(end).getTime() === startOfDay(begin).getTime() ? minuteOfDay(end) : DAY_MIN;
   const pct = (m: number) => `${(m / DAY_MIN) * 100}%`;
+  const width = (from: number, to: number) => `max(2px, ${((to - from) / DAY_MIN) * 100}%)`;
   const nowM = isToday(begin) ? minuteOfDay(new Date()) : null;
+  const { others, gaps } = useDayContext(begin, entryId);
+  const overlaps = others.filter((o) => o.from < e && o.to > b);
+  const sums = { done: 0, open: 0, running: 0 };
+  for (const o of others) sums[o.state] += (o.to - o.from) * 60;
+  // Bearbeiteter Eintrag zuerst (Spur 0, gehört ihm allein); bei Überlappungen 2–3 Spuren übereinander
+  const lanesOf = assignLanes([{ from: b, to: Math.max(b + 1, e) }, ...others], 1);
+  const lanes = lanesOf.lanes;
+  const laneOf = lanesOf.laneOf.slice(1);
+  const { barH, style: laneStyle } = laneLayout(lanes);
   const thumb =
     'pointer-events-none absolute inset-x-0 top-0 h-8 w-full appearance-none bg-transparent focus:outline-none ' +
     '[&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:h-6 [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:cursor-ew-resize [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-md [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-primary [&::-webkit-slider-thumb]:bg-surface [&::-webkit-slider-thumb]:shadow ' +
@@ -455,13 +547,40 @@ function Timeline({ begin, end, running, onBegin, onEnd }: { begin: Date; end: D
   return (
     <div className="select-none">
       <div className="relative h-8">
-        {/* Leiste mit Stundenmarken */}
-        <div className="absolute inset-x-0 top-1/2 h-3 -translate-y-1/2 rounded-full bg-surface-3">
+        {/* Leiste mit Stundenmarken, übrigen Einträgen und Lücken */}
+        <div className={cn('absolute inset-x-0 top-1/2 -translate-y-1/2 bg-surface-3 transition-[height]', lanes === 1 ? 'rounded-full' : 'rounded-md')} style={{ height: barH }}>
           {[6, 12, 18].map((h) => (
             <span key={h} className="absolute top-0 h-full w-px bg-border-strong/60" style={{ left: pct(h * 60) }} />
           ))}
-          <span className={cn('absolute top-0 h-full rounded-full', running ? 'bg-primary/40' : 'bg-primary/70')} style={{ left: pct(b), width: pct(Math.max(0, e - b)) }} />
-          {nowM != null && <span className="absolute -top-1 h-5 w-0.5 rounded bg-danger/70" style={{ left: pct(nowM) }} title="Jetzt" />}
+          {!running &&
+            gaps.map((g) => (
+              <button
+                key={`g${g.from}`}
+                type="button"
+                className="absolute inset-y-0 z-[1] rounded-sm ring-1 ring-inset ring-danger/30 transition hover:ring-danger/70"
+                style={{ left: pct(g.from), width: width(g.from, g.to), ...HATCH }}
+                title={`Lücke ${hm(g.from)}–${hm(g.to)} (${formatDuration((g.to - g.from) * 60)} h) – klicken zum Übernehmen`}
+                onClick={() => onRange(withTime(begin, g.from), (g.to - g.from) * 60)}
+              />
+            ))}
+          {others.map((o, i) => (
+            <span
+              key={o.e.id}
+              className={cn('absolute rounded-sm opacity-80 ring-1 ring-surface', STATE_CLASS[o.state], o.state === 'running' && 'animate-pulse')}
+              style={{ left: pct(o.from), width: width(o.from, o.to), ...laneStyle(laneOf[i]!) }}
+              title={[`${hm(o.from)}–${o.state === 'running' ? 'läuft' : hm(o.to)}`, [o.e.customerName, o.e.projectName].filter(Boolean).join(' › '), o.e.description].filter(Boolean).join(' · ')}
+            />
+          ))}
+          {/* Dieser Eintrag */}
+          <span
+            className={cn(
+              'pointer-events-none absolute z-[2] border-2',
+              lanes === 1 ? '-inset-y-0.5 rounded-md' : 'rounded-sm',
+              overlaps.length ? 'border-danger bg-danger/30' : running ? 'border-primary/70 bg-primary/25' : 'border-primary bg-primary/40',
+            )}
+            style={{ left: pct(b), width: width(b, Math.max(b, e)), ...(lanes === 1 ? {} : laneStyle(0)) }}
+          />
+          {nowM != null && <span className="absolute -top-1 z-[3] h-5 w-0.5 rounded bg-danger/70" style={{ left: pct(nowM) }} title="Jetzt" />}
         </div>
         <input
           type="range"
@@ -501,6 +620,31 @@ function Timeline({ begin, end, running, onBegin, onEnd }: { begin: Date; end: D
           </span>
         ))}
       </div>
+      {others.length > 0 && (
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted">
+          <Legend className="border-2 border-primary bg-primary/40" label="dieser Eintrag" />
+          {sums.done > 0 && <Legend className="bg-success" label="gebucht" sec={sums.done} />}
+          {sums.open > 0 && <Legend className="bg-warning" label="offen" sec={sums.open} />}
+          {sums.running > 0 && <Legend className="bg-info" label="läuft" sec={sums.running} />}
+          {!running && gaps.length > 0 && <Legend style={HATCH} className="ring-1 ring-inset ring-danger/40" label="Lücke (klicken zum Übernehmen)" />}
+        </div>
+      )}
+      {overlaps.length > 0 && (
+        <p className="mt-1 flex items-center gap-1.5 text-xs text-danger">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          Überschneidet sich mit {overlaps.map((o) => `${hm(o.from)}–${o.state === 'running' ? 'läuft' : hm(o.to)}${o.e.projectName ? ` (${o.e.projectName})` : ''}`).join(', ')}
+        </p>
+      )}
     </div>
+  );
+}
+
+function Legend({ className, style, label, sec }: { className?: string; style?: CSSProperties; label: string; sec?: number }) {
+  return (
+    <span className="inline-flex items-center gap-1">
+      <span className={cn('inline-block h-2 w-2.5 rounded-sm', className)} style={style} />
+      <span>{label}</span>
+      {sec != null && <span className="font-mono tabular-nums">{formatDuration(sec)}</span>}
+    </span>
   );
 }

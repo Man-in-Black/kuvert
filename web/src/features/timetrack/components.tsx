@@ -622,7 +622,7 @@ export function EntryEditor({
             <ActivitySelect projectId={projectId} value={activityId} onChange={setActivityId} />
           </Field>
         </div>
-        <TimeRangeEditor value={range} onChange={setRange} />
+        <TimeRangeEditor value={range} onChange={setRange} entryId={entry?.id} />
         <Field label="Beschreibung">
           <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="Was wurde gemacht?" />
         </Field>
