@@ -460,8 +460,9 @@ function EntryRow({ e, compact, onEdit, onRestart, onDelete }: { e: TtEntry; com
   const extensions = useExtensions('timeEntryActions');
   const { addLink, doneTag } = useEntryMeta(e);
   return (
-    <div className={cn('group flex items-center gap-2', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-3 px-4 py-2.5 hover:bg-hover/60')}>
-      <div className="min-w-0 flex-1">
+    <div className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60')}>
+      {/* Auf dem Handy bekommt der Text die volle Breite, Zeiten und Knöpfe rutschen in eine zweite Zeile */}
+      <div className="min-w-0 flex-1 max-sm:basis-full">
         <button type="button" className="block w-full min-w-0 text-left" onClick={onEdit}>
           <EntryTitle e={e} />
           {e.description && (
@@ -471,7 +472,7 @@ function EntryRow({ e, compact, onEdit, onRestart, onDelete }: { e: TtEntry; com
         <EntryChips entry={e} className="mt-1 pl-[18px]" />
       </div>
       {!compact && (
-        <span className="hidden shrink-0 text-xs tabular-nums text-muted sm:block">
+        <span className="shrink-0 text-xs tabular-nums text-muted max-sm:pl-[18px]">
           {format(new Date(e.begin), 'HH:mm')} – {e.end ? format(new Date(e.end), 'HH:mm') : 'läuft'}
         </span>
       )}
@@ -480,7 +481,7 @@ function EntryRow({ e, compact, onEdit, onRestart, onDelete }: { e: TtEntry; com
           nicht abrechenbar
         </Badge>
       )}
-      <span className={cn('w-12 shrink-0 text-right font-mono text-sm tabular-nums', running && 'font-semibold text-primary')}>{formatDuration(running ? elapsed : e.duration)}</span>
+      <span className={cn('w-12 shrink-0 text-right font-mono text-sm tabular-nums max-sm:ml-auto', running && 'font-semibold text-primary')}>{formatDuration(running ? elapsed : e.duration)}</span>
       <div className="flex shrink-0 items-center">
         <CopyTextButton text={e.description} compact={compact} />
         <DoneToggle entry={e} compact={compact} />
