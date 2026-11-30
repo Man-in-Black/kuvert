@@ -136,6 +136,20 @@ function partyNumber(callerId: string | null | undefined, dn: string | null | un
   return clean(dn);
 }
 
+/**
+ * Schlüssel eines Gesprächs: alle Abschnitte (Weiterleitung, Gruppe …) eines Anrufs teilen ihn.
+ * Fehlende Kennungen (null/undefined) dürfen nie zu einem gemeinsamen Schlüssel führen –
+ * sonst schrumpft die ganze Liste auf einen Eintrag.
+ */
+function callKey(r: XapiCallLogRow): string {
+  const id = (v: unknown) => (v === null || v === undefined || v === '' ? null : String(v));
+  const call = id(r.CallId);
+  if (call) return `c${call}`;
+  const hist = id(r.MainCallHistoryId) ?? id(r.CallHistoryId) ?? id(r.CdrId);
+  if (hist) return `h${hist}`;
+  return `t${r.StartTime ?? ''}|${r.SourceDn ?? ''}|${r.SourceCallerId ?? ''}|${r.DestinationDn ?? ''}|${r.DestinationCallerId ?? ''}`;
+}
+
 function mapCall(r: XapiCallLogRow, ext: string): ThreeCxCallLogEntry {
   const outgoing = r.SourceDn === ext;
   const answered = !!r.Answered;
@@ -143,7 +157,7 @@ function mapCall(r: XapiCallLogRow, ext: string): ThreeCxCallLogEntry {
   const name = outgoing ? clean(r.DestinationDisplayName) : clean(r.SourceDisplayName);
   const number = outgoing ? partyNumber(r.DestinationCallerId, r.DestinationDn) : partyNumber(r.SourceCallerId, r.SourceDn);
   return {
-    id: String(r.CdrId ?? r.CallHistoryId ?? `${r.CallId}-${r.StartTime}`),
+    id: callKey(r),
     start: r.StartTime ?? new Date(0).toISOString(),
     direction: outgoing ? (internal ? 'internal' : 'out') : !answered ? 'missed' : internal ? 'internal' : 'in',
     name: name && name !== number ? name : null,
@@ -158,11 +172,12 @@ function mapCall(r: XapiCallLogRow, ext: string): ThreeCxCallLogEntry {
 export async function callLog(client: ThreeCxClient, ext: string, days: number): Promise<ThreeCxCallLog> {
   const to = new Date();
   const from = new Date(to.getTime() - days * 86_400_000);
-  const mine = (r: XapiCallLogRow) => r.SourceDn === ext || r.DestinationDn === ext || r.actionDnDn === ext;
+  const mine = (r: XapiCallLogRow) =>
+    r.SourceDn === ext || r.DestinationDn === ext || (r.ActionDnDn ?? r.actionDnDn) === ext;
   let rows: XapiCallLogRow[];
   try {
     rows = await xapi(() =>
-      client.callLog(from, to, { $filter: `SourceDn eq '${ext}' or DestinationDn eq '${ext}'`, $orderby: 'StartTime desc' }, 500),
+      client.callLog(from, to, { $filter: `SourceDn eq '${ext}' or DestinationDn eq '${ext}' or ActionDnDn eq '${ext}'`, $orderby: 'StartTime desc' }, 500),
     );
   } catch (err) {
     // Manche Versionen filtern das Funktionsergebnis nicht – dann ungefiltert holen und selbst filtern
@@ -172,7 +187,7 @@ export async function callLog(client: ThreeCxClient, ext: string, days: number):
   const seen = new Set<string>();
   const entries: ThreeCxCallLogEntry[] = [];
   for (const r of rows.filter(mine)) {
-    const key = r.CallId !== undefined ? `c${r.CallId}` : `x${r.CdrId}`;
+    const key = callKey(r);
     if (seen.has(key)) continue;
     seen.add(key);
     entries.push(mapCall(r, ext));

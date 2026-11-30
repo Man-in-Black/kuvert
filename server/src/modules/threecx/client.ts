@@ -109,9 +109,10 @@ export interface XapiContact {
 }
 
 export interface XapiCallLogRow {
-  CallId?: number;
+  CallId?: number | null;
   CdrId?: string;
   CallHistoryId?: string | null;
+  MainCallHistoryId?: string | null;
   StartTime?: string | null;
   Direction?: string | null;
   Status?: string | null;
@@ -123,6 +124,8 @@ export interface XapiCallLogRow {
   DestinationDn?: string | null;
   DestinationCallerId?: string | null;
   DestinationDisplayName?: string | null;
+  ActionDnDn?: string | null;
+  /** ältere Schreibweise, zur Sicherheit weiter ausgewertet */
   actionDnDn?: string | null;
 }
 
