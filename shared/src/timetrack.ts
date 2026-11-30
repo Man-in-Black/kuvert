@@ -115,6 +115,12 @@ export interface TtEntry {
   links: TtLink[];
 }
 
+/** Höchstlänge der Beschreibung (auch für die zusammengesetzte Beschreibung einer Gruppe) */
+export const TT_DESCRIPTION_MAX = 300;
+
+/** Verknüpfungsart für von Hand gebildete Gruppen (id = Gruppen-ID); wird nicht als Chip angezeigt */
+export const TT_GROUP_LINK = 'group';
+
 /** Verknüpfung eines Zeiteintrags, z. B. mit einem Ticket */
 export interface TtLink {
   /** Art, z. B. „ticket“ oder „lead“ (vom liefernden Modul festgelegt) */

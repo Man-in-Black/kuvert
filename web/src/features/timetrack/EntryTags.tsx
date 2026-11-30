@@ -9,7 +9,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Re
 import { createPortal } from 'react-dom';
 import { Check, CheckCircle2, Circle, Copy, ExternalLink, Link2, Plus, Tag, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { TT_DEFAULT_QUICK_TAGS, type TtEntry, type TtLink } from '@kuvert/shared';
+import { TT_DEFAULT_QUICK_TAGS, TT_GROUP_LINK, type TtEntry, type TtLink } from '@kuvert/shared';
 import { IconButton } from '@/components/ui';
 import { cn, safeHttpUrl } from '@/lib/utils';
 import { useEntryActions, useTags, useTtSettings } from './api';
@@ -236,7 +236,8 @@ export function TagMenu({ entry }: { entry: TtEntry }) {
 /** Schlagworte (Status grün) und Verknüpfungen unter dem Eintrag */
 export function EntryChips({ entry, className }: { entry: TtEntry; className?: string }) {
   const { quick, toggleTag, removeLink } = useEntryMeta(entry);
-  if (!entry.tags.length && !entry.links.length) return null;
+  const links = entry.links.filter((l) => l.type !== TT_GROUP_LINK);
+  if (!entry.tags.length && !links.length) return null;
   const status = entry.tags.filter((t) => hasTag(quick, t));
   const rest = entry.tags.filter((t) => !hasTag(quick, t));
   return (
@@ -247,7 +248,7 @@ export function EntryChips({ entry, className }: { entry: TtEntry; className?: s
           {t}
         </Chip>
       ))}
-      {entry.links.map((l) => (
+      {links.map((l) => (
         <Chip key={`${l.type}:${l.id}`} tone="primary" onRemove={() => removeLink(l)} removeLabel="Verknüpfung entfernen">
           {l.url ? (
             <a href={safeHttpUrl(l.url) ?? undefined} target="_blank" rel="noreferrer noopener" className="inline-flex min-w-0 items-center gap-1 hover:underline" title={l.label}>

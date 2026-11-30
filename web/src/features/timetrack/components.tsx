@@ -5,14 +5,14 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { format, isToday, isYesterday } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { MoreHorizontal, Pencil, Play, Plus, Square, Tag, Trash2 } from 'lucide-react';
-import type { TtEntry, TtEntryInput } from '@kuvert/shared';
+import { ChevronRight, CheckCircle2, Circle, Group, MoreHorizontal, Pencil, Play, Plus, Square, SquareCheck, Tag, Trash2, Ungroup, X } from 'lucide-react';
+import { TT_DESCRIPTION_MAX, TT_GROUP_LINK, type TtEntry, type TtEntryInput, type TtLink } from '@kuvert/shared';
 import { Badge, Button, Checkbox, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Textarea, useConfirm } from '@/components/ui';
 import { Combobox, type ComboItem } from '@/components/ui/Combobox';
 import { cn } from '@/lib/utils';
 import { TimeRangeEditor, type TimeRangeValue } from './TimeRangeEditor';
 import { DayTimeline } from './DayTimeline';
-import { CopyTextButton, DoneToggle, EntryChips, TagMenu, useEntryMeta } from './EntryTags';
+import { CopyTextButton, DoneToggle, EntryChips, TagMenu, useEntryMeta, useQuickTags } from './EntryTags';
 import { useExtensions } from '@/modules/context';
 import { formatClock, formatDuration, formatMoney, roundUpSeconds, useActiveEntries, useElapsed, useEntryActions, useLiveTotal, useMasterLookup, useRecent, useTags, useTtSettings } from './api';
 
@@ -278,7 +278,8 @@ function StartForm({ compact, onCancel }: { compact?: boolean; onCancel?: () => 
       <Field label="Was machst du?" hint={compact ? undefined : 'Enter startet den Timer, Umschalt+Enter macht eine neue Zeile.'} className="mt-3">
         <Textarea
           value={description}
-          onChange={(e) => setDescription(e.target.value)}
+          onChange={(e) => setDescription(e.target.value.slice(0, TT_DESCRIPTION_MAX))}
+          maxLength={TT_DESCRIPTION_MAX}
           onKeyDown={(e) => {
             // Enter startet, Umschalt+Enter macht eine neue Zeile
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -382,12 +383,14 @@ export function dayLabel(key: string): string {
   return format(d, 'EEEE, d. MMMM yyyy', { locale: de });
 }
 
-/** Einträge nach Tagen gruppiert, je Tag mit Summe */
+/** Einträge nach Tagen gruppiert, je Tag mit Summe; gleiche bzw. von Hand gruppierte Einträge zusammengefasst */
 export function EntryDays({ entries, compact, empty }: { entries: TtEntry[]; compact?: boolean; empty?: ReactNode }) {
   const [editing, setEditing] = useState<TtEntry | null>(null);
   const [filling, setFilling] = useState<{ begin: Date; duration: number } | null>(null);
+  /** Auswahl für eine neue Gruppe (Eintrags-IDs) */
+  const [selected, setSelected] = useState<string[] | null>(null);
   const { confirm, dialog } = useConfirm();
-  const { restart, remove } = useEntryActions();
+  const { restart, remove, meta } = useEntryActions();
   const days = useMemo(() => {
     const map = new Map<string, TtEntry[]>();
     for (const e of entries) {
@@ -399,22 +402,80 @@ export function EntryDays({ entries, compact, empty }: { entries: TtEntry[]; com
 
   if (!entries.length) return <>{empty ?? <EmptyState title="Keine Einträge">Für diesen Zeitraum ist noch nichts erfasst.</EmptyState>}</>;
 
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const toggleSelect = (ids: string[]) =>
+    setSelected((cur) => {
+      const set = new Set(cur ?? []);
+      const all = ids.every((id) => set.has(id));
+      for (const id of ids) if (all) set.delete(id);
+      else set.add(id);
+      return [...set];
+    });
+  /** Gruppen-Verknüpfung setzen (gid) bzw. entfernen (null) */
+  const setGroup = (list: TtEntry[], gid: string | null) => {
+    for (const e of list) {
+      const links = e.links.filter((l) => l.type !== TT_GROUP_LINK);
+      if (gid) links.push({ type: TT_GROUP_LINK, id: gid, label: 'Gruppe', url: null });
+      meta.mutate({ id: e.id, body: { links } });
+    }
+  };
+  const makeGroup = () => {
+    const list = (selected ?? []).map((id) => byId.get(id)).filter((e): e is TtEntry => !!e && !!e.end);
+    if (list.length >= 2) setGroup(list, crypto.randomUUID());
+    setSelected(null);
+  };
+  const selecting = selected !== null;
+
   return (
     <div className="space-y-4">
+      {selecting && (
+        <div className="sticky top-0 z-10 flex flex-wrap items-center gap-2 rounded-xl border border-primary/30 bg-primary-soft px-3 py-2 text-sm shadow-card">
+          <span className="min-w-0 flex-1">
+            {selected.length ? `${selected.length} ausgewählt` : 'Einträge zum Gruppieren anklicken'}
+            <span className="text-muted"> – die Beschreibungen werden mit „;“ verbunden</span>
+          </span>
+          <Button size="sm" variant="primary" icon={<Group className="h-4 w-4" />} disabled={selected.length < 2} onClick={makeGroup}>
+            Gruppieren
+          </Button>
+          <IconButton label="Abbrechen" size="icon-sm" onClick={() => setSelected(null)}>
+            <X className="h-4 w-4" />
+          </IconButton>
+        </div>
+      )}
       {days.map(([day, list]) => (
         <DaySection key={day} day={day} list={list} compact={compact} onSelect={setEditing} onFillGap={(begin, duration) => setFilling({ begin, duration })}>
-          {list.map((e) => (
-            <EntryRow
-              key={e.id}
-              e={e}
-              compact={compact}
-              onEdit={() => setEditing(e)}
-              onRestart={() => restart.mutate(e.id)}
-              onDelete={async () => {
-                if (await confirm('Diesen Zeiteintrag löschen?', { danger: true })) remove.mutate(e.id);
-              }}
-            />
-          ))}
+          {groupEntries(list).map((g) => {
+            const row = (e: TtEntry, inGroup?: TtEntry[]) => (
+              <EntryRow
+                key={e.id}
+                e={e}
+                compact={compact}
+                nested={!!inGroup}
+                selected={selecting ? selected.includes(e.id) : undefined}
+                onToggleSelect={() => toggleSelect([e.id])}
+                onEdit={() => setEditing(e)}
+                onRestart={() => restart.mutate(e.id)}
+                onDelete={async () => {
+                  if (await confirm('Diesen Zeiteintrag löschen?', { danger: true })) remove.mutate(e.id);
+                }}
+                onGroup={() => setSelected([e.id])}
+                onUngroup={inGroup && groupId(e) ? () => setGroup(inGroup.length > 2 ? [e] : inGroup, null) : undefined}
+              />
+            );
+            if (g.length === 1) return row(g[0]!);
+            const ids = g.map((e) => e.id);
+            return (
+              <EntryGroup
+                key={`g:${g[0]!.id}`}
+                list={g}
+                compact={compact}
+                selected={selecting ? ids.every((id) => selected.includes(id)) : undefined}
+                onToggleSelect={() => toggleSelect(ids)}
+                onUngroup={groupId(g[0]!) ? () => setGroup(g, null) : undefined}
+                renderRow={(e) => row(e, g)}
+              />
+            );
+          })}
         </DaySection>
       ))}
       {editing && <EntryEditor entry={editing} onClose={() => setEditing(null)} />}
@@ -454,13 +515,217 @@ function DaySection({
   );
 }
 
-function EntryRow({ e, compact, onEdit, onRestart, onDelete }: { e: TtEntry; compact?: boolean; onEdit: () => void; onRestart: () => void; onDelete: () => void }) {
+/** ID der von Hand gebildeten Gruppe eines Eintrags */
+const groupId = (e: TtEntry) => e.links.find((l) => l.type === TT_GROUP_LINK)?.id ?? null;
+
+/** Gleiche Arbeit (Projekt, Tätigkeit, Beschreibung, abrechenbar) – laufende Einträge bleiben einzeln, von Hand gebildete Gruppen gehen vor */
+function groupKey(e: TtEntry): string {
+  if (!e.end) return `id:${e.id}`;
+  const gid = groupId(e);
+  if (gid) return `grp:${gid}`;
+  return ['same', e.projectId, e.activityId ?? '', (e.description ?? '').trim(), e.billable ? 1 : 0].join('\u0000');
+}
+
+/** Einträge eines Tages zu Gruppen zusammenfassen; die Gruppe steht an der Stelle ihres ersten Eintrags */
+function groupEntries(list: TtEntry[]): TtEntry[][] {
+  const groups = new Map<string, TtEntry[]>();
+  for (const e of list) {
+    const k = groupKey(e);
+    const g = groups.get(k);
+    if (g) g.push(e);
+    else groups.set(k, [e]);
+  }
+  return [...groups.values()];
+}
+
+/** Beschreibungen chronologisch, ohne Doppelte, mit „; “ verbunden und auf die Höchstlänge gekürzt */
+export function joinDescriptions(list: TtEntry[]): string | null {
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const e of [...list].sort((a, b) => a.begin.localeCompare(b.begin))) {
+    const d = (e.description ?? '').trim().replace(/\s*\n\s*/g, ' ');
+    if (d && !seen.has(d.toLowerCase())) {
+      seen.add(d.toLowerCase());
+      parts.push(d);
+    }
+  }
+  const text = parts.join('; ');
+  if (!text) return null;
+  return text.length <= TT_DESCRIPTION_MAX ? text : `${text.slice(0, TT_DESCRIPTION_MAX - 1).trimEnd()}…`;
+}
+
+const lc = (s: string) => s.toLowerCase();
+
+/** Auswahlkästchen beim Gruppieren */
+function SelectBox({ on, onClick }: { on: boolean; onClick: () => void }) {
+  return (
+    <IconButton label={on ? 'Abwählen' : 'Auswählen'} size="icon-sm" onClick={onClick} className={cn(on ? 'text-primary' : 'text-subtle')}>
+      {on ? <SquareCheck className="h-[18px] w-[18px]" /> : <Square className="h-[18px] w-[18px]" />}
+    </IconButton>
+  );
+}
+
+/** Mehrere Einträge eines Tages: eine Zeile mit Summenzeit und gemeinsamer Beschreibung, aufklappbar zu den Einzelzeiten */
+function EntryGroup({
+  list,
+  compact,
+  selected,
+  onToggleSelect,
+  onUngroup,
+  renderRow,
+}: {
+  list: TtEntry[];
+  compact?: boolean;
+  /** undefined = keine Auswahl aktiv */
+  selected?: boolean;
+  onToggleSelect: () => void;
+  /** nur bei von Hand gebildeten Gruppen */
+  onUngroup?: () => void;
+  renderRow: (e: TtEntry) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const { meta } = useEntryActions();
+  const quick = useQuickTags();
+  const doneTag = quick[0] ?? null;
+  const extensions = useExtensions('timeEntryActions');
+  const first = list[0]!;
+  const total = list.reduce((s, e) => s + e.duration, 0);
+  const description = joinDescriptions(list);
+  const mixed = list.some((e) => e.projectId !== first.projectId || e.activityId !== first.activityId);
+  const has = (e: TtEntry, t: string) => e.tags.some((x) => lc(x) === lc(t));
+  const doneCount = doneTag ? list.filter((e) => has(e, doneTag)).length : 0;
+  const allDone = !!doneTag && doneCount === list.length;
+  // Zeiten chronologisch (die Liste ist neueste zuerst)
+  const times = [...list].sort((a, b) => a.begin.localeCompare(b.begin)).map((e) => `${format(new Date(e.begin), 'HH:mm')} – ${format(new Date(e.end!), 'HH:mm')}`);
+  // Verknüpfungen aller Einträge, damit Erweiterungen (z. B. Ticket) den Stand der Gruppe sehen
+  const links = list.flatMap((e) => e.links).filter((l, i, all) => all.findIndex((x) => x.type === l.type && x.id === l.id) === i);
+  const shownLinks = links.filter((l) => l.type !== TT_GROUP_LINK);
+  const merged: TtEntry = { ...first, description, duration: total, links };
+
+  const toggleDone = () => {
+    if (!doneTag) return;
+    for (const e of list) {
+      if (allDone) meta.mutate({ id: e.id, body: { tags: e.tags.filter((x) => lc(x) !== lc(doneTag)) } });
+      else if (!has(e, doneTag)) meta.mutate({ id: e.id, body: { tags: [...e.tags, doneTag] } });
+    }
+  };
+  const addLink = async (link: TtLink, opts?: { markDone?: boolean }) => {
+    await Promise.all(
+      list.map((e) => {
+        const tags = opts?.markDone && doneTag && !has(e, doneTag) ? [...e.tags, doneTag] : undefined;
+        return meta.mutateAsync({ id: e.id, body: { links: [...e.links.filter((l) => !(l.type === link.type && l.id === link.id)), link], ...(tags ? { tags } : {}) } });
+      }),
+    );
+  };
+
+  return (
+    <div>
+      <div className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60')}>
+        {selected !== undefined && <SelectBox on={selected} onClick={onToggleSelect} />}
+        <div className="min-w-0 flex-1 max-sm:basis-full">
+          <button type="button" className="block w-full min-w-0 text-left" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <EntryTitle e={first} className="min-w-0" />
+              {mixed && <span className="shrink-0 text-xs text-muted">u. a.</span>}
+              <span className="shrink-0 rounded-md bg-surface-2 px-1.5 text-[11px] font-medium text-muted" title={onUngroup ? 'Von Hand gruppiert' : 'Gleiche Einträge'}>
+                {onUngroup && <Group className="mr-0.5 inline h-3 w-3 align-[-2px]" />}
+                {list.length}×
+              </span>
+              <ChevronRight className={cn('h-3.5 w-3.5 shrink-0 text-muted transition-transform', open && 'rotate-90')} />
+            </div>
+            {description && <span className={cn('mt-0.5 block min-w-0 pl-[18px] text-xs text-muted', compact ? 'truncate' : 'line-clamp-3')}>{description}</span>}
+          </button>
+          {(allDone || shownLinks.length > 0 || (doneTag && doneCount > 0)) && (
+            <div className="mt-1 flex flex-wrap items-center gap-1 pl-[18px]">
+              {allDone ? (
+                <Badge tone="success" className="h-5 gap-1 text-[11px]">
+                  <CheckCircle2 className="h-3 w-3" />
+                  {doneTag}
+                </Badge>
+              ) : (
+                doneTag &&
+                doneCount > 0 && (
+                  <span className="text-[11px] text-muted">
+                    {doneCount} von {list.length} „{doneTag}“
+                  </span>
+                )
+              )}
+              {shownLinks.map((l) => (
+                <Badge key={`${l.type}:${l.id}`} tone="primary" className="h-5 max-w-[16rem] truncate text-[11px]">
+                  {l.label}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </div>
+        {!compact && <span className="shrink-0 text-right text-xs tabular-nums text-muted max-sm:pl-[18px]">{times.join(', ')}</span>}
+        {!compact && !first.billable && (
+          <Badge tone="neutral" className="hidden md:inline-flex">
+            nicht abrechenbar
+          </Badge>
+        )}
+        <span className="w-12 shrink-0 text-right font-mono text-sm font-semibold tabular-nums max-sm:ml-auto" title="Summe">
+          {formatDuration(total)}
+        </span>
+        <div className="flex shrink-0 items-center">
+          <CopyTextButton text={description} compact={compact} />
+          {doneTag && (
+            <IconButton
+              label={allDone ? `„${doneTag}“ bei allen entfernen` : `Alle als „${doneTag}“ markieren`}
+              size="icon-sm"
+              onClick={toggleDone}
+              className={cn(allDone ? 'text-success hover:text-success' : cn('text-subtle', !compact && 'opacity-60 group-hover:opacity-100'))}
+            >
+              {allDone ? <CheckCircle2 className="h-[18px] w-[18px] fill-success/15" /> : <Circle className="h-[18px] w-[18px]" />}
+            </IconButton>
+          )}
+          {extensions.map((Ext, i) => (
+            <Ext key={i} entry={merged} addLink={addLink} doneTag={doneTag} compact={compact} />
+          ))}
+          {onUngroup && (
+            <IconButton label="Gruppe auflösen" size="icon-sm" onClick={onUngroup} className={cn(!compact && 'opacity-60 group-hover:opacity-100')}>
+              <Ungroup className="h-4 w-4" />
+            </IconButton>
+          )}
+        </div>
+      </div>
+      {open && <div className={cn(!compact && 'divide-y divide-border border-t border-border bg-surface-2/30')}>{list.map(renderRow)}</div>}
+    </div>
+  );
+}
+
+function EntryRow({
+  e,
+  compact,
+  nested,
+  selected,
+  onToggleSelect,
+  onEdit,
+  onRestart,
+  onDelete,
+  onGroup,
+  onUngroup,
+}: {
+  e: TtEntry;
+  compact?: boolean;
+  nested?: boolean;
+  /** undefined = keine Auswahl aktiv */
+  selected?: boolean;
+  onToggleSelect: () => void;
+  onEdit: () => void;
+  onRestart: () => void;
+  onDelete: () => void;
+  onGroup: () => void;
+  /** Aus der (von Hand gebildeten) Gruppe nehmen */
+  onUngroup?: () => void;
+}) {
   const elapsed = useElapsed(e);
   const running = !e.end;
   const extensions = useExtensions('timeEntryActions');
   const { addLink, doneTag } = useEntryMeta(e);
   return (
-    <div className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60')}>
+    <div className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60', nested && (compact ? 'pl-4' : 'pl-8'))}>
+      {selected !== undefined && !running && <SelectBox on={selected} onClick={onToggleSelect} />}
       {/* Auf dem Handy bekommt der Text die volle Breite, Zeiten und Knöpfe rutschen in eine zweite Zeile */}
       <div className="min-w-0 flex-1 max-sm:basis-full">
         <button type="button" className="block w-full min-w-0 text-left" onClick={onEdit}>
@@ -504,6 +769,8 @@ function EntryRow({ e, compact, onEdit, onRestart, onDelete }: { e: TtEntry; com
           items={[
             { label: 'Bearbeiten', icon: <Pencil />, onClick: onEdit },
             ...(!running ? [{ label: 'Erneut starten', icon: <Play />, onClick: onRestart }] : []),
+            ...(!running && !nested ? [{ label: 'Gruppieren mit …', icon: <Group />, onClick: onGroup }] : []),
+            ...(onUngroup ? [{ label: 'Aus Gruppe nehmen', icon: <Ungroup />, onClick: onUngroup }] : []),
             { divider: true, label: '' },
             { label: 'Löschen', icon: <Trash2 />, danger: true, onClick: onDelete },
           ]}
@@ -623,8 +890,8 @@ export function EntryEditor({
           </Field>
         </div>
         <TimeRangeEditor value={range} onChange={setRange} entryId={entry?.id} />
-        <Field label="Beschreibung">
-          <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="Was wurde gemacht?" />
+        <Field label="Beschreibung" hint={`${description.length}/${TT_DESCRIPTION_MAX} Zeichen`}>
+          <Textarea value={description} onChange={(e) => setDescription(e.target.value.slice(0, TT_DESCRIPTION_MAX))} rows={3} placeholder="Was wurde gemacht?" maxLength={TT_DESCRIPTION_MAX} />
         </Field>
         <Field label="Schlagworte">
           <TagsInput value={tags} onChange={setTags} />

@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 import type { FastifyRequest } from 'fastify';
-import type { TtAdminSettings, TtEntryList, TtKimaiTestResult, TtReport, TtReportRow, TtSettings } from '@kuvert/shared';
+import { TT_GROUP_LINK, type TtAdminSettings, type TtEntryList, type TtKimaiTestResult, type TtReport, type TtReportRow, type TtSettings } from '@kuvert/shared';
 import { audit } from '../../core/audit.js';
 import { AppError, BadRequestError } from '../../core/errors.js';
 import { defineModule } from '../../core/module.js';
@@ -545,7 +545,7 @@ export default defineModule({
           e.activityName ?? '',
           e.description ?? '',
           e.tags.join(', '),
-          e.links.map((l) => l.label).join(', '),
+          e.links.filter((l) => l.type !== TT_GROUP_LINK).map((l) => l.label).join(', '),
           e.billable ? 'ja' : 'nein',
           num(e.hourlyRate),
           num(e.rate),
