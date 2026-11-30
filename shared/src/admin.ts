@@ -91,6 +91,7 @@ export type WebhookEvent = Exclude<
   | 'meet.state'
   | 'threecx.call'
   | 'timetrack.changed'
+  | 'notes.changed'
 >;
 
 export const WEBHOOK_EVENTS: WebhookEvent[] = ['mail.new', 'mail.changed', 'mail.triage', 'calendar.reminder', 'calendar.changed', 'account.status', 'send.status', 'chat.message'];

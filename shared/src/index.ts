@@ -15,3 +15,4 @@ export * from './meet';
 export * from './paperless';
 export * from './bookstack';
 export * from './transfer';
+export * from './notes';

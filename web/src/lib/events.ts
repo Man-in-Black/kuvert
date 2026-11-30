@@ -35,6 +35,7 @@ const TYPE_SET: Record<ServerEvent['type'], true> = {
   'chat.call': true,
   'threecx.call': true,
   'timetrack.changed': true,
+  'notes.changed': true,
   'meet.invite': true,
   'meet.state': true,
 };

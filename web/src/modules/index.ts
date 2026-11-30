@@ -6,6 +6,7 @@ import mail from '@/features/mail/module';
 import calendar from '@/features/calendar/module';
 import contacts from '@/features/contacts/module';
 import tasks from '@/features/tasks/module';
+import notes from '@/features/notes/module';
 import files from '@/features/files/module';
 import settings from '@/features/settings/module';
 import ai from '@/features/ai/module';
@@ -32,6 +33,7 @@ export const allModules: WebModule[] = [
   contacts,
   phoneModule,
   tasks,
+  notes,
   timetrack,
   files,
   archive,
