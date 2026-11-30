@@ -4,11 +4,11 @@
  * - eingeklappt: schmale Leiste mit den Symbolen untereinander
  * - aufgeklappt: das gewählte Panel, unten kleine Reiter zum Wechseln, Anpinnen und Einklappen
  * Angepinnt sitzt das Panel neben <main> und der Inhalt rückt zur Seite; sonst schwebt es
- * über dem Inhalt (Esc schließt). Alle Panels teilen sich eine Breite. Mobil gibt es keine
+ * über dem Inhalt (Esc oder Klick daneben schließt). Alle Panels teilen sich eine Breite. Mobil gibt es keine
  * Leiste – Panels öffnen bildschirmfüllend über die Aktionen im „Mehr“-Menü bzw. die
  * Befehlspalette.
  */
-import { Suspense, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { Suspense, useEffect, useRef, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronsRight, Pin, PinOff, X } from 'lucide-react';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { Spinner } from '@/components/ui';
@@ -54,7 +54,7 @@ export function RightSidebar() {
 
 function Rail({ panels, active }: { panels: SidePanelDef[]; active: string | null }) {
   return (
-    <aside className="hidden w-12 shrink-0 flex-col items-center gap-1 border-l border-border bg-sidebar py-3 md:flex" aria-label="Seitenleiste">
+    <aside data-sidebar-rail className="hidden w-12 shrink-0 flex-col items-center gap-1 border-l border-border bg-sidebar py-3 md:flex" aria-label="Seitenleiste">
       {panels.map((p) => (
         <button
           key={p.id}
@@ -88,6 +88,7 @@ function PanelFrame({ panel, panels, pinned, mobile }: { panel: SidePanelDef; pa
     if (!e.currentTarget.contains(e.target as Node)) return;
     if (e.key === 'Escape' && !pinned && !e.defaultPrevented) closeSidePanel();
   };
+  const { ref, onPointerDown } = useCloseOnOutsideClick(!pinned && !mobile);
 
   return (
     <aside
@@ -99,12 +100,14 @@ function PanelFrame({ panel, panels, pinned, mobile }: { panel: SidePanelDef; pa
           ? 'relative h-full shrink-0 border-l border-border'
           : cn(
               'fixed z-40 animate-slide-in-right border-border shadow-pop',
-              mobile ? 'inset-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]' : 'inset-y-0 right-0 border-l',
+              mobile ? 'inset-0 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]' : 'right-0 top-0 bottom-[var(--dock-h,0px)] border-l',
             ),
       )}
       role="complementary"
       aria-label={panel.label}
       onKeyDown={onKeyDown}
+      ref={ref}
+      onPointerDownCapture={onPointerDown}
     >
       {!mobile && <ResizeHandle width={width} />}
       <div className="flex min-h-0 flex-1 flex-col">
@@ -123,6 +126,43 @@ function PanelFrame({ panel, panels, pinned, mobile }: { panel: SidePanelDef; pa
       <TabBar panels={panels} active={panel.id} pinned={pinned} mobile={mobile} />
     </aside>
   );
+}
+
+/**
+ * Schwebend schließt ein Klick neben die Leiste sie wieder. „Innen“ zählt über den React-Baum,
+ * damit Popover, Menüs und Dialoge aus dem Panel (per Portal an <body>) sie nicht schließen:
+ * React meldet den Klick zuerst am Panel (Capture, also auch bei stopPropagation), erst danach
+ * kommt er am document an. Die schmale Symbolleiste ist ausgenommen (sie wechselt bzw. klappt
+ * selbst ein). Klicks in iframes (Mail-Ansicht) erkennt man nur am Fokuswechsel.
+ */
+function useCloseOnOutsideClick(enabled: boolean) {
+  const ref = useRef<HTMLElement>(null);
+  const inside = useRef<Event | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    const onDown = (e: PointerEvent) => {
+      const wasInside = inside.current === e;
+      inside.current = null;
+      if (wasInside || e.button !== 0) return;
+      const t = e.target as Element | null;
+      if (t?.closest?.('[data-sidebar-rail]')) return;
+      closeSidePanel();
+    };
+    const onBlur = () => {
+      // Fokus wandert erst nach dem blur ins iframe
+      setTimeout(() => {
+        const a = document.activeElement;
+        if (a instanceof HTMLIFrameElement && !ref.current?.contains(a)) closeSidePanel();
+      });
+    };
+    document.addEventListener('pointerdown', onDown);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [enabled]);
+  return { ref, onPointerDown: (e: ReactPointerEvent) => void (inside.current = e.nativeEvent) };
 }
 
 function TabBar({ panels, active, pinned, mobile }: { panels: SidePanelDef[]; active: string; pinned: boolean; mobile: boolean }) {

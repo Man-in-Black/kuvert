@@ -111,7 +111,8 @@ export function ComposerHost() {
           ))}
         </Suspense>
       )}
-      {minimized.length > 0 && (
+      {/* Desktop: abgelegte Entwürfe stehen in der Tab-Leiste unten (MailDock) */}
+      {minimized.length > 0 && mobile && (
         <div
           className="fixed bottom-0 z-30 flex max-w-[calc(100vw-5rem)] flex-row-reverse gap-2 overflow-x-auto max-md:bottom-[calc(60px+env(safe-area-inset-bottom))] max-md:max-w-[calc(100vw-1rem)]"
           // Mobil liegt ein offener Composer ohnehin bildschirmfüllend darüber

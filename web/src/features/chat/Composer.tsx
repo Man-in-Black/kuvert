@@ -300,7 +300,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
   const hint = settings.enterToSend ? 'Enter senden · Umschalt+Enter neue Zeile' : `${isMac ? '⌘' : 'Strg'}+Enter senden`;
 
   return (
-    <div className="shrink-0 border-t border-border bg-surface px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-5">
+    <div className="@container shrink-0 border-t border-border bg-surface px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-5">
       {(p.replyTo || p.editing) && (
         <div className="mb-2 flex items-center gap-2 rounded-lg border-l-[3px] border-primary bg-surface-2 px-3 py-1.5 text-xs">
           {p.editing ? <Pencil className="h-3.5 w-3.5 shrink-0 text-primary" /> : <Reply className="h-3.5 w-3.5 shrink-0 text-primary" />}
@@ -360,7 +360,8 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
 
       <div className="overflow-hidden rounded-2xl border border-input-border bg-input transition-[border-color,box-shadow] focus-within:border-primary focus-within:shadow-glow">
         {showFormat && !preview && <FormatBar editor={editor} />}
-        <div className="flex items-end gap-1 py-1 pl-1 pr-1">
+        {/* Schmal (z. B. Seitenleiste): Editor oben über volle Breite, Werkzeuge + Senden darunter */}
+        <div className="flex flex-wrap items-end gap-1 p-1 @md:flex-nowrap">
           {!p.editing && (hasCloud || linkSources.length > 0) ? (
             <Popover
               open={attachOpen}
@@ -442,12 +443,12 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
                   showEditor();
                 }
               }}
-              className="max-h-[320px] min-h-[36px] min-w-0 flex-1 cursor-text overflow-y-auto whitespace-pre-wrap break-words px-1.5 py-[7px] text-[14px] leading-[1.45] outline-none"
+              className="order-first max-h-[320px] min-h-[36px] min-w-0 flex-1 basis-full cursor-text @md:order-none @md:basis-auto overflow-y-auto whitespace-pre-wrap break-words px-1.5 py-[7px] text-[14px] leading-[1.45] outline-none"
             >
               {text.trim() ? renderBody(text) : <span className="text-subtle">Noch nichts geschrieben</span>}
             </div>
           )}
-          <div className={cn('flex min-w-0 flex-1', preview && 'hidden')}>
+          <div className={cn('order-first flex min-w-0 flex-1 basis-full @md:order-none @md:basis-auto', preview && 'hidden')}>
             <ChatEditor
               ref={editorRef}
               initialMarkdown={text}
@@ -475,7 +476,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
           <Button
             variant="primary"
             size="icon"
-            className="mb-0.5 h-8 w-8 rounded-xl"
+            className="mb-0.5 ml-auto h-8 w-8 rounded-xl @md:ml-0"
             disabled={!canSend}
             loading={saving}
             onClick={() => void submit()}
@@ -485,7 +486,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(p, r
           />
         </div>
       </div>
-      <div className="mt-1 hidden justify-between gap-3 px-1 text-[11px] text-subtle sm:flex">
+      <div className="mt-1 hidden justify-between gap-3 px-1 text-[11px] text-subtle @2xl:flex">
         <span>{preview ? 'Vorschau · Klicken, Enter oder Esc zum Bearbeiten' : hint}</span>
         <span>
           Markdown wird direkt umgesetzt: <span className="font-mono">**fett**</span> <span className="font-mono">_kursiv_</span> <span className="font-mono">`Code`</span>{' '}

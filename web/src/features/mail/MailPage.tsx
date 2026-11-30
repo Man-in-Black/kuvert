@@ -54,6 +54,7 @@ import { decodeMessageRef, encodeMessageRef } from './links';
 import { openComposer } from './compose/store';
 import { openMessageWindow } from './message-window';
 import { rememberMailView } from './last-view';
+import { rememberRecentMessage } from './recent';
 
 /** Filter „Wichtig“: höchstens so viele Seiten (à 50) nachladen */
 const IMPORTANT_MAX_PAGES = 6;
@@ -229,6 +230,15 @@ export function MailPage() {
   useEffect(() => {
     lastConvKeys.current = currentConv ? currentConv.messages.map((m) => refKey(toRef(m))) : [];
   });
+
+  // Für die Tab-Leiste unten merken – erst nach kurzem Verweilen, damit Durchblättern sie nicht flutet
+  const currentSubject = currentConv?.messages.find((m) => refKey(toRef(m)) === currentKey)?.subject ?? currentConv?.messages[0]?.subject;
+  useEffect(() => {
+    if (!current || currentSubject === undefined) return;
+    const t = setTimeout(() => rememberRecentMessage(current, currentSubject), 1500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentKey, currentSubject]);
 
   const indexOfCurrent = currentConv ? rows.indexOf(currentConv) : -1;
   const goRelative = useCallback(

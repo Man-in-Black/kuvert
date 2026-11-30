@@ -4,6 +4,7 @@ import type { WebModule } from '@/modules/types';
 import { Spinner } from '@/components/ui';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ComposerHost } from './compose/ComposerHost';
+import { MailDock } from './MailDock';
 import { useUnifiedUnread } from './hooks';
 import { mailSearch } from './search';
 import { lastMailView } from './last-view';
@@ -59,7 +60,7 @@ const mod: WebModule = {
       ),
     },
   ],
-  services: [ComposerHost],
+  services: [ComposerHost, MailDock],
 };
 
 export default mod;

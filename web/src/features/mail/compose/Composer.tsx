@@ -38,7 +38,7 @@ import { api, errorMessage, uploadFile } from '@/lib/api';
 import { useFeature, useSettings, useSignatures } from '@/lib/queries';
 import { cn, escapeHtml, formatSize, isValidEmail, textToHtml } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
-import { AddressInput } from '@/components/AddressInput';
+import { RecipientRow } from './RecipientRow';
 import { RichEditor } from '@/components/editor/RichEditor';
 import { releaseBlockedImages } from '@/components/editor/extensions';
 import { TrustedImages, hasBlockedImages, remoteImageUrls, restoreBlockedImages } from '@/components/editor/remote-content';
@@ -797,6 +797,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
   return (
     <div
       ref={rootRef}
+      data-composer-root
       className={cn(
         'flex flex-col overflow-hidden bg-surface',
         inWindow
@@ -810,7 +811,7 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
                   ? 'inset-4 rounded-xl md:inset-8'
                   : rect
                     ? 'rounded-xl'
-                    : 'bottom-0 right-4 h-[min(680px,92vh)] w-[min(720px,calc(100vw-2rem))] rounded-t-xl',
+                    : 'bottom-[var(--dock-h,0px)] right-4 h-[min(820px,calc(94vh-var(--dock-h,0px)))] w-[min(720px,calc(100vw-2rem))] rounded-t-xl',
               ),
         frame.interacting && '[&_iframe]:pointer-events-none',
         entry.minimized && 'hidden',
@@ -895,55 +896,48 @@ export function Composer({ entry, variant = 'floating' }: { entry: ComposerEntry
             ))}
           </Select>
         </div>
-        <div className="flex items-start gap-2 border-b border-border/60">
-          <span className="w-12 shrink-0 pt-2.5 text-xs text-muted">An</span>
-          <AddressInput
-            value={to}
+        <RecipientRow
+          label="An"
+          value={to}
+          onChange={(v) => {
+            setTo(v);
+            touch();
+          }}
+          autoFocus={init.mode === 'new' && !to.length}
+          trailing={
+            <>
+              {!showCc && (
+                <button type="button" className="hover:text-fg" onClick={() => setShowCc(true)}>
+                  Cc
+                </button>
+              )}
+              {!showBcc && (
+                <button type="button" className="hover:text-fg" onClick={() => setShowBcc(true)}>
+                  Bcc
+                </button>
+              )}
+            </>
+          }
+        />
+        {showCc && (
+          <RecipientRow
+            label="Cc"
+            value={cc}
             onChange={(v) => {
-              setTo(v);
+              setCc(v);
               touch();
             }}
-            autoFocus={init.mode === 'new' && !to.length}
-            className="min-w-0 flex-1"
           />
-          <div className="flex shrink-0 gap-1 pt-2 text-xs text-muted pointer-coarse:gap-0 pointer-coarse:pt-0.5 pointer-coarse:text-sm [&>button]:pointer-coarse:px-2.5 [&>button]:pointer-coarse:py-2">
-            {!showCc && (
-              <button type="button" className="hover:text-fg" onClick={() => setShowCc(true)}>
-                Cc
-              </button>
-            )}
-            {!showBcc && (
-              <button type="button" className="hover:text-fg" onClick={() => setShowBcc(true)}>
-                Bcc
-              </button>
-            )}
-          </div>
-        </div>
-        {showCc && (
-          <div className="flex items-start gap-2 border-b border-border/60">
-            <span className="w-12 shrink-0 pt-2.5 text-xs text-muted">Cc</span>
-            <AddressInput
-              value={cc}
-              onChange={(v) => {
-                setCc(v);
-                touch();
-              }}
-              className="min-w-0 flex-1"
-            />
-          </div>
         )}
         {showBcc && (
-          <div className="flex items-start gap-2 border-b border-border/60">
-            <span className="w-12 shrink-0 pt-2.5 text-xs text-muted">Bcc</span>
-            <AddressInput
-              value={bcc}
-              onChange={(v) => {
-                setBcc(v);
-                touch();
-              }}
-              className="min-w-0 flex-1"
-            />
-          </div>
+          <RecipientRow
+            label="Bcc"
+            value={bcc}
+            onChange={(v) => {
+              setBcc(v);
+              touch();
+            }}
+          />
         )}
         <div className="flex items-center gap-2">
           <span className="w-12 shrink-0 text-xs text-muted">Betreff</span>

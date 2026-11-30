@@ -9,6 +9,7 @@ import { Avatar, Dropdown, EmptyState, Kbd } from '@/components/ui';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { BrandMark } from '@/pages/AuthLayout';
 import { CommandPalette, openCommandPalette } from './CommandPalette';
+import { BottomDock } from './BottomDock';
 import { RightSidebar } from './RightSidebar';
 import { useNavItems, useShellActions, useUserMenuItems } from './shell-helpers';
 
@@ -54,30 +55,38 @@ export function AppShell() {
     <div className="flex h-full flex-col md:flex-row">
       <Sidebar main={main} system={system} collapsed={collapsed} onToggle={toggle} />
 
-      <main className="min-h-0 min-w-0 flex-1 pb-[calc(60px+env(safe-area-inset-bottom))] md:pb-0">
-        <Routes>
-          {routes.map((r) => (
-            // Eigene Fehlergrenze je Modulroute: ein Renderfehler (z. B. in Kalender oder Dateien) legt nur diesen
-            // Bereich lahm, Navigation und andere Module bleiben bedienbar
-            <Route
-              key={r.path}
-              path={r.path}
-              element={
-                <ErrorBoundary key={r.path} label={r.label ?? 'Bereich'}>
-                  {r.element}
-                </ErrorBoundary>
-              }
-            />
-          ))}
-          <Route path="/" element={<Navigate to={main[0] ? `/${main[0].path}` : '/settings'} replace />} />
-          <Route path="*" element={<EmptyState title="Seite nicht gefunden">Die aufgerufene Seite existiert nicht (mehr).</EmptyState>} />
-        </Routes>
-      </main>
+      {/* Inhalt + Seitenleiste rechts, darunter die Tab-Leiste (Entwürfe, zuletzt geöffnet) */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1">
+          <main className="min-h-0 min-w-0 flex-1 pb-[calc(60px+env(safe-area-inset-bottom))] md:pb-0">
+            <Routes>
+              {routes.map((r) => (
+                // Eigene Fehlergrenze je Modulroute: ein Renderfehler (z. B. in Kalender oder Dateien) legt nur diesen
+                // Bereich lahm, Navigation und andere Module bleiben bedienbar
+                <Route
+                  key={r.path}
+                  path={r.path}
+                  element={
+                    <ErrorBoundary key={r.path} label={r.label ?? 'Bereich'}>
+                      {r.element}
+                    </ErrorBoundary>
+                  }
+                />
+              ))}
+              <Route path="/" element={<Navigate to={main[0] ? `/${main[0].path}` : '/settings'} replace />} />
+              <Route path="*" element={<EmptyState title="Seite nicht gefunden">Die aufgerufene Seite existiert nicht (mehr).</EmptyState>} />
+            </Routes>
+          </main>
 
-      {/* Seitenleiste rechts (Kalender, Kontakte, Chat, KI-Chat, Telefon …) */}
-      <ServiceBoundary label="Seitenleiste">
-        <RightSidebar />
-      </ServiceBoundary>
+          {/* Seitenleiste rechts (Kalender, Kontakte, Chat, KI-Chat, Telefon …) */}
+          <ServiceBoundary label="Seitenleiste">
+            <RightSidebar />
+          </ServiceBoundary>
+        </div>
+        <ServiceBoundary label="Tab-Leiste">
+          <BottomDock />
+        </ServiceBoundary>
+      </div>
 
       <ServiceBoundary label="Navigation">
         <MobileNav main={main} system={system} />
