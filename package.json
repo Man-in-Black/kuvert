@@ -1,7 +1,8 @@
 {
   "name": "kuvert",
   "private": true,
-  "version": "1.11.1",
+  "license": "AGPL-3.0-or-later",
+  "version": "1.11.2",
   "description": "Kuvert – modularer, selbst gehosteter Webmail-, Kalender-, Kontakte- und Aufgaben-Client",
   "workspaces": ["shared", "server", "web"],
   "scripts": {

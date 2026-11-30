@@ -618,3 +618,8 @@ Dank Modul-System gut nachrüstbar:
 - **OIDC/SSO-Login** für Kuvert selbst, **Passkeys/WebAuthn** als zweiter Faktor
 - **Volltextsuche-Index** (lokaler Cache), Offline-Modus
 - **Freigaben** von Kalendern/Postfächern zwischen Kuvert-Benutzern
+
+## Lizenz
+
+Kuvert ist freie Software unter der **GNU Affero General Public License v3.0 oder neuer** (AGPL-3.0-or-later) – siehe [LICENSE](LICENSE).
+Wer Kuvert verändert und anderen über das Netzwerk bereitstellt (z. B. als gehosteten Dienst), muss ihnen den Quelltext der geänderten Fassung zugänglich machen.
