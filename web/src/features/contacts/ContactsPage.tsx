@@ -11,6 +11,7 @@ import {
   Building2,
   Cake,
   ChevronLeft,
+  Copy,
   Download,
   ExternalLink,
   Globe,
@@ -26,11 +27,12 @@ import {
   Users,
 } from 'lucide-react';
 import type { AddressBook, Contact } from '@kuvert/shared';
-import { Avatar, Badge, Button, ColorDot, EmptyState, IconButton, Input, Select, SidebarSheet, Spinner, useConfirm } from '@/components/ui';
+import { Avatar, Badge, Button, ColorDot, EmptyState, IconButton, Input, Select, SidebarSheet, Spinner, copyText, useConfirm, useContextMenu, type MenuItem } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
 import { useAccountMap, useSettings } from '@/lib/queries';
 import { cn, safeImageSrc, openExternal } from '@/lib/utils';
-import { PhoneLink } from '@/features/threecx/PhoneLink';
+import { PhoneLink, telHref } from '@/features/threecx/PhoneLink';
+import { useClickToCall } from '@/features/threecx/api';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { openCompose } from '@/features/mail/compose-api';
 import { ADDRESS_TYPES, EMAIL_TYPES, PHONE_TYPES, bookKey, contactKey, deleteContact, typeLabel, useAddressBooks, useContactList, type BookSelection } from './api';
@@ -143,6 +145,43 @@ export default function ContactsPage() {
     setEditor({});
   };
   const showDetail = isMobile && !!current;
+
+  // Rechtsklick auf einen Kontakt der Liste
+  const qc = useQueryClient();
+  const ctx = useContextMenu();
+  const { confirm, dialog } = useConfirm();
+  const { ready: canCall, call } = useClickToCall();
+  const contactMenu = (c: Contact): MenuItem[] => {
+    const key = contactKey(c);
+    const email = c.emails[0]?.address;
+    const phone = c.phones[0]?.number;
+    const readOnly = !!books.find((b) => b.accountId === c.accountId && b.id === c.addressBookId)?.readOnly;
+    const remove = async () => {
+      if (!(await confirm(`Kontakt „${c.displayName}“ wirklich löschen?`, { danger: true }))) return;
+      try {
+        await deleteContact(c.accountId, c.addressBookId, c.id);
+        toast.success('Kontakt gelöscht');
+        if (selected === key) setSelected(null);
+        await qc.invalidateQueries({ queryKey: ['contacts'] });
+      } catch (err) {
+        toast.error(errorMessage(err));
+      }
+    };
+    return [
+      { label: 'Öffnen', icon: <Users />, onClick: () => setSelected(key) },
+      { divider: true, label: '' },
+      ...(email ? [{ label: 'E-Mail schreiben', icon: <Mail />, onClick: () => openCompose({ to: [{ name: c.displayName, address: email }] }) }] : []),
+      ...(phone ? [{ label: `${phone} anrufen`, icon: <Phone />, onClick: () => (canCall ? call(phone) : (window.location.href = telHref(phone))) }] : []),
+      { divider: true, label: '' },
+      ...(email ? [{ label: 'E-Mail-Adresse kopieren', icon: <Copy />, onClick: () => void copyText(email, 'Adresse kopiert') }] : []),
+      ...(phone ? [{ label: 'Telefonnummer kopieren', icon: <Copy />, onClick: () => void copyText(phone, 'Nummer kopiert') }] : []),
+      ...(c.company && companyFilter ? [{ label: `Nur „${c.company.trim()}“ zeigen`, icon: <Building2 />, onClick: () => setCompany(c.company!.trim()) }] : []),
+      { divider: true, label: '' },
+      { label: 'Bearbeiten', icon: <Pencil />, disabled: readOnly, onClick: () => setEditor({ contact: c }) },
+      { label: 'Als vCard exportieren', icon: <Download />, onClick: () => downloadVCard(c) },
+      ...(readOnly ? [] : [{ divider: true, label: '' }, { label: 'Löschen', icon: <Trash2 />, danger: true, onClick: () => void remove() }]),
+    ];
+  };
 
   const sidebarContent = (
     <>
@@ -283,6 +322,7 @@ export default function ContactsPage() {
                       key={key}
                       type="button"
                       onClick={() => setSelected(key)}
+                      onContextMenu={(e) => ctx.open(e, () => contactMenu(c))}
                       className={cn(
                         'flex w-full items-center gap-3 border-b border-border/60 px-4 py-2 text-left hover:bg-hover',
                         selected === key && 'bg-primary-soft hover:bg-primary-soft',
@@ -359,6 +399,8 @@ export default function ContactsPage() {
           onSaved={(c) => c.id && setSelected(contactKey(c))}
         />
       )}
+      {ctx.menu}
+      {dialog}
     </div>
   );
 }

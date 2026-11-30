@@ -19,6 +19,7 @@ import { cn, colorFromString, initials } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
 
 export * from './extra';
+export * from './context-menu';
 
 /* ───────────────────────────── Button ───────────────────────────── */
 

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { AlertTriangle, CalendarClock, CheckSquare, Circle, CircleCheck, ListTodo, Mail, Menu, MoreHorizontal, Pencil, Plus, Star, Trash2, X } from 'lucide-react';
+import { addDays, format, nextMonday } from 'date-fns';
+import { AlertTriangle, CalendarClock, CalendarX, CheckSquare, Circle, CircleCheck, Copy, ListTodo, Mail, Menu, MoreHorizontal, Pencil, Plus, Star, Trash2, X } from 'lucide-react';
 import type { AccountInfo, Task, TaskInput, TaskList } from '@kuvert/shared';
-import { Button, Checkbox, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Select, SidebarSheet, Spinner, Switch, Textarea, useConfirm } from '@/components/ui';
+import { Button, Checkbox, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Select, SidebarSheet, Spinner, Switch, Textarea, copyText, useConfirm, useContextMenu, type MenuItem } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
 import { useAccountMap } from '@/lib/queries';
 import { cn } from '@/lib/utils';
@@ -62,6 +63,8 @@ export default function TasksPage() {
   const [adding, setAdding] = useState(false);
   const [listDialog, setListDialog] = useState<{ list?: TaskList } | null>(null);
   const { confirm, dialog: confirmDialog } = useConfirm();
+  const ctx = useContextMenu();
+  const navigate = useNavigate();
 
   // Mobil: Listen als Schublade
   const isMobile = useIsMobile();
@@ -194,6 +197,51 @@ export default function TasksPage() {
     }
   };
 
+  const setDue = async (t: Task, date: string | null) => {
+    try {
+      await updateTask(t.accountId, t.listId, t.id, { due: toDueValue(date) });
+      toast.success(date ? 'Fälligkeit gesetzt' : 'Fälligkeit entfernt', { duration: 2000 });
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      void invalidateList(t.accountId, t.listId);
+    }
+  };
+
+  const removeTask = async (t: Task) => {
+    if (!(await confirm(`Aufgabe „${t.title}“ löschen?`, { danger: true }))) return;
+    try {
+      await deleteTask(t.accountId, t.listId, t.id);
+      toast.success('Aufgabe gelöscht');
+      if (selected === taskKey(t)) setSelected(null);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      void invalidateList(t.accountId, t.listId);
+    }
+  };
+
+  /** Rechtsklick auf eine Aufgabe */
+  const taskMenu = (t: Task): MenuItem[] => {
+    const day = (d: Date) => format(d, 'yyyy-MM-dd');
+    const r = t.mailRef;
+    return [
+      { label: 'Bearbeiten', icon: <Pencil />, onClick: () => setSelected(taskKey(t)) },
+      { label: t.completed ? 'Als offen markieren' : 'Als erledigt markieren', icon: t.completed ? <Circle /> : <CircleCheck />, onClick: () => void toggle(t) },
+      { label: t.importance === 'high' ? 'Nicht mehr wichtig' : 'Als wichtig markieren', icon: <Star />, onClick: () => void toggleImportant(t) },
+      { divider: true, label: '' },
+      { label: 'Fällig heute', icon: <CalendarClock />, onClick: () => void setDue(t, todayString()) },
+      { label: 'Fällig morgen', icon: <CalendarClock />, onClick: () => void setDue(t, day(addDays(new Date(), 1))) },
+      { label: 'Fällig nächsten Montag', icon: <CalendarClock />, onClick: () => void setDue(t, day(nextMonday(new Date()))) },
+      ...(t.due ? [{ label: 'Fälligkeit entfernen', icon: <CalendarX />, onClick: () => void setDue(t, null) }] : []),
+      { divider: true, label: '' },
+      ...(r ? [{ label: 'Zugehörige E-Mail öffnen', icon: <Mail />, onClick: () => navigate(messageUrl({ accountId: r.accountId, folderId: r.folderId, id: r.messageId })) }] : []),
+      { label: 'Titel kopieren', icon: <Copy />, onClick: () => void copyText(t.title, 'Titel kopiert') },
+      { divider: true, label: '' },
+      { label: 'Löschen', icon: <Trash2 />, danger: true, onClick: () => void removeTask(t) },
+    ];
+  };
+
   const add = async () => {
     const title = newTitle.trim();
     if (!title || !activeList) return;
@@ -255,6 +303,15 @@ export default function TasksPage() {
                   <button
                     type="button"
                     onClick={() => setView({ kind: 'list', accountId: l.accountId, listId: l.id })}
+                    onContextMenu={
+                      l.manageable
+                        ? (e) =>
+                            ctx.open(e, [
+                              { label: 'Umbenennen', icon: <Pencil />, onClick: () => setListDialog({ list: l }) },
+                              { label: 'Löschen', icon: <Trash2 />, danger: true, onClick: () => void removeList(l) },
+                            ])
+                        : undefined
+                    }
                     className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-sm"
                   >
                     <ListTodo className="h-4 w-4 shrink-0" style={l.color ? { color: l.color } : undefined} />
@@ -370,6 +427,7 @@ export default function TasksPage() {
                       onToggle={() => void toggle(t)}
                       onImportant={() => void toggleImportant(t)}
                       onOpen={() => setSelected(taskKey(t))}
+                      onContextMenu={(e) => ctx.open(e, () => taskMenu(t))}
                     />
                   ))}
                 </ul>
@@ -386,6 +444,7 @@ export default function TasksPage() {
       {current && <TaskDrawer key={taskKey(current)} task={current} onClose={() => setSelected(null)} onChanged={() => invalidateList(current.accountId, current.listId)} />}
       {listDialog && <ListNameDialog list={listDialog.list} onClose={() => setListDialog(null)} onSave={saveList} />}
       {confirmDialog}
+      {ctx.menu}
     </div>
   );
 }
@@ -399,6 +458,7 @@ function TaskRow({
   onToggle,
   onImportant,
   onOpen,
+  onContextMenu,
 }: {
   task: Task;
   active: boolean;
@@ -408,6 +468,7 @@ function TaskRow({
   onToggle: () => void;
   onImportant: () => void;
   onOpen: () => void;
+  onContextMenu: (e: ReactMouseEvent) => void;
 }) {
   const due = dueInfo(t);
   return (
@@ -417,6 +478,7 @@ function TaskRow({
         active && 'border-primary/40 ring-1 ring-primary/20',
       )}
       onClick={onOpen}
+      onContextMenu={onContextMenu}
     >
       <button
         type="button"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import FullCalendar from '@fullcalendar/react';
@@ -19,20 +19,41 @@ import type {
 } from '@fullcalendar/core';
 import type { EventResizeDoneArg } from '@fullcalendar/interaction';
 import { addDays, addHours } from 'date-fns';
-import { AlertTriangle, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Columns3, Layers, Menu, Plus, RefreshCw } from 'lucide-react';
+import {
+  AlertTriangle,
+  CalendarDays,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CircleHelp,
+  Columns3,
+  CopyPlus,
+  Copy,
+  Eye,
+  Layers,
+  Menu,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Video,
+  X,
+} from 'lucide-react';
 import type { AccountInfo, CalendarEvent, CalendarInfo, UserSettings } from '@kuvert/shared';
-import { Button, ColorDot, EmptyState, IconButton, SidebarSheet, Spinner, Tabs } from '@/components/ui';
+import { Button, ColorDot, EmptyState, IconButton, SidebarSheet, Spinner, Tabs, copyText, useContextMenu, type MenuItem } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
 import { useAccountMap, useSettings, useUpdateSettings } from '@/lib/queries';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { SEARCH_POOL_KEY, calKey, calKeyOf, getEvent, invalidateEvents, updateEvent, useCalendars, useEvents, type AccountError } from './api';
 import { EventDetails } from './EventDetails';
+import { useEventActions } from './event-actions';
 import { eventMeta, renderEventContent } from './EventContent';
 import { EventEditor, type EditorInit } from './EventEditor';
 import { MiniMonth } from './MiniMonth';
 import { followingMoveInput, isFirstOccurrence, isOccurrence, isRecurring, seriesMovePatch, splitSeries, useSeriesScope, type SeriesScope } from './series';
-import { eventColor, toDateInput } from './utils';
+import { eventColor, eventDescription, eventMeeting, kuvertJoinPath, toDateInput } from './utils';
 import { COLLAPSED_KEY, HIDDEN_KEY, usePersistentSet } from './visibility';
 import './calendar.css';
 
@@ -248,6 +269,99 @@ export default function CalendarPage() {
     setEditor({ start: arg.start, end, allDay: arg.allDay, calendarKey: columnKey && !calendarMap.get(columnKey)?.readOnly ? columnKey : writableDefault });
   };
 
+  /* ───────────── Rechtsklick auf einen Termin ───────────── */
+
+  const navigate = useNavigate();
+  const ctx = useContextMenu();
+  const evActions = useEventActions();
+  const eventMenu = (ev: CalendarEvent): MenuItem[] => {
+    const cal = calendarMap.get(calKey({ accountId: ev.accountId, calendarId: ev.calendarId }));
+    const readOnly = !!cal?.readOnly;
+    const meeting = eventMeeting(ev);
+    const canRespond = !ev.isOrganizer && (!!ev.myResponse || (ev.attendees?.length ?? 0) > 0);
+    const target = readOnly ? writableDefault : calKey({ accountId: ev.accountId, calendarId: ev.calendarId });
+    return [
+      { label: 'Details anzeigen', icon: <Eye />, onClick: () => setDetail(ev) },
+      ...(readOnly
+        ? []
+        : [
+            {
+              label: 'Bearbeiten',
+              icon: <Pencil />,
+              onClick: () =>
+                void evActions.edit(ev, (e, split) => {
+                  setDetail(null);
+                  setEditor({ event: e, split });
+                }),
+            },
+          ]),
+      ...(target
+        ? [
+            {
+              label: 'Duplizieren',
+              icon: <CopyPlus />,
+              onClick: () => {
+                setDetail(null);
+                setEditor({
+                  start: new Date(ev.start),
+                  end: new Date(ev.end),
+                  allDay: ev.allDay,
+                  calendarKey: target,
+                  draft: {
+                    title: ev.title,
+                    description: eventDescription(ev),
+                    location: ev.location,
+                    attendees: ev.attendees?.map((a) => ({ name: a.name, address: a.address })),
+                  },
+                });
+              },
+            },
+          ]
+        : []),
+      ...(meeting
+        ? [
+            {
+              label: 'Teilnehmen',
+              icon: <Video />,
+              onClick: () => {
+                const path = kuvertJoinPath(meeting.url);
+                if (path) navigate(path);
+                else window.open(meeting.url, '_blank', 'noopener,noreferrer');
+              },
+            },
+          ]
+        : []),
+      ...(canRespond
+        ? [
+            { divider: true, label: '' },
+            { label: 'Zusagen', icon: <Check />, checked: ev.myResponse === 'accepted', onClick: () => void evActions.respond(ev, 'accept') },
+            { label: 'Mit Vorbehalt', icon: <CircleHelp />, checked: ev.myResponse === 'tentative', onClick: () => void evActions.respond(ev, 'tentative') },
+            { label: 'Absagen', icon: <X />, checked: ev.myResponse === 'declined', onClick: () => void evActions.respond(ev, 'decline') },
+          ]
+        : []),
+      { divider: true, label: '' },
+      { label: 'Titel kopieren', icon: <Copy />, onClick: () => void copyText(ev.title || '(Ohne Titel)', 'Titel kopiert') },
+      ...(meeting ? [{ label: 'Besprechungslink kopieren', icon: <Copy />, onClick: () => void copyText(meeting.url, 'Link kopiert') }] : []),
+      ...(readOnly
+        ? []
+        : [
+            { divider: true, label: '' },
+            {
+              label: 'Löschen',
+              icon: <Trash2 />,
+              danger: true,
+              onClick: () =>
+                void evActions.remove(ev).then((ok) => {
+                  if (ok) setDetail((d) => (d && d.id === ev.id && d.calendarId === ev.calendarId ? null : d));
+                }),
+            },
+          ]),
+    ];
+  };
+  // FullCalendar hängt den Listener einmal pro Element an – der Ref liefert immer den aktuellen Stand
+  const eventMenuRef = useRef<(e: MouseEvent, ev: CalendarEvent) => void>(() => undefined);
+  eventMenuRef.current = (e, ev) => ctx.open(e, () => eventMenu(ev));
+
   const onEventClick = (arg: EventClickArg) => {
     arg.jsEvent.preventDefault();
     setDetail(arg.event.extendedProps.ev as CalendarEvent);
@@ -320,6 +434,11 @@ export default function CalendarPage() {
     eventDidMount: ({ event, el }) => {
       const ev = event.extendedProps.ev as CalendarEvent | undefined;
       if (ev && isRecurring(ev)) el.title = `${event.title} · ${ev.isException ? 'einzeln geänderter Serientermin' : 'Serientermin'}`;
+      // Aktuellen Stand des Termins erst beim Klick lesen (extendedProps werden bei neuen Daten ersetzt)
+      el.addEventListener('contextmenu', (e) => {
+        const cur = event.extendedProps.ev as CalendarEvent | undefined;
+        if (cur) eventMenuRef.current(e, cur);
+      });
     },
     eventDrop: (a) => void onMove(a),
     eventResize: (a) => void onMove(a),
@@ -563,6 +682,8 @@ export default function CalendarPage() {
         />
       )}
       {dialog}
+      {evActions.dialog}
+      {ctx.menu}
     </div>
   );
 }

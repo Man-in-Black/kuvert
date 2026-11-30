@@ -1,7 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { toast } from 'sonner';
+import { useQuery } from '@tanstack/react-query';
 import {
   CalendarDays,
   Check,
@@ -19,13 +18,13 @@ import {
   X,
 } from 'lucide-react';
 import type { AccountInfo, Attendee, CalendarEvent, CalendarInfo, EventResponse } from '@kuvert/shared';
-import { Avatar, Badge, Button, IconButton, useConfirm } from '@/components/ui';
-import { errorMessage } from '@/lib/api';
+import { Avatar, Badge, Button, IconButton } from '@/components/ui';
 import { cn, safeHttpUrl } from '@/lib/utils';
-import { deleteEvent, getEvent, invalidateEvents, respondToEvent } from './api';
+import { getEvent } from './api';
+import { useEventActions } from './event-actions';
 import { mapsSearchUrl } from './LocationInput';
 import { describeRRule } from './rrule';
-import { deleteFollowing, followingRule, isFirstOccurrence, isOccurrence, isRecurring as isRecurringEvent, useSeriesScope, type SplitContext } from './series';
+import { isOccurrence, isRecurring as isRecurringEvent, type SplitContext } from './series';
 import { SHOW_AS_LABELS, eventColor, eventDescription, eventMeeting, formatEventRange, kuvertJoinPath, meetingLabel } from './utils';
 
 const STATUS_LABEL: Record<NonNullable<Attendee['status']>, string> = {
@@ -88,10 +87,8 @@ export function EventDetails({
    */
   onEdit: (event: CalendarEvent, split?: SplitContext) => void;
 }) {
-  const qc = useQueryClient();
   const navigate = useNavigate();
-  const { confirm, dialog } = useConfirm();
-  const { askScope, dialog: scopeDialog } = useSeriesScope();
+  const actions = useEventActions();
   const [busy, setBusy] = useState<string | null>(null);
   const color = eventColor(event, calendar, account);
   const description = eventDescription(event);
@@ -111,73 +108,12 @@ export function EventDetails({
   });
   const rule = event.recurrence ?? series?.recurrence;
 
-  const edit = async () => {
-    if (!occurrence) return onEdit(event);
-    const scope = await askScope('edit', event);
-    if (!scope) return;
-    if (scope === 'occurrence') return onEdit(event);
-    setBusy('edit');
-    try {
-      const master = series ?? (await getEvent(event.accountId, event.calendarId, event.recurringEventId!));
-      if (scope === 'series' || isFirstOccurrence(master, event)) return onEdit(master);
-      // Entwurf des neuen Serienteils: Inhalte der Serie, Zeiten dieses Termins
-      const rule = await followingRule(master, event);
-      onEdit({ ...master, start: event.start, end: event.end, allDay: event.allDay, recurrence: rule }, { master, occurrence: event });
-    } catch (err) {
-      toast.error(errorMessage(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
+  const edit = () => void actions.edit(event, onEdit, { series, setBusy });
   const remove = async () => {
-    let targetId = event.id;
-    let done = 'Termin gelöscht';
-    let following = false;
-    if (occurrence) {
-      const scope = await askScope('delete', event);
-      if (!scope) return;
-      if (scope === 'series') {
-        targetId = event.recurringEventId!;
-        done = 'Serie gelöscht';
-      } else if (scope === 'following') {
-        following = true;
-        done = 'Dieser und alle folgenden Termine gelöscht';
-      } else done = 'Termin gelöscht – die übrige Serie bleibt bestehen';
-    } else {
-      const msg = isRecurring
-        ? `„${event.title || 'Ohne Titel'}“ ist eine Terminserie. Alle Termine der Serie löschen?`
-        : `Termin „${event.title || 'Ohne Titel'}“ wirklich löschen?`;
-      if (!(await confirm(msg, { danger: true }))) return;
-    }
-    setBusy('delete');
-    try {
-      if (following) {
-        const master = series ?? (await getEvent(event.accountId, event.calendarId, event.recurringEventId!));
-        await deleteFollowing({ master, occurrence: event });
-      } else await deleteEvent(event.accountId, event.calendarId, targetId);
-      toast.success(done);
-      await invalidateEvents(qc);
-      onClose();
-    } catch (err) {
-      toast.error(errorMessage(err));
-    } finally {
-      setBusy(null);
-    }
+    if (await actions.remove(event, { series, setBusy })) onClose();
   };
-
   const respond = async (response: EventResponse) => {
-    setBusy(response);
-    try {
-      await respondToEvent(event.accountId, event.calendarId, event.id, response);
-      toast.success(response === 'accept' ? 'Zugesagt' : response === 'decline' ? 'Abgesagt' : 'Mit Vorbehalt angenommen');
-      await invalidateEvents(qc);
-      onClose();
-    } catch (err) {
-      toast.error(errorMessage(err));
-    } finally {
-      setBusy(null);
-    }
+    if (await actions.respond(event, response, { setBusy })) onClose();
   };
 
   return (
@@ -328,8 +264,7 @@ export function EventDetails({
           </Button>
         </div>
       )}
-      {dialog}
-      {scopeDialog}
+      {actions.dialog}
     </aside>
   );
 }

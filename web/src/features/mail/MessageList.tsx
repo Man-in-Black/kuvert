@@ -22,13 +22,18 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Copy,
+  ExternalLink,
   Flag,
   FolderInput,
+  Forward,
   Inbox,
   Mail,
   MailOpen,
   Paperclip,
   RefreshCw,
+  Reply,
+  ReplyAll,
   Search,
   ShieldAlert,
   Sparkles,
@@ -41,9 +46,10 @@ import { errorMessage } from '@/lib/api';
 import { cn, displayAddress, formatListDate } from '@/lib/utils';
 import { useCoarsePointer } from '@/lib/useIsMobile';
 import { PULL_TRIGGER, usePullToRefresh, useSwipeRow, type SwipeRowAction } from '@/lib/gestures';
-import { Avatar, Dropdown, EmptyState, IconButton, Spinner, Tabs, type MenuItem } from '@/components/ui';
+import { Avatar, Dropdown, EmptyState, IconButton, Spinner, Tabs, copyText, useContextMenu, type MenuItem } from '@/components/ui';
 import { SmimeIcon } from './SmimeIcon';
-import { deleteMessages, moveMessages, moveToRole, refKey, setFlags, toRef, type ListPage, type MessageRef } from './api';
+import { deleteMessages, fetchMessage, mailKeys, moveMessages, moveToRole, refKey, setFlags, toRef, type ListPage, type MessageRef } from './api';
+import { useMailActions } from './actions';
 import { DRAG_MIME } from './Sidebar';
 import { MoveDialog } from './components/MoveDialog';
 import { Highlighted } from './Highlight';
@@ -134,7 +140,10 @@ export function MessageList(p: MessageListProps) {
   const own = useOwnAddresses();
   const triagePending = useTriagePending();
   const [anchor, setAnchor] = useState<number | null>(null);
-  const [moveOpen, setMoveOpen] = useState(false);
+  // Verschieben-Dialog: Auswahl (Leiste) oder einzelne Zeile (Rechtsklick)
+  const [moveRefs, setMoveRefs] = useState<MessageRef[] | null>(null);
+  const ctx = useContextMenu();
+  const actions = useMailActions();
   // Aufgeklappte Unterhaltungen (stabiler Schlüssel – bleibt bei neuen Antworten offen)
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const toggleExpand = (k: string) =>
@@ -246,6 +255,77 @@ export function MessageList(p: MessageListProps) {
     });
   const n = selectedRefs.length;
   const plural = (s: string) => `${n} ${n === 1 ? 'Nachricht' : 'Nachrichten'} ${s}`;
+
+  /** Antworten/Weiterleiten braucht die vollständige Nachricht – aus dem Cache oder frisch laden */
+  const replyTo = (m: MessageSummary, mode: 'reply' | 'replyAll' | 'forward') =>
+    void run(async () => {
+      const ref = toRef(m);
+      const detail = await qc.fetchQuery({ queryKey: mailKeys.message(ref.accountId, ref.folderId, ref.id), queryFn: () => fetchMessage(ref) });
+      actions.reply(detail, ref, mode);
+    });
+
+  /** Rechtsklick auf eine Zeile: Ist sie Teil einer Mehrfachauswahl, wirkt das Menü auf die ganze Auswahl */
+  const rowMenu = (c: Conversation, idx: number): MenuItem[] => {
+    if (bulk && selectedRowSet.has(c) && selectedRows.length > 1) {
+      return [
+        { label: `${selectedRows.length} Unterhaltungen (${n} Nachrichten)`, disabled: true },
+        { divider: true, label: '' },
+        { label: 'Als gelesen markieren', icon: <MailOpen />, onClick: () => void run(() => setFlags(qc, selectedRefs, { seen: true }, selectedItems)) },
+        { label: 'Als ungelesen markieren', icon: <Mail />, onClick: () => void run(() => setFlags(qc, selectedRefs, { seen: false }, selectedItems)) },
+        { label: 'Markierung umschalten', icon: <Flag />, onClick: () => void run(() => toggleConversationFlag(qc, selectedRows)) },
+        { divider: true, label: '' },
+        { label: 'Archivieren', icon: <Archive />, onClick: () => void run(() => moveToRole(qc, selectedRefs, 'archive').then(clearSel), plural('archiviert')) },
+        { label: 'Als Spam markieren', icon: <ShieldAlert />, onClick: () => void run(() => moveToRole(qc, selectedRefs, 'junk').then(clearSel), plural('als Spam verschoben')) },
+        { label: 'Verschieben …', icon: <FolderInput />, disabled: !sameAccount, onClick: () => setMoveRefs(selectedRefs) },
+        ...(p.triage ? [{ label: 'Mit KI einordnen', icon: <Sparkles />, disabled: !triageable(selectedItems).length, onClick: () => triageNow(triageable(selectedItems)) }] : []),
+        { divider: true, label: '' },
+        {
+          label: p.permanentDelete ? 'Endgültig löschen' : 'Löschen',
+          icon: <Trash2 />,
+          danger: true,
+          onClick: () => void run(() => deleteMessages(qc, selectedRefs, p.permanentDelete).then(clearSel), plural('gelöscht')),
+        },
+      ];
+    }
+    const m = c.latest;
+    const refs = c.messages.map(toRef);
+    const unread = c.unread > 0;
+    const sender = m.from?.address;
+    const searchScope = p.searchScopes.includes('account') ? 'account' : p.searchScopes.includes('all') ? 'all' : undefined;
+    return [
+      { label: 'Öffnen', icon: <MailOpen />, onClick: () => onRowClick({ shiftKey: false, ctrlKey: false, metaKey: false } as ReactMouseEvent, c, idx) },
+      ...(p.onOpenWindow ? [{ label: 'In neuem Fenster öffnen', icon: <ExternalLink />, onClick: () => p.onOpenWindow!(c) }] : []),
+      { divider: true, label: '' },
+      { label: 'Antworten', icon: <Reply />, hint: 'R', onClick: () => replyTo(m, 'reply') },
+      { label: 'Allen antworten', icon: <ReplyAll />, hint: 'A', onClick: () => replyTo(m, 'replyAll') },
+      { label: 'Weiterleiten', icon: <Forward />, hint: 'F', onClick: () => replyTo(m, 'forward') },
+      { divider: true, label: '' },
+      { label: unread ? 'Als gelesen markieren' : 'Als ungelesen markieren', icon: unread ? <MailOpen /> : <Mail />, onClick: () => void run(() => toggleConversationSeen(qc, [c])) },
+      { label: c.flagged ? 'Markierung entfernen' : 'Markieren', icon: <Flag />, onClick: () => void run(() => toggleConversationFlag(qc, [c])) },
+      ...(p.triage ? [{ label: 'Mit KI einordnen', icon: <Sparkles />, disabled: !triageable(c.messages).length, onClick: () => triageNow(triageable(c.messages)) }] : []),
+      { divider: true, label: '' },
+      { label: 'Archivieren', icon: <Archive />, onClick: () => void run(() => moveToRole(qc, refs, 'archive'), 'Archiviert') },
+      { label: 'Als Spam markieren', icon: <ShieldAlert />, onClick: () => void run(() => moveToRole(qc, refs, 'junk'), 'Als Spam verschoben') },
+      { label: 'Verschieben …', icon: <FolderInput />, onClick: () => setMoveRefs(refs) },
+      { divider: true, label: '' },
+      ...(sender
+        ? [
+            { label: 'Absenderadresse kopieren', icon: <Copy />, onClick: () => void copyText(sender, 'Adresse kopiert') },
+            ...(p.instantSearch && searchScope
+              ? [{ label: 'Mails von diesem Absender suchen', icon: <Search />, onClick: () => p.onSearch(`from:${sender}`, searchScope) }]
+              : []),
+          ]
+        : []),
+      ...(m.subject ? [{ label: 'Betreff kopieren', icon: <Copy />, onClick: () => void copyText(m.subject, 'Betreff kopiert') }] : []),
+      { divider: true, label: '' },
+      {
+        label: p.permanentDelete ? 'Endgültig löschen' : 'Löschen',
+        icon: <Trash2 />,
+        danger: true,
+        onClick: () => void run(() => deleteMessages(qc, refs, p.permanentDelete), p.permanentDelete ? 'Endgültig gelöscht' : 'Gelöscht'),
+      },
+    ];
+  };
 
   const allSelected = p.rows.length > 0 && selectedRows.length === p.rows.length;
 
@@ -385,7 +465,7 @@ export function MessageList(p: MessageListProps) {
           <IconButton label="Als Spam markieren" size="icon-sm" onClick={() => void run(() => moveToRole(qc, selectedRefs, 'junk').then(clearSel), plural('als Spam verschoben'))}>
             <ShieldAlert className="h-4 w-4" />
           </IconButton>
-          <IconButton label="Verschieben" size="icon-sm" disabled={!sameAccount} onClick={() => setMoveOpen(true)}>
+          <IconButton label="Verschieben" size="icon-sm" disabled={!sameAccount} onClick={() => setMoveRefs(selectedRefs)}>
             <FolderInput className="h-4 w-4" />
           </IconButton>
           {p.triage && (
@@ -486,6 +566,7 @@ export function MessageList(p: MessageListProps) {
                     onClick={(e) => onRowClick(e, c, idx)}
                     onDoubleClick={p.onOpenWindow ? (e) => dblClick(e, () => p.onOpenWindow!(c)) : undefined}
                     onCheck={() => toggleCheck(c, idx)}
+                    onContextMenu={(e) => ctx.open(e, () => rowMenu(c, idx))}
                     dragRefs={() => (isSelected && selectedRefs.length ? selectedRefs : c.messages.map(toRef))}
                     touch={touch}
                     swipe={
@@ -542,12 +623,17 @@ export function MessageList(p: MessageListProps) {
       </div>
 
       <MoveDialog
-        open={moveOpen}
-        accountId={selectedRefs[0]?.accountId}
-        excludeFolderId={selectedRefs.every((r) => r.folderId === selectedRefs[0]?.folderId) ? selectedRefs[0]?.folderId : undefined}
-        onClose={() => setMoveOpen(false)}
-        onPick={(folderId) => void run(() => moveMessages(qc, selectedRefs, folderId).then(clearSel), plural('verschoben'))}
+        open={!!moveRefs}
+        accountId={moveRefs?.[0]?.accountId}
+        excludeFolderId={moveRefs?.every((r) => r.folderId === moveRefs[0]?.folderId) ? moveRefs[0]?.folderId : undefined}
+        onClose={() => setMoveRefs(null)}
+        onPick={(folderId) => {
+          const refs = moveRefs ?? [];
+          const k = refs.length;
+          void run(() => moveMessages(qc, refs, folderId).then(clearSel), `${k} ${k === 1 ? 'Nachricht' : 'Nachrichten'} verschoben`);
+        }}
       />
+      {ctx.menu}
     </div>
   );
 }
@@ -569,6 +655,7 @@ function Row({
   onClick,
   onDoubleClick,
   onCheck,
+  onContextMenu,
   dragRefs,
   onQuick,
   touch,
@@ -592,6 +679,7 @@ function Row({
   onClick: (e: ReactMouseEvent) => void;
   onDoubleClick?: (e: ReactMouseEvent) => void;
   onCheck: () => void;
+  onContextMenu: (e: ReactMouseEvent) => void;
   dragRefs: () => MessageRef[];
   onQuick: (a: 'archive' | 'delete' | 'flag' | 'seen') => void;
   touch: boolean;
@@ -662,7 +750,7 @@ function Row({
       }}
       onClick={onClick}
       onDoubleClick={onDoubleClick}
-      onContextMenu={touch ? (e) => e.preventDefault() : undefined}
+      onContextMenu={touch ? (e) => e.preventDefault() : onContextMenu}
       className={cn(
         'group relative flex cursor-pointer gap-2.5 border-b border-border/60 px-3',
         compact ? 'py-1.5' : 'py-2.5',

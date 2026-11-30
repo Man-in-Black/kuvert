@@ -4,7 +4,7 @@ import { de } from 'date-fns/locale';
 import { toast } from 'sonner';
 import { Check, CheckCheck, Copy, Download, File as FileIcon, MoreHorizontal, Pencil, Phone, PhoneOff, Reply, SmilePlus, Trash2 } from 'lucide-react';
 import { CHAT_QUICK_REACTIONS, type ChatAttachment, type ChatCapabilities, type ChatCard, type ChatMessage, type ChatUser } from '@kuvert/shared';
-import { Modal } from '@/components/ui';
+import { Modal, useContextMenu, type MenuItem } from '@/components/ui';
 import { ZoomableImage } from '@/components/ZoomableImage';
 import { GuestBadge } from '@/components/GuestBadge';
 import { useSettings } from '@/lib/queries';
@@ -46,6 +46,7 @@ function MessageItemImpl(p: MessageItemProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [lightbox, setLightbox] = useState<ChatAttachment | null>(null);
+  const ctx = useContextMenu();
 
   // Kuvert-Anrufe stehen als Systemnachricht im Verlauf und erscheinen wie Anruf-Beiträge verbundener Dienste
   const sys = m.kind === 'system' ? parseSystem(m.body) : null;
@@ -128,6 +129,9 @@ function MessageItemImpl(p: MessageItemProps) {
     ...(canDelete ? [{ divider: true as const }, { label: 'Löschen', icon: <Trash2 />, danger: true, onClick: () => p.onDelete(m) }] : []),
   ];
 
+  // Rechtsklick: dieselben Aktionen wie im „…“-Menü
+  const contextItems = (): MenuItem[] => menuItems.map((it) => (it.divider ? { divider: true, label: '' } : it));
+
   const time = (
     <span className={cn('ml-2 inline-flex translate-y-1 select-none items-center gap-1 whitespace-nowrap text-[10.5px] leading-none', mine && !emojiOnly ? 'text-primary-fg/75' : 'text-subtle', 'float-right')}>
       {m.editedAt && !m.deleted && <span>bearbeitet</span>}
@@ -138,6 +142,7 @@ function MessageItemImpl(p: MessageItemProps) {
   return (
     <div
       id={`msg-${m.id}`}
+      onContextMenu={m.deleted || !menuItems.length ? undefined : (e) => ctx.open(e, contextItems)}
       className={cn('group relative flex gap-2 px-3 sm:px-5', mine && 'flex-row-reverse', p.first ? 'mt-3' : 'mt-[3px]')}
     >
       {p.isGroup && !mine && (
@@ -355,6 +360,7 @@ function MessageItemImpl(p: MessageItemProps) {
         )}
       </div>
 
+      {ctx.menu}
       {lightbox && (
         <Modal open onClose={() => setLightbox(null)} title={lightbox.filename} size="xl">
           <div className="flex flex-col items-center gap-3">
