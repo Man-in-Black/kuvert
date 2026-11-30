@@ -13,7 +13,8 @@
  * Das eigentliche Klingeln eines 1:1-Anrufs sieht Graph ohne Kommunikations-API (Bot) nicht.
  *
  * Online-Status: Graph-Präsenz (Presence.Read.All, Zusatzfunktion "presence") jede Minute bei geöffnetem
- * Browser. Fehlt die Berechtigung, bleibt der Status aus und wird später erneut versucht.
+ * Browser. Fehlt die Berechtigung, bleibt der Status aus, die Verbindungsübersicht bietet die Zustimmung
+ * an, und es wird später erneut versucht.
  */
 import type { ChatAttachment, ChatCall, ChatCapabilities, ChatConversation, ChatMember, ChatMessage, ChatMessagePage, ChatPresence, ChatReaction, ChatRing, ChatUser } from '@kuvert/shared';
 import { mentionHandle } from '@kuvert/shared';
@@ -1262,10 +1263,12 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
         this.online.set(p.id, presence);
       }
       this.rememberPresenceGrant();
+      this.host.setPresenceConsent(false);
     } catch (err) {
       if (err instanceof AppError && (err.status === 403 || err.status === 401)) {
         this.presenceBlockedUntil = Date.now() + PRESENCE_RETRY;
-        this.host.log.debug('Teams: Online-Status nicht verfügbar (Berechtigung Presence.Read.All fehlt)');
+        this.host.setPresenceConsent(true);
+        this.host.log.info({ connection: this.conn.id }, 'Teams: Online-Status nicht verfügbar (Berechtigung Presence.Read.All fehlt)');
       } else {
         this.host.log.debug({ err }, 'Teams: Online-Status nicht abrufbar');
       }

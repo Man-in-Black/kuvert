@@ -198,6 +198,10 @@ export interface ChatConnection {
   displayName?: string | null;
   status: 'connecting' | 'ok' | 'error';
   error?: string | null;
+  /** Teams: Online-Status braucht noch die Zustimmung bei Microsoft (Presence.Read.All) */
+  presenceConsent?: boolean;
+  /** Teams: zugehöriges Microsoft-Konto (für die Zustimmung) */
+  accountId?: string | null;
   createdAt: string;
 }
 

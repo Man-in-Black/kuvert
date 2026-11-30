@@ -28,12 +28,23 @@ export function ChatConnections() {
     void qc.invalidateQueries({ queryKey: chatKeys.conversations });
   };
 
-  // Zurück von der Microsoft-Zustimmung: Teams-Verbindung direkt einrichten
+  // Zurück von der Microsoft-Zustimmung: Teams-Verbindung direkt einrichten bzw. neu aufbauen (Online-Status)
   useEffect(() => {
     if (resumed.current) return;
     resumed.current = true;
-    const accountId = takeTeamsConsent();
-    if (!accountId || params.get('error')) return;
+    const consent = takeTeamsConsent();
+    if (!consent || params.get('error')) return;
+    const { accountId, connectionId } = consent;
+    if (connectionId) {
+      chatApi
+        .restartConnection(connectionId)
+        .then(() => {
+          toast.success('Online-Status freigeschaltet – er erscheint in Kürze');
+          setTimeout(refresh, 1500);
+        })
+        .catch((err) => toast.error(errorMessage(err)));
+      return;
+    }
     chatApi
       .addConnection({ type: 'teams', fromAccountId: accountId })
       .then((conn) => {
@@ -106,6 +117,16 @@ export function ChatConnections() {
                   {CHAT_BRIDGE_LABELS[c.type]} · {c.displayName || c.username} · {c.baseUrl}
                 </span>
                 {c.status === 'error' && c.error && <span className="block text-xs text-danger">{c.error}</span>}
+                {c.presenceConsent && c.status !== 'error' && (
+                  <span className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
+                    Online-Status nicht verfügbar – Microsoft braucht dafür noch deine Zustimmung (Presence.Read.All).
+                    {typeof c.accountId === 'string' && (
+                      <Button size="sm" variant="ghost" icon={<ExternalLink className="h-4 w-4" />} onClick={() => startTeamsConsent(c.accountId!, c.id)}>
+                        Online-Status freischalten
+                      </Button>
+                    )}
+                  </span>
+                )}
               </span>
               <Button size="sm" variant="ghost" icon={<RefreshCw className="h-4 w-4" />} onClick={() => void restart(c)}>
                 Neu verbinden
@@ -317,10 +338,13 @@ function AddConnectionDialog({ type, onClose, onAdded }: { type: ChatBridgeType;
 
 const CONSENT_KEY = 'kuvert.teamsConsent';
 
-/** Microsoft-Anmeldung mit zusätzlicher Chat-Berechtigung; danach zurück in die Chat-Einstellungen */
-function startTeamsConsent(accountId: string) {
+/**
+ * Microsoft-Anmeldung mit zusätzlicher Chat- und Präsenz-Berechtigung; danach zurück in die Chat-Einstellungen.
+ * Mit connectionId: bestehende Verbindung (nur Online-Status fehlt) danach neu aufbauen statt neu anlegen.
+ */
+function startTeamsConsent(accountId: string, connectionId?: string) {
   try {
-    sessionStorage.setItem(CONSENT_KEY, accountId);
+    sessionStorage.setItem(CONSENT_KEY, JSON.stringify({ accountId, connectionId }));
   } catch {
     /* ohne Speicher muss der Benutzer danach erneut auf „Verbinden“ klicken */
   }
@@ -328,11 +352,15 @@ function startTeamsConsent(accountId: string) {
   startOAuthRedirect(`/api/accounts/oauth/microsoft/start?${q.toString()}`);
 }
 
-function takeTeamsConsent(): string | null {
+function takeTeamsConsent(): { accountId: string; connectionId?: string } | null {
   try {
-    const id = sessionStorage.getItem(CONSENT_KEY);
+    const raw = sessionStorage.getItem(CONSENT_KEY);
     sessionStorage.removeItem(CONSENT_KEY);
-    return id;
+    if (!raw) return null;
+    if (!raw.startsWith('{')) return { accountId: raw };
+    const v = JSON.parse(raw) as { accountId?: unknown; connectionId?: unknown };
+    if (typeof v.accountId !== 'string') return null;
+    return { accountId: v.accountId, connectionId: typeof v.connectionId === 'string' ? v.connectionId : undefined };
   } catch {
     return null;
   }

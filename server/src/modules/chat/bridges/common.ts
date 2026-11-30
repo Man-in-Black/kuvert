@@ -230,6 +230,8 @@ export interface BridgeHost {
   /** Ist der Benutzer gerade mit einem Browser verbunden? */
   online(): boolean;
   setStatus(status: ChatConnection['status'], error?: string | null): void;
+  /** Online-Status fehlt, weil die Berechtigung dafür nicht erteilt ist (Hinweis in der Verbindungsübersicht) */
+  setPresenceConsent(missing: boolean): void;
   /** Geänderte Zugangsdaten (z. B. neues Sitzungstoken) dauerhaft speichern */
   saveSecrets(secrets: Record<string, string>): void;
   /** Jemand ruft mich an bzw. hat mich verpasst angerufen – Web Push, sofern nicht stummgeschaltet */

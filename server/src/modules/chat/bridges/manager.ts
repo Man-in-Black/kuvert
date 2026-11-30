@@ -65,6 +65,8 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 export class BridgeManager {
   private bridges = new Map<string, ChatBridge>();
   private status = new Map<string, { status: ChatConnection['status']; error: string | null }>();
+  /** Verbindungen, deren Online-Status noch eine Zustimmung braucht */
+  private presenceConsent = new Set<string>();
 
   constructor(
     private ctx: ModuleContext,
@@ -98,6 +100,7 @@ export class BridgeManager {
       b.stop();
       this.bridges.delete(id);
       this.status.delete(id);
+      this.presenceConsent.delete(id);
     }
   }
 
@@ -127,6 +130,13 @@ export class BridgeManager {
           if (status === 'error') this.ctx.log.warn({ connection: rec.id, type: rec.type, error }, 'Chat-Verbindung gestört');
           publish({ type: 'chat.connection', connectionId: rec.id, status, error: next.error });
         }
+      },
+      setPresenceConsent: (missing) => {
+        if (missing === this.presenceConsent.has(rec.id)) return;
+        if (missing) this.presenceConsent.add(rec.id);
+        else this.presenceConsent.delete(rec.id);
+        const st = this.status.get(rec.id);
+        publish({ type: 'chat.connection', connectionId: rec.id, status: st?.status ?? 'connecting', error: st?.error ?? null });
       },
       saveSecrets: (secrets) => connectionStore.setSecrets(rec.id, secrets),
       ringing: (conversationId, info) => this.onRing?.(rec.userId, conversationId, info),
@@ -184,6 +194,8 @@ export class BridgeManager {
       displayName: rec.displayName,
       status: st?.status ?? 'connecting',
       error: st?.error ?? null,
+      presenceConsent: this.presenceConsent.has(rec.id) || undefined,
+      accountId: rec.type === 'teams' ? String(rec.config.accountId ?? '') || null : undefined,
       createdAt: rec.createdAt,
     };
   }
@@ -322,6 +334,7 @@ export class BridgeManager {
     this.bridges.get(connectionId)?.stop();
     this.bridges.delete(connectionId);
     this.status.delete(connectionId);
+    this.presenceConsent.delete(connectionId);
     connectionStore.delete(connectionId);
   }
 }
