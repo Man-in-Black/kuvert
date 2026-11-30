@@ -163,11 +163,13 @@ export function ChatService() {
   });
 
   useServerEvent('chat.conversation', (e) => {
+    // Entfernt (oder wieder aufgenommen): Hinweis „Zugriff entzogen“ neu laden
+    void qc.invalidateQueries({ queryKey: chatKeys.revoked });
     if (e.removed) {
       patchConversations(qc, (l) => l.filter((c) => c.id !== e.conversationId));
       qc.removeQueries({ queryKey: chatKeys.messages(e.conversationId) });
       if (activeChat.id === e.conversationId) {
-        toast.info('Du bist nicht mehr Mitglied dieser Unterhaltung');
+        toast.info(e.revoked ? 'Dein Zugriff auf diese Gruppe wurde entzogen' : 'Du bist nicht mehr Mitglied dieser Unterhaltung');
         navigate('/chat');
       }
       return;

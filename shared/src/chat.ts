@@ -241,6 +241,13 @@ export interface ChatConversation {
   call?: ChatCall | null;
 }
 
+/** Gruppe, aus der der Benutzer entfernt wurde – nur noch als Hinweis „Zugriff entzogen“ in der Liste */
+export interface ChatRevokedConversation {
+  id: string;
+  name: string | null;
+  revokedAt: string;
+}
+
 /** Abschnitt der Seitenleiste eines verbundenen Dienstes (Mattermost: Favoriten, Kanäle, Direktnachrichten, eigene) */
 export interface ChatCategory {
   id: string;

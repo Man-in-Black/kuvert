@@ -28,12 +28,11 @@ export const meetAdminModule: WebModule = {
   admin: [{ id: 'meet', label: 'Anrufe', icon: Video, order: 63, component: MeetAdmin }],
 };
 
-/** Klingeln, Anruf-Fenster und Einladungslinks (/join/<token>) nur bei eingerichteter Anbindung */
-const mod: WebModule = {
-  id: 'meet',
+/** Spontanmeeting ohne Termin: Seitenleiste, Befehlspalette, mobil im „Mehr“-Menü – Gäste können keins starten */
+export const meetAdhocModule: WebModule = {
+  id: 'meet-adhoc',
   feature: 'meet',
-  services: [CallHost],
-  // Spontanmeeting ohne Termin: Seitenleiste, Befehlspalette, mobil im „Mehr“-Menü
+  isActive: ({ app }) => !!app.user && !app.user.isGuest,
   actions: [
     {
       id: 'meet-adhoc',
@@ -44,6 +43,13 @@ const mod: WebModule = {
       run: () => void startAdhocMeeting({ video: true }),
     },
   ],
+};
+
+/** Klingeln, Anruf-Fenster und Einladungslinks (/join/<token>) nur bei eingerichteter Anbindung */
+const mod: WebModule = {
+  id: 'meet',
+  feature: 'meet',
+  services: [CallHost],
   routes: [
     {
       path: 'join/:token',

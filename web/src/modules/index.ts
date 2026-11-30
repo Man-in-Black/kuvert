@@ -21,7 +21,7 @@ import chat from '@/features/chat/module';
 import triage from '@/features/triage/module';
 import threecx, { phoneModule } from '@/features/threecx/module';
 import timetrack from '@/features/timetrack/module';
-import meet, { meetAdminModule } from '@/features/meet/module';
+import meet, { meetAdhocModule, meetAdminModule } from '@/features/meet/module';
 import paperless, { paperlessAdminModule } from '@/features/paperless/module';
 import bookstack, { bookstackAdminModule } from '@/features/bookstack/module';
 
@@ -48,6 +48,7 @@ export const allModules: WebModule[] = [
   threecx,
   meet,
   meetAdminModule,
+  meetAdhocModule,
   paperless,
   paperlessAdminModule,
   bookstack,

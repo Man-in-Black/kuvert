@@ -115,7 +115,7 @@ export function TwoFactorWizard({ onDone, onCancel }: { onDone: () => void; onCa
   return (
     <div className="space-y-5">
       <Steps step={setup ? 2 : 1} />
-      <div className="grid gap-5 sm:grid-cols-[180px_1fr] sm:items-start">
+      <div className="grid gap-5 sm:grid-cols-[180px_minmax(0,1fr)] sm:items-start">
         <div className="mx-auto flex h-[180px] w-[180px] items-center justify-center overflow-hidden rounded-2xl border border-border bg-white p-2.5 shadow-card">
           {setup ? (
             <div className="h-full w-full [&_svg]:h-full [&_svg]:w-full" dangerouslySetInnerHTML={{ __html: setup.qrSvg }} />
@@ -123,7 +123,7 @@ export function TwoFactorWizard({ onDone, onCancel }: { onDone: () => void; onCa
             <Skeleton className="h-full w-full" />
           )}
         </div>
-        <div className="space-y-3 text-sm">
+        <div className="min-w-0 space-y-3 text-sm">
           <div className="flex items-start gap-2.5">
             <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
             <p className="leading-relaxed text-muted">
@@ -133,7 +133,7 @@ export function TwoFactorWizard({ onDone, onCancel }: { onDone: () => void; onCa
           {setup && (
             <>
               <div className="text-xs font-medium text-muted">Oder Schlüssel manuell eingeben:</div>
-              <CodeBox value={setup.secret.replace(/(.{4})/g, '$1 ').trim()} />
+              <CodeBox multiline value={setup.secret.replace(/(.{4})/g, '$1 ').trim()} />
               <a
                 href={setup.otpauthUrl}
                 className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline sm:hidden"

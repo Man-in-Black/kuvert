@@ -358,6 +358,13 @@ export default defineModule({
       return [...own, ...(await manager.conversations(req.user.id))];
     });
 
+    /** Gruppen, aus denen man entfernt wurde („Zugriff entzogen“) */
+    app.get('/conversations/revoked', async (req) => chatStore.revoked(req.user.id));
+    app.delete<IdParams>('/conversations/revoked/:id', async (req) => {
+      chatStore.dismissRevoked(req.user.id, req.params.id);
+      return { ok: true };
+    });
+
     app.post('/conversations', async (req) => {
       const body = parse(createSchema, req.body);
       if (body.connectionId) {
@@ -449,7 +456,7 @@ export default defineModule({
       notExternal(id);
       const before = chatStore.memberIds(id);
       const { deleted, message } = chatStore.removeMember(id, req.user.id, userId);
-      publishTo([userId], { type: 'chat.conversation', conversationId: id, removed: true });
+      publishTo([userId], { type: 'chat.conversation', conversationId: id, removed: true, revoked: userId !== req.user.id });
       // Laufender Anruf: Entfernte sofort hinauswerfen (ihr LiveKit-Token gilt sonst weiter)
       callHooks.membersChanged?.(id);
       if (deleted) {

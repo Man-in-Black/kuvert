@@ -15,6 +15,7 @@ import {
   type ChatInviteCreated,
   type ChatMessage,
   type ChatMessagePage,
+  type ChatRevokedConversation,
   type ChatSettings,
   type ChatUser,
 } from '@kuvert/shared';
@@ -25,6 +26,7 @@ export const chatKeys = {
   all: ['chat'] as const,
   users: ['chat', 'users'] as const,
   conversations: ['chat', 'conversations'] as const,
+  revoked: ['chat', 'revoked'] as const,
   messages: (id: string) => ['chat', 'messages', id] as const,
   search: (q: string) => ['chat', 'search', q] as const,
   connections: ['chat', 'connections'] as const,
@@ -121,6 +123,11 @@ export function useConversations() {
   return useQuery({ queryKey: chatKeys.conversations, queryFn: () => api<ChatConversation[]>('/chat/conversations'), staleTime: 5 * 60_000 });
 }
 
+/** Gruppen, aus denen man entfernt wurde – bleiben als „Zugriff entzogen“ in der Liste, bis man sie ausblendet */
+export function useRevokedConversations() {
+  return useQuery({ queryKey: chatKeys.revoked, queryFn: () => api<ChatRevokedConversation[]>('/chat/conversations/revoked'), staleTime: 5 * 60_000 });
+}
+
 /** Ungelesene Nachrichten aller nicht stummgeschalteten Unterhaltungen (Badge in der Navigation) */
 export function useUnreadTotal(): number {
   const { data } = useConversations();
@@ -184,6 +191,7 @@ export const chatApi = {
   addMembers: (id: string, userIds: string[]) => api<ChatConversation>(`/chat/conversations/${encodeURIComponent(id)}/members`, { body: { userIds } }),
   setRole: (id: string, userId: string, role: 'owner' | 'member') =>
     api<ChatConversation>(`/chat/conversations/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, { method: 'PATCH', body: { role } }),
+  dismissRevoked: (id: string) => api(`/chat/conversations/revoked/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   removeMember: (id: string, userId: string) => api(`/chat/conversations/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
   send: (id: string, body: string, opts: { replyToId?: string | null; uploadIds?: string[] } = {}) =>
     api<ChatMessage>(`/chat/conversations/${encodeURIComponent(id)}/messages`, { body: { body, ...opts } }),

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowDownUp, BellOff, ChevronDown, MessageSquarePlus, MessagesSquare, Phone, Search, Star, Users, UserRound, Zap } from 'lucide-react';
-import type { ChatCategory, ChatConversation, ChatUser } from '@kuvert/shared';
+import { ArrowDownUp, BellOff, ChevronDown, Lock, X, MessageSquarePlus, MessagesSquare, Phone, Search, Star, Users, UserRound, Zap } from 'lucide-react';
+import type { ChatCategory, ChatConversation, ChatRevokedConversation, ChatUser } from '@kuvert/shared';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { Button, Dropdown, EmptyState, IconButton, Input, Spinner } from '@/components/ui';
 import { api, errorMessage } from '@/lib/api';
@@ -13,6 +13,8 @@ import { useAppInfo, useFeature } from '@/lib/queries';
 import { GuestBadge } from '@/components/GuestBadge';
 import { startAdhocMeeting } from '@/features/meet/store';
 import {
+  chatApi,
+  chatKeys,
   chatPath,
   conversationGuest,
   conversationTitle,
@@ -24,6 +26,7 @@ import {
   useConnections,
   useConversations,
   useMe,
+  useRevokedConversations,
   useTyping,
   useUserMap,
 } from './api';
@@ -195,6 +198,14 @@ export function ConversationList({
       });
   }, [list, q, users, me, source]);
 
+  // Gruppen, aus denen man entfernt wurde: nur noch als Hinweis, gehören zum Kuvert-Chat
+  const { data: revokedAll } = useRevokedConversations();
+  const revoked = useMemo(() => {
+    const term = q.trim().toLocaleLowerCase('de');
+    if (source !== 'all' && source !== 'kuvert') return [];
+    return (revokedAll ?? []).filter((r) => !term || (r.name ?? '').toLocaleLowerCase('de').includes(term));
+  }, [revokedAll, q, source]);
+
   /** Ungelesene je Filter (ohne stummgeschaltete), für die Zähler an den Dienst-Filtern */
   const unreadBySource = useMemo(() => {
     const counts = new Map<string, number>();
@@ -272,7 +283,7 @@ export function ConversationList({
           items={[
             { label: 'Neue Direktnachricht', icon: <UserRound />, onClick: () => onNew('direct') },
             ...(isGuest ? [] : [{ label: 'Neue Gruppe', icon: <Users />, onClick: () => onNew('group') }]),
-            ...(meetEnabled
+            ...(meetEnabled && !isGuest
               ? [{ divider: true, label: '' }, { label: 'Spontanmeeting starten', icon: <Zap />, onClick: () => void startAdhocMeeting({ video: true }) }]
               : []),
           ]}
@@ -319,7 +330,7 @@ export function ConversationList({
           </div>
         ) : error ? (
           <div className="p-4 text-sm text-danger">{errorMessage(error)}</div>
-        ) : !list?.length ? (
+        ) : !list?.length && !revoked.length ? (
           <EmptyState icon={<MessagesSquare />} title="Noch keine Unterhaltungen">
             <Button variant="primary" size="sm" className="mt-2" icon={<MessageSquarePlus className="h-4 w-4" />} onClick={() => onNew('direct')}>
               Unterhaltung starten
@@ -352,7 +363,15 @@ export function ConversationList({
                 </div>
               );
             })}
-            {q.trim() && !filtered.length && <div className="px-3 py-4 text-center text-sm text-muted">Keine passende Unterhaltung</div>}
+            {revoked.length > 0 && (
+              <div className="mt-1.5">
+                <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Zugriff entzogen</div>
+                {revoked.map((r) => (
+                  <RevokedRow key={r.id} r={r} />
+                ))}
+              </div>
+            )}
+            {q.trim() && !filtered.length && !revoked.length && <div className="px-3 py-4 text-center text-sm text-muted">Keine passende Unterhaltung</div>}
           </>
         )}
 
@@ -437,6 +456,35 @@ function Highlight({ text, term }: { text: string; term: string }) {
       <mark className="rounded bg-warning/25 px-0.5 text-fg">{text.slice(idx, idx + term.length)}</mark>
       {text.slice(idx + term.length)}
     </>
+  );
+}
+
+/** Gruppe, aus der man entfernt wurde: nicht mehr zu öffnen, nur ausblenden */
+function RevokedRow({ r }: { r: ChatRevokedConversation }) {
+  const qc = useQueryClient();
+  const dismiss = () => {
+    qc.setQueryData<ChatRevokedConversation[]>(chatKeys.revoked, (l) => l?.filter((x) => x.id !== r.id));
+    chatApi.dismissRevoked(r.id).catch(() => void qc.invalidateQueries({ queryKey: chatKeys.revoked }));
+  };
+  return (
+    <div
+      className="group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 opacity-70"
+      title="Du wurdest aus dieser Gruppe entfernt und kannst sie nicht mehr öffnen"
+    >
+      <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-full bg-surface-2 text-muted ring-1 ring-border">
+        <Lock className="h-4 w-4" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex items-baseline gap-2">
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-muted">{r.name || 'Gruppe'}</span>
+          <span className="shrink-0 text-[11px] text-subtle">{formatListDate(r.revokedAt)}</span>
+        </span>
+        <span className="mt-0.5 block truncate text-[13px] text-subtle">Zugriff entzogen</span>
+      </span>
+      <IconButton label="Ausblenden" size="icon-sm" onClick={dismiss}>
+        <X className="h-4 w-4" />
+      </IconButton>
+    </div>
   );
 }
 

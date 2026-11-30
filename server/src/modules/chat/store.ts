@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ChatAttachment, ChatCall, ChatConversation, ChatInvite, ChatMember, ChatMessage, ChatReaction, ChatSystemEvent, ChatUser } from '@kuvert/shared';
+import type { ChatAttachment, ChatCall, ChatConversation, ChatInvite, ChatMember, ChatMessage, ChatReaction, ChatRevokedConversation, ChatSystemEvent, ChatUser } from '@kuvert/shared';
 import { mentionHandle } from '@kuvert/shared';
 import { config } from '../../config.js';
 import { randomId, uuid } from '../../core/crypto.js';
@@ -96,6 +96,20 @@ export const migrations = [
         used_by TEXT REFERENCES users(id) ON DELETE SET NULL
       );
       CREATE INDEX chat_invites_creator ON chat_invites(created_by);
+    `,
+  },
+  {
+    // Aus einer Gruppe entfernt: bleibt beim Betroffenen als „Zugriff entzogen“ in der Liste, bis er es ausblendet
+    id: 'chat-003-revoked',
+    sql: `
+      CREATE TABLE chat_revoked (
+        conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT,
+        revoked_at TEXT NOT NULL DEFAULT (${ISO_NOW}),
+        PRIMARY KEY (conversation_id, user_id)
+      );
+      CREATE INDEX chat_revoked_user ON chat_revoked(user_id);
     `,
   },
 ];
@@ -523,6 +537,8 @@ export const chatStore = {
       const maxSeq = this.maxSeq(conversationId);
       const ins = db().prepare('INSERT INTO chat_members (conversation_id, user_id, role, last_read_seq) VALUES (?, ?, ?, ?)');
       for (const id of added) ins.run(conversationId, id, 'member', maxSeq);
+      const unrevoke = db().prepare('DELETE FROM chat_revoked WHERE conversation_id = ? AND user_id = ?');
+      for (const id of added) unrevoke.run(conversationId, id);
       message = this.addSystemMessage(conversationId, { action: 'added', actorId, userIds: added });
     })();
     return { added, message };
@@ -546,6 +562,11 @@ export const chatStore = {
     let message: ChatMessage | null = null;
     db().transaction(() => {
       db().prepare('DELETE FROM chat_members WHERE conversation_id = ? AND user_id = ?').run(conversationId, targetId);
+      if (!leaving) {
+        db()
+          .prepare(`INSERT OR REPLACE INTO chat_revoked (conversation_id, user_id, name, revoked_at) VALUES (?, ?, ?, ${ISO_NOW})`)
+          .run(conversationId, targetId, c.name);
+      }
       const rest = db().prepare('SELECT * FROM chat_members WHERE conversation_id = ? ORDER BY joined_at').all(conversationId) as MemberRow[];
       if (!rest.length) {
         this.deleteConversation(conversationId);
@@ -565,6 +586,22 @@ export const chatStore = {
       message = this.addSystemMessage(conversationId, leaving ? { action: 'left', actorId } : { action: 'removed', actorId, userIds: [targetId] });
     })();
     return { deleted, message };
+  },
+
+  /** Gruppen, aus denen der Benutzer entfernt wurde (Name zum Zeitpunkt der Entfernung) */
+  revoked(userId: string): ChatRevokedConversation[] {
+    return (
+      db().prepare('SELECT conversation_id, name, revoked_at FROM chat_revoked WHERE user_id = ? ORDER BY revoked_at DESC').all(userId) as {
+        conversation_id: string;
+        name: string | null;
+        revoked_at: string;
+      }[]
+    ).map((r) => ({ id: r.conversation_id, name: r.name, revokedAt: r.revoked_at }));
+  },
+
+  /** Hinweis „Zugriff entzogen“ ausblenden */
+  dismissRevoked(userId: string, conversationId: string) {
+    db().prepare('DELETE FROM chat_revoked WHERE conversation_id = ? AND user_id = ?').run(conversationId, userId);
   },
 
   setRole(conversationId: string, actorId: string, targetId: string, role: 'owner' | 'member') {

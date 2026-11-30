@@ -167,7 +167,7 @@ export type ServerEvent =
   /* Team-Chat */
   | { type: 'chat.message'; conversationId: string; message: ChatMessage }
   | { type: 'chat.message.updated'; conversationId: string; message: ChatMessage }
-  | { type: 'chat.conversation'; conversationId: string; removed?: boolean }
+  | { type: 'chat.conversation'; conversationId: string; removed?: boolean; revoked?: boolean }
   | { type: 'chat.read'; conversationId: string; userId: string; seq: number }
   | { type: 'chat.typing'; conversationId: string; userId: string }
   | { type: 'chat.presence'; userId: string; online: boolean; presence?: ChatPresence }
