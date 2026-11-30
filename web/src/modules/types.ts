@@ -25,6 +25,11 @@ export interface NavItem {
   /** React-Hook, der eine Zahl für ein Badge liefert (z. B. ungelesene Chatnachrichten); 0 = kein Badge */
   useBadge?: () => number;
   /**
+   * Ziel beim Wechsel aus einem anderen Bereich (z. B. zuletzt offener Mailordner); null = `/${path}`.
+   * Ist der Bereich schon offen, führt der Eintrag weiter auf `/${path}`.
+   */
+  lastPath?: () => string | null;
+  /**
    * Statusanzeige (z. B. laufender Timer), rendert null, wenn nichts anliegt:
    * 'rail' = unter dem Eintrag in der ausgeklappten Leiste, 'dot' = Markierung am Symbol der
    * eingeklappten Leiste, 'icon' = Markierung am Symbol der mobilen Navigation

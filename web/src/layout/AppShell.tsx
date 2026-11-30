@@ -1,5 +1,5 @@
 import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
-import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { NavLink, Navigate, Route, Routes, useLocation, useMatch, useNavigate, type LinkProps } from 'react-router-dom';
 import { ChevronsLeft, ChevronsRight, MoreHorizontal, Search, X } from 'lucide-react';
 import { useAppInfo } from '@/lib/queries';
 import { cn } from '@/lib/utils';
@@ -247,11 +247,30 @@ function Sidebar({ main, system, collapsed, onToggle }: { main: NavItem[]; syste
   );
 }
 
+/**
+ * Klick auf einen Navigationseintrag: aus einem anderen Bereich kommend zur zuletzt offenen
+ * Ansicht des Moduls (NavItem.lastPath), sonst auf die Startseite des Bereichs.
+ * Klicks mit Modifikatortaste (neuer Tab o. Ä.) bleiben beim normalen Link.
+ */
+function useNavClick(item: NavItem): LinkProps['onClick'] {
+  const navigate = useNavigate();
+  const inArea = useMatch({ path: `/${item.path}`, end: false });
+  return (e) => {
+    if (!item.lastPath || inArea || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const to = item.lastPath();
+    if (!to) return;
+    e.preventDefault();
+    navigate(to);
+  };
+}
+
 function RailLink({ item, collapsed }: { item: NavItem; collapsed: boolean }) {
+  const onClick = useNavClick(item);
   return (
     <>
       <NavLink
         to={`/${item.path}`}
+        onClick={onClick}
         title={collapsed ? item.label : undefined}
         className={({ isActive }) =>
           cn(
@@ -324,6 +343,33 @@ function NavBadge({ useCount, variant }: { useCount: () => number; variant: 'pil
 
 /* ═════════════════════════════ Mobile Leiste unten ═════════════════════════════ */
 
+function MobileNavLink({ item: n }: { item: NavItem }) {
+  const onClick = useNavClick(n);
+  return (
+    <NavLink
+      to={`/${n.path}`}
+      onClick={onClick}
+      className={({ isActive }) => cn('flex flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium', isActive ? 'text-primary' : 'text-muted')}
+    >
+      <span className="relative">
+        <n.icon className="h-5 w-5" />
+        {n.useBadge && <NavBadge useCount={n.useBadge} variant="icon" />}
+        {n.Status && <n.Status variant="icon" />}
+      </span>
+      {n.label}
+    </NavLink>
+  );
+}
+
+function MoreNavLink({ item, className, children }: { item: NavItem; className: string; children: ReactNode }) {
+  const onClick = useNavClick(item);
+  return (
+    <NavLink to={`/${item.path}`} onClick={onClick} className={className}>
+      {children}
+    </NavLink>
+  );
+}
+
 function MobileNav({ main, system }: { main: NavItem[]; system: NavItem[] }) {
   const [more, setMore] = useState(false);
   const location = useLocation();
@@ -339,20 +385,7 @@ function MobileNav({ main, system }: { main: NavItem[]; system: NavItem[] }) {
     <>
       <nav className="fixed inset-x-0 bottom-0 z-30 flex h-[calc(60px+env(safe-area-inset-bottom))] items-stretch border-t border-border bg-surface/90 px-1 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl md:hidden">
         {primary.map((n) => (
-          <NavLink
-            key={n.path}
-            to={`/${n.path}`}
-            className={({ isActive }) =>
-              cn('flex flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium', isActive ? 'text-primary' : 'text-muted')
-            }
-          >
-            <span className="relative">
-              <n.icon className="h-5 w-5" />
-              {n.useBadge && <NavBadge useCount={n.useBadge} variant="icon" />}
-              {n.Status && <n.Status variant="icon" />}
-            </span>
-            {n.label}
-          </NavLink>
+          <MobileNavLink key={n.path} item={n} />
         ))}
         <button type="button" onClick={() => setMore(true)} className="flex flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-muted">
           <MoreHorizontal className="h-5 w-5" />
@@ -375,14 +408,14 @@ function MobileNav({ main, system }: { main: NavItem[]; system: NavItem[] }) {
             </div>
             <div className="grid grid-cols-4 gap-2">
               {rest.map((n) => (
-                <NavLink key={n.path} to={`/${n.path}`} className="flex flex-col items-center gap-1.5 rounded-xl p-3 text-xs text-fg hover:bg-hover">
+                <MoreNavLink key={n.path} item={n} className="flex flex-col items-center gap-1.5 rounded-xl p-3 text-xs text-fg hover:bg-hover">
                   <span className="relative flex h-10 w-10 items-center justify-center rounded-xl bg-surface-2">
                     <n.icon className="h-5 w-5 text-muted" />
                     {n.useBadge && <NavBadge useCount={n.useBadge} variant="icon" />}
                     {n.Status && <n.Status variant="icon" />}
                   </span>
                   {n.label}
-                </NavLink>
+                </MoreNavLink>
               ))}
               {actions.map((a) => (
                 <button

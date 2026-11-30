@@ -53,6 +53,7 @@ import { useMailActions } from './actions';
 import { decodeMessageRef, encodeMessageRef } from './links';
 import { openComposer } from './compose/store';
 import { openMessageWindow } from './message-window';
+import { rememberMailView } from './last-view';
 
 /** Filter „Wichtig“: höchstens so viele Seiten (à 50) nachladen */
 const IMPORTANT_MAX_PAGES = 6;
@@ -80,6 +81,9 @@ export function MailPage() {
   const rawPrio = params.get('prio') as PriorityFilter | null;
   const prioFilter = triageFeature && rawPrio && rawPrio in PRIORITY_FILTER_LABELS ? rawPrio : null;
   const q = params.get('q') ?? '';
+
+  // Ansicht merken, damit „Mail“ in der Navigation später hierher zurückführt
+  useEffect(() => rememberMailView(loc.pathname, loc.search), [loc.pathname, loc.search]);
 
   /* ───────────── Ansicht aus URL ───────────── */
   const seg = loc.pathname.replace(/^\/mail\/?/, '').split('/');

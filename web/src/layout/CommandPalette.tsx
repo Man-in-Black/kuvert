@@ -87,7 +87,7 @@ export function CommandPalette() {
       list.push({ id: `act-${a.id}`, group: 'Aktionen', label: a.label, icon: <a.icon />, keywords: a.keywords, run: a.run });
     }
     for (const n of mods.flatMap((m) => m.nav ?? []).sort((a, b) => a.order - b.order)) {
-      list.push({ id: `nav-${n.path}`, group: 'Gehe zu', label: n.label, icon: <n.icon />, run: go(`/${n.path}`) });
+      list.push({ id: `nav-${n.path}`, group: 'Gehe zu', label: n.label, icon: <n.icon />, run: () => navigate(n.lastPath?.() ?? `/${n.path}`) });
     }
     for (const s of mods.flatMap((m) => m.settings ?? []).sort((a, b) => a.order - b.order)) {
       list.push({
