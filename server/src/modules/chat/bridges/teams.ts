@@ -22,6 +22,7 @@ import type { AccountService } from '../../../core/accounts.js';
 import { GraphClient, enc, qs } from '../../microsoft/graph.js';
 import { BridgeBase, type BinaryFile, type BridgeHost, type ChatBridge, type ConnectionRecord } from './common.js';
 import { fetchGif, gifName, isGifUrl, sniffImage } from './gif.js';
+import { OneDriveProvider } from '../../microsoft/storage.js';
 
 /* ───────────────────────────── Typen der API ───────────────────────────── */
 
@@ -142,7 +143,7 @@ function teamsPresence(availability: string | undefined): ChatPresence {
   }
 }
 
-const CAPS: ChatCapabilities = { edit: true, delete: true, react: true, reply: true, files: false, typing: false, readReceipts: false, manage: false, calls: true };
+const CAPS: ChatCapabilities = { edit: true, delete: true, react: true, reply: true, files: true, typing: false, readReceipts: false, manage: false, calls: true };
 
 /** Ältere Teams-Reaktionen tragen Namen statt Emojis */
 const LEGACY_REACTIONS: Record<string, string> = { like: '👍', heart: '❤️', laugh: '😆', surprised: '😮', sad: '😢', angry: '😡' };
@@ -299,6 +300,46 @@ export function teamsHtmlToMarkdown(html: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return s;
+}
+
+/** Ordner der Teams-App für Dateien aus Chats (im OneDrive des Absenders) */
+const CHAT_FILES_FOLDER = 'Microsoft Teams Chat Files';
+/** Bilder bis zu dieser Gesamtgröße eingebettet senden (Graph-Anfragen sind auf ~4 MB begrenzt, Base64 +33 %) */
+const INLINE_MAX = 2.5 * 1024 * 1024;
+
+/** Dateiname, den OneDrive akzeptiert */
+function safeFileName(name: string): string {
+  const clean = name.replace(/["*:<>?/\\|#%]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 200);
+  return clean || 'Datei';
+}
+
+/** Pixelmaße von PNG, GIF und JPEG (für die Anzeige in Teams) */
+export function imageSize(d: Buffer): { w: number; h: number } | null {
+  if (d.length >= 24 && d[0] === 0x89 && d.subarray(1, 4).toString('latin1') === 'PNG') return { w: d.readUInt32BE(16), h: d.readUInt32BE(20) };
+  if (d.length >= 10 && d.subarray(0, 4).toString('latin1') === 'GIF8') return { w: d.readUInt16LE(6), h: d.readUInt16LE(8) };
+  if (d.length >= 4 && d[0] === 0xff && d[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < d.length) {
+      if (d[i] !== 0xff) return null;
+      const marker = d[i + 1]!;
+      if (marker === 0xff) {
+        i++;
+        continue;
+      }
+      const len = d.readUInt16BE(i + 2);
+      // SOF0–SOF15 außer DHT (C4), JPG (C8), DAC (CC)
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return { w: d.readUInt16BE(i + 7), h: d.readUInt16BE(i + 5) };
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+/** Anzeigegröße wie in der Teams-App (höchstens 400 × 400, Seitenverhältnis bleibt) */
+function scaled({ w, h }: { w: number; h: number }): { w: number; h: number } | null {
+  if (!w || !h) return null;
+  const f = Math.min(1, 400 / w, 400 / h);
+  return { w: Math.max(1, Math.round(w * f)), h: Math.max(1, Math.round(h * f)) };
 }
 
 function escapeHtml(s: string): string {
@@ -859,27 +900,107 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
     };
   }
 
+  /**
+   * Dateien wie die Teams-App senden: Bilder (bis INLINE_MAX zusammen) eingebettet als hostedContents,
+   * alles andere in den OneDrive-Ordner "Microsoft Teams Chat Files" und als Verweis-Anhang –
+   * die Chat-Mitglieder bekommen Leserechte (ohne Einladungsmail).
+   */
+  private async prepareFiles(chatId: string, files: BinaryFile[]) {
+    const hosted: { '@microsoft.graph.temporaryId': string; contentBytes: string; contentType: string }[] = [];
+    const attachments: GAttachment[] = [];
+    let images = '';
+    let tags = '';
+    let inlineBytes = 0;
+    const docs: BinaryFile[] = [];
+    for (const f of files) {
+      const type = sniffImage(f.data);
+      if (type && type !== 'image/webp' && inlineBytes + f.data.length <= INLINE_MAX) {
+        inlineBytes += f.data.length;
+        const id = String(hosted.length + 1);
+        hosted.push({ '@microsoft.graph.temporaryId': id, contentBytes: f.data.toString('base64'), contentType: type });
+        const dim = imageSize(f.data);
+        const size = dim ? scaled(dim) : null;
+        images += `<p><img src="../hostedContents/${id}/$value" alt="${escapeHtml(f.filename)}"${size ? ` width="${size.w}" height="${size.h}" style="width:${size.w}px; height:${size.h}px"` : ''}></p>`;
+      } else {
+        docs.push(f);
+      }
+    }
+    if (docs.length) {
+      const members = await this.call((g) => g.all<GMember>(`/chats/${enc(chatId)}/members`, undefined, 500)).catch(() => [] as GMember[]);
+      const recipients = members
+        .filter((m) => m.userId !== this.conn.remoteUserId && m.email)
+        .map((m) => ({ email: m.email! }))
+        .slice(0, 200);
+      const folderId = await this.chatFilesFolder();
+      for (const f of docs) {
+        const item = await this.call((g) => new OneDriveProvider(g, g.ctx).upload(folderId, safeFileName(f.filename), f.data, f.contentType));
+        const meta = await this.call((g) => g.json<{ eTag?: string; webUrl?: string; name?: string }>(`/me/drive/items/${enc(item.id)}${qs({ $select: 'eTag,webUrl,name' })}`));
+        const guid = /\{?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\}?/i.exec(meta.eTag ?? '')?.[1];
+        if (!guid || !meta.webUrl) throw new AppError(502, 'teams_file', `„${f.filename}“ wurde hochgeladen, aber OneDrive lieferte keine Kennung`);
+        if (recipients.length) {
+          await this.call((g) =>
+            g.raw(`/me/drive/items/${enc(item.id)}/invite`, {
+              method: 'POST',
+              retries: 1,
+              body: { recipients, requireSignIn: true, sendInvitation: false, roles: ['read'] },
+            }),
+          ).catch((err) => this.host.log.warn({ err, chatId }, 'Teams: Freigabe der Chat-Datei für die Mitglieder fehlgeschlagen'));
+        }
+        attachments.push({ id: guid, contentType: 'reference', contentUrl: meta.webUrl, name: meta.name ?? f.filename });
+        tags += `<attachment id="${guid}"></attachment>`;
+      }
+    }
+    return { hosted, attachments, images, tags };
+  }
+
+  /** ID des OneDrive-Ordners, in den auch die Teams-App Chat-Dateien legt (wird bei Bedarf angelegt) */
+  private async chatFilesFolder(): Promise<string> {
+    const path = `/me/drive/root:/${enc(CHAT_FILES_FOLDER)}`;
+    try {
+      return (await this.call((g) => g.json<{ id: string }>(`${path}${qs({ $select: 'id' })}`))).id;
+    } catch (err) {
+      if (!(err instanceof AppError) || err.status !== 404) throw err;
+    }
+    const created = await this.call((g) =>
+      g.json<{ id: string }>('/me/drive/root/children', {
+        method: 'POST',
+        body: { name: CHAT_FILES_FOLDER, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' },
+      }),
+    ).catch(async (err) => {
+      // Gleichzeitig angelegt → vorhandenen Ordner nehmen
+      if (err instanceof AppError && err.status === 409) return this.call((g) => g.json<{ id: string }>(`${path}${qs({ $select: 'id' })}`));
+      throw err;
+    });
+    return created.id;
+  }
+
   async send(chatId: string, input: { body: string; replyTo?: string | null; files: BinaryFile[] }): Promise<ChatMessage> {
-    if (input.files.length) throw new BadRequestError('Dateien können in Teams-Chats aus Kuvert noch nicht gesendet werden');
     this.markHot(chatId);
     const { html, mentions } = await this.withMentions(chatId, markdownToTeamsHtml(input.body));
-    const extra = mentions.length ? { mentions } : {};
+    const files = input.files.length ? await this.prepareFiles(chatId, input.files) : null;
+    const content = `${html}${files?.images ?? ''}${files?.tags ?? ''}`;
+    const extra = {
+      ...(mentions.length ? { mentions } : {}),
+      ...(files?.hosted.length ? { hostedContents: files.hosted } : {}),
+    };
+    const fileAtt = files?.attachments ?? [];
     let sent: GMessage;
     const ref = input.replyTo ? await this.getMessage(chatId, input.replyTo).then((m) => this.reply(m)).catch(() => null) : null;
-    try {
-      sent = await this.call((g) =>
+    const post = (body: string, attachments: GAttachment[]) =>
+      this.call((g) =>
         g.json<GMessage>(`/chats/${enc(chatId)}/messages`, {
           method: 'POST',
           retries: 1,
-          body: { body: { contentType: 'html', content: `${ref?.tag ?? ''}${html}` }, ...extra, ...(ref ? { attachments: [ref.attachment] } : {}) },
+          timeoutMs: 120_000,
+          body: { body: { contentType: 'html', content: body }, ...extra, ...(attachments.length ? { attachments } : {}) },
         }),
       );
+    try {
+      sent = await post(`${ref?.tag ?? ''}${content}`, ref ? [ref.attachment, ...fileAtt] : fileAtt);
     } catch (err) {
       if (!ref || !(err instanceof AppError) || err.status !== 400) throw err;
       // Zitat abgelehnt → ohne Bezug senden
-      sent = await this.call((g) =>
-        g.json<GMessage>(`/chats/${enc(chatId)}/messages`, { method: 'POST', retries: 1, body: { body: { contentType: 'html', content: html }, ...extra } }),
-      );
+      sent = await post(content, fileAtt);
     }
     const st = this.state.get(chatId);
     if (st) {
@@ -922,8 +1043,8 @@ export class TeamsBridge extends BridgeBase implements ChatBridge {
 
   async edit(chatId: string, messageId: string, body: string): Promise<ChatMessage> {
     const cur = await this.getMessage(chatId, messageId);
-    // Zitat beim Bearbeiten erhalten
-    const keep = (cur.body?.content ?? '').match(/<attachment\b[^>]*><\/attachment>/gi)?.join('') ?? '';
+    // Zitat, Datei-Anhänge und eingebettete Bilder beim Bearbeiten erhalten
+    const keep = (cur.body?.content ?? '').match(/<attachment\b[^>]*><\/attachment>|<img\b[^>]*hostedContents\/[^>]*>/gi)?.join('') ?? '';
     await this.call((g) =>
       g.raw(`/chats/${enc(chatId)}/messages/${enc(messageId)}`, {
         method: 'PATCH',
