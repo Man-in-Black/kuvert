@@ -59,10 +59,12 @@ export function useArchiverSearch(q: ArchiverSearchQuery, enabled: boolean) {
   });
 }
 
+export const fetchArchiverEmail = (id: number) => api<ArchiverEmailDetail>(`/mailarchiver/emails/${pathId(id)}`);
+
 export function useArchiverEmail(id: number | undefined) {
   return useQuery({
     queryKey: ak.email(id ?? 0),
-    queryFn: () => api<ArchiverEmailDetail>(`/mailarchiver/emails/${pathId(id!)}`),
+    queryFn: () => fetchArchiverEmail(id!),
     enabled: !!id,
     staleTime: 5 * 60_000,
   });

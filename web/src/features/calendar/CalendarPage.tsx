@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -18,10 +18,14 @@ import type {
   EventInput as FcEventInput,
 } from '@fullcalendar/core';
 import type { EventResizeDoneArg } from '@fullcalendar/interaction';
-import { addDays, addHours } from 'date-fns';
+import { addDays, addHours, format } from 'date-fns';
+import { de } from 'date-fns/locale';
 import {
   AlertTriangle,
+  CalendarCheck,
   CalendarDays,
+  CalendarPlus,
+  CalendarRange,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -358,6 +362,44 @@ export default function CalendarPage() {
           ]),
     ];
   };
+  /**
+   * Rechtsklick auf eine freie Stelle: Datum (und in Wochen-/Tagesansicht die Uhrzeit) aus den
+   * data-Attributen der Zellen unter dem Mauszeiger lesen. Termine fangen den Rechtsklick vorher ab.
+   */
+  const slotMenu = (e: ReactMouseEvent, columnKey?: string) => {
+    const hits = document.elementsFromPoint(e.clientX, e.clientY) as HTMLElement[];
+    if (hits.some((el) => el.closest('.fc-event, .fc-more-link, .fc-popover'))) return;
+    const dayCell = hits.find((el) => el.matches('.fc-daygrid-day[data-date], .fc-timegrid-col[data-date], .fc-day[data-date]'));
+    const date = dayCell?.dataset.date;
+    if (!date) return;
+    const time = hits.find((el) => el.matches('.fc-timegrid-slot-lane[data-time]'))?.dataset.time;
+    const allDay = !time || !!dayCell.closest('.fc-daygrid-body');
+    const start = allDay ? new Date(`${date}T00:00:00`) : new Date(`${date}T${time}`);
+    if (Number.isNaN(start.getTime())) return;
+    const target = columnKey && !calendarMap.get(columnKey)?.readOnly ? columnKey : writableDefault;
+    const create = (allDayEvent: boolean) => {
+      setDetail(null);
+      setEditor(
+        allDayEvent
+          ? { start: new Date(`${date}T00:00:00`), end: addDays(new Date(`${date}T00:00:00`), 1), allDay: true, calendarKey: target }
+          : { start, end: addHours(start, 1), allDay: false, calendarKey: target },
+      );
+    };
+    const dayLabel = format(start, 'EEEE, d. MMMM', { locale: de });
+    ctx.open(e, [
+      ...(target
+        ? [
+            ...(allDay ? [] : [{ label: `Neuer Termin um ${format(start, 'HH:mm')}`, icon: <Plus />, onClick: () => create(false) }]),
+            { label: allDay ? `Neuer Termin am ${dayLabel}` : 'Neuer ganztägiger Termin', icon: <CalendarPlus />, onClick: () => create(true) },
+          ]
+        : [{ label: 'Kein beschreibbarer Kalender', disabled: true }]),
+      { divider: true, label: '' },
+      ...(view !== 'timeGridDay' ? [{ label: `Tagesansicht: ${dayLabel}`, icon: <CalendarDays />, onClick: () => changeView('timeGridDay', start) }] : []),
+      ...(view !== 'timeGridWeek' ? [{ label: 'Wochenansicht', icon: <CalendarRange />, onClick: () => changeView('timeGridWeek', start) }] : []),
+      { label: 'Heute', icon: <CalendarCheck />, onClick: () => forEachApi((a) => a.today()) },
+    ]);
+  };
+
   // FullCalendar hängt den Listener einmal pro Element an – der Ref liefert immer den aktuellen Stand
   const eventMenuRef = useRef<(e: MouseEvent, ev: CalendarEvent) => void>(() => undefined);
   eventMenuRef.current = (e, ev) => ctx.open(e, () => eventMenu(ev));
@@ -606,7 +648,7 @@ export default function CalendarPage() {
               .
             </EmptyState>
           ) : mode === 'overlay' ? (
-            <div className="kuvert-cal h-full">
+            <div className="kuvert-cal h-full" onContextMenu={(e) => slotMenu(e)}>
               <FullCalendar
                 key="overlay"
                 ref={registerApi('overlay')}
@@ -635,7 +677,7 @@ export default function CalendarPage() {
                       <span className="truncate text-sm font-medium">{cal.name}</span>
                       <span className="truncate text-xs text-muted">{acc?.name}</span>
                     </div>
-                    <div className="kuvert-cal min-h-0 flex-1">
+                    <div className="kuvert-cal min-h-0 flex-1" onContextMenu={(e) => slotMenu(e, key)}>
                       <FullCalendar
                         ref={registerApi(key)}
                         {...baseOptions}

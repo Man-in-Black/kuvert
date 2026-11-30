@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FolderOpen,
   LayoutGrid,
   Link2,
   List,
@@ -18,7 +19,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { StorageItem } from '@kuvert/shared';
-import { Button, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Select, Spinner } from '@/components/ui';
+import { Button, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Select, Spinner, copyText, useContextMenu, type MenuItem } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
 import { useAccountsWith } from '@/lib/queries';
 import { cn, escapeHtml, openExternal } from '@/lib/utils';
@@ -64,6 +65,7 @@ export default function FilesPage() {
   const [dragOver, setDragOver] = useState(false);
   const [shareFor, setShareFor] = useState<StorageItem | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const ctx = useContextMenu();
   const uploadSeq = useRef(0);
 
   const changeView = (v: 'list' | 'grid') => {
@@ -134,6 +136,28 @@ export default function FilesPage() {
       </EmptyState>
     );
   }
+
+  const itemMenu = (item: StorageItem): MenuItem[] => [
+    ...(item.isFolder
+      ? [{ label: 'Öffnen', icon: <FolderOpen />, onClick: () => nav.open(item) }]
+      : [
+          { label: 'Herunterladen', icon: <Download />, onClick: () => triggerDownload(downloadUrl(nav.accountId!, item.id)) },
+          { label: 'Per Mail senden', icon: <Mail />, onClick: () => void sendByMail(item) },
+          { label: 'Freigabelink erstellen', icon: <Share2 />, onClick: () => setShareFor(item) },
+        ]),
+    ...(item.webUrl ? [{ label: 'Im Browser öffnen', icon: <ExternalLink />, onClick: () => openExternal(item.webUrl) }] : []),
+    { divider: true, label: '' },
+    { label: 'Namen kopieren', icon: <Copy />, onClick: () => void copyText(item.name, 'Name kopiert') },
+    ...(item.path ? [{ label: 'Pfad kopieren', icon: <Copy />, onClick: () => void copyText(item.path!, 'Pfad kopiert') }] : []),
+    ...(item.webUrl ? [{ label: 'Link kopieren', icon: <Link2 />, onClick: () => void copyText(item.webUrl!, 'Link kopiert') }] : []),
+  ];
+  /** Rechtsklick auf freie Fläche der Liste */
+  const areaMenu = (): MenuItem[] => [
+    { label: 'Dateien hochladen …', icon: <Upload />, disabled: !!nav.debouncedSearch, onClick: () => fileInput.current?.click() },
+    { label: 'Aktualisieren', icon: <RefreshCw />, onClick: () => void refresh() },
+    { divider: true, label: '' },
+    { label: view === 'list' ? 'Als Kacheln anzeigen' : 'Als Liste anzeigen', icon: view === 'list' ? <LayoutGrid /> : <List />, onClick: () => changeView(view === 'list' ? 'grid' : 'list') },
+  ];
 
   const actions = (item: StorageItem) =>
     item.isFolder ? (
@@ -230,7 +254,7 @@ export default function FilesPage() {
         <Breadcrumbs crumbs={nav.crumbs} onGo={nav.goTo} searching={!!nav.debouncedSearch} />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="min-h-0 flex-1 overflow-auto" onContextMenu={(e) => ctx.open(e, areaMenu)}>
         <StorageItemList
           accountId={nav.accountId}
           folderId={nav.folderId}
@@ -239,6 +263,10 @@ export default function FilesPage() {
           selectedIds={selected ? new Set([selected]) : undefined}
           onItemClick={(item) => (item.isFolder ? nav.open(item) : setSelected(item.id))}
           onItemDoubleClick={(item) => !item.isFolder && triggerDownload(downloadUrl(nav.accountId!, item.id))}
+          onItemContextMenu={(e, item) => {
+            if (!item.isFolder) setSelected(item.id);
+            ctx.open(e, () => itemMenu(item));
+          }}
           renderActions={actions}
           emptyHint="Dateien hierher ziehen, um sie hochzuladen."
         />
@@ -271,6 +299,7 @@ export default function FilesPage() {
         </div>
       )}
 
+      {ctx.menu}
       {shareFor && nav.accountId && <ShareDialog accountId={nav.accountId} item={shareFor} onClose={() => setShareFor(null)} />}
     </div>
   );

@@ -19,6 +19,30 @@ import { stripRemoteResources } from '@/components/editor/remote-content';
 import { Avatar, Badge, Button, EmptyState, IconButton, Skeleton } from '@/components/ui';
 import { attachmentUrl, emlUrl, formatArchiveDate, useArchiverEmail } from './api';
 
+/* ───────────────────────────── Antworten / Weiterleiten ───────────────────────────── */
+
+const stripPrefix = (s: string) => s.replace(/^((re|aw|fw|fwd|wg)\s*:\s*)+/i, '');
+
+/** Antwort mit Zitat (externe Inhalte entfernt) – auch vom Rechtsklick-Menü der Trefferliste genutzt */
+export function replyToArchived(msg: ArchiverEmailDetail) {
+  const body = msg.htmlBody?.trim() ? stripRemoteContent(prepareHtml(msg.htmlBody, false, false).html).html : textToHtml(msg.textBody ?? '');
+  openCompose({
+    to: msg.isOutgoing ? parseAddressList(msg.to) : parseAddressList(msg.from),
+    subject: `AW: ${stripPrefix(msg.subject)}`,
+    html: `<p></p><p>Am ${escapeHtml(formatArchiveDate(msg.sentDate, true))} schrieb ${escapeHtml(msg.from)}:</p><blockquote>${body}</blockquote>`,
+  });
+}
+
+/** Weiterleiten: die Originalnachricht als .eml-Anhang */
+export async function forwardArchived(msg: Pick<ArchiverEmailDetail, 'id' | 'subject' | 'sentDate'>) {
+  const up = await api<UploadInfo>(`/mailarchiver/emails/${pathId(msg.id)}/to-upload`, { method: 'POST' });
+  openCompose({
+    subject: `WG: ${stripPrefix(msg.subject)}`,
+    html: `<p></p><p>Weitergeleitete Nachricht aus dem Archiv: „${escapeHtml(msg.subject)}“ vom ${escapeHtml(formatArchiveDate(msg.sentDate, true))}</p>`,
+    attachments: [{ uploadId: up.id, filename: up.filename, contentType: up.contentType }],
+  });
+}
+
 /* ───────────────────────────── HTML-Aufbereitung ───────────────────────────── */
 
 function prepareHtml(html: string, allowRemote: boolean, forDisplay = true): { html: string; blocked: number } {
@@ -103,29 +127,12 @@ export function ArchiveMessage({ id, onClose }: { id: number; onClose?: () => vo
     return <EmptyState title="Nachricht nicht verfügbar">{errorMessage(error)}</EmptyState>;
   }
 
-  const quoteHtml = () => {
-    const body = msg.htmlBody?.trim() ? stripRemoteContent(prepareHtml(msg.htmlBody, false, false).html).html : textToHtml(msg.textBody ?? '');
-    return `<p></p><p>Am ${escapeHtml(formatArchiveDate(msg.sentDate, true))} schrieb ${escapeHtml(msg.from)}:</p><blockquote>${body}</blockquote>`;
-  };
-  const strip = (s: string) => s.replace(/^((re|aw|fw|fwd|wg)\s*:\s*)+/i, '');
-
-  const reply = () => {
-    openCompose({
-      to: msg.isOutgoing ? parseAddressList(msg.to) : parseAddressList(msg.from),
-      subject: `AW: ${strip(msg.subject)}`,
-      html: quoteHtml(),
-    });
-  };
+  const reply = () => replyToArchived(msg);
 
   const forward = async () => {
     setBusy('forward');
     try {
-      const up = await api<UploadInfo>(`/mailarchiver/emails/${pathId(msg.id)}/to-upload`, { method: 'POST' });
-      openCompose({
-        subject: `WG: ${strip(msg.subject)}`,
-        html: `<p></p><p>Weitergeleitete Nachricht aus dem Archiv: „${escapeHtml(msg.subject)}“ vom ${escapeHtml(formatArchiveDate(msg.sentDate, true))}</p>`,
-        attachments: [{ uploadId: up.id, filename: up.filename, contentType: up.contentType }],
-      });
+      await forwardArchived(msg);
     } catch (err) {
       toast.error(errorMessage(err));
     } finally {

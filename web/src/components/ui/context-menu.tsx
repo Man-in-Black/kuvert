@@ -46,7 +46,13 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
       role="menu"
       className="fixed z-[70] min-w-52 max-w-80 animate-scale-in overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-pop"
       style={{ left: pos.x, top: pos.y }}
-      onContextMenu={(e) => e.preventDefault()}
+      // Portal: React reicht Ereignisse sonst an die Zeile weiter, in der das Menü gerendert wird
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
     >
       {visible.map((it, i) =>
         it.divider ? (

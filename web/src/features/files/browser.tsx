@@ -1,7 +1,7 @@
 /**
  * Gemeinsame Bausteine für den Dateibrowser (Seite "Dateien" und Auswahldialog).
  */
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { format } from 'date-fns';
 import { de } from 'date-fns/locale';
 import {
@@ -163,6 +163,7 @@ export function StorageItemList({
   hideFiles,
   onItemClick,
   onItemDoubleClick,
+  onItemContextMenu,
   renderActions,
   emptyHint,
 }: {
@@ -175,6 +176,8 @@ export function StorageItemList({
   hideFiles?: boolean;
   onItemClick: (item: StorageItem) => void;
   onItemDoubleClick?: (item: StorageItem) => void;
+  /** Rechtsklick auf einen Eintrag */
+  onItemContextMenu?: (e: ReactMouseEvent, item: StorageItem) => void;
   renderActions?: (item: StorageItem) => ReactNode;
   emptyHint?: ReactNode;
 }) {
@@ -209,6 +212,7 @@ export function StorageItemList({
               tabIndex={0}
               onClick={() => onItemClick(item)}
               onDoubleClick={() => onItemDoubleClick?.(item)}
+              onContextMenu={onItemContextMenu ? (e) => onItemContextMenu(e, item) : undefined}
               onKeyDown={(e) => e.key === 'Enter' && onItemClick(item)}
               className={cn(
                 'group relative flex cursor-pointer flex-col items-center gap-2 rounded-lg border border-transparent p-3 text-center hover:bg-hover',
@@ -247,6 +251,7 @@ export function StorageItemList({
               key={item.id}
               onClick={() => onItemClick(item)}
               onDoubleClick={() => onItemDoubleClick?.(item)}
+              onContextMenu={onItemContextMenu ? (e) => onItemContextMenu(e, item) : undefined}
               className={cn(
                 'group cursor-pointer border-b border-border/60 hover:bg-hover',
                 selected && 'bg-primary-soft hover:bg-primary-soft',

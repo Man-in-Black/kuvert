@@ -11,6 +11,12 @@ import {
   ArrowUpRight,
   CalendarRange,
   ChevronLeft,
+  Copy,
+  Download,
+  Eye,
+  Forward,
+  Reply,
+  UserSearch,
   ChevronRight,
   Folder,
   FolderOpen,
@@ -21,11 +27,13 @@ import {
   X,
 } from 'lucide-react';
 import type { ArchiverAccount, ArchiverFolder, ArchiverSearchQuery } from '@kuvert/shared';
+import { toast } from 'sonner';
+import { useQueryClient } from '@tanstack/react-query';
 import { errorMessage } from '@/lib/api';
-import { cn, colorFromString } from '@/lib/utils';
-import { Avatar, Badge, Button, EmptyState, IconButton, Input, Kbd, Select, Skeleton, Tabs } from '@/components/ui';
-import { formatArchiveDate, useArchiverAccounts, useArchiverConfig, useArchiverFolders, useArchiverSearch, useArchiverStatus } from './api';
-import { ArchiveMessage } from './ArchiveMessage';
+import { cn, colorFromString, parseAddressList } from '@/lib/utils';
+import { Avatar, Badge, Button, EmptyState, IconButton, Input, Kbd, Select, Skeleton, Tabs, copyText, useContextMenu, type MenuItem } from '@/components/ui';
+import { ak, emlUrl, fetchArchiverEmail, formatArchiveDate, useArchiverAccounts, useArchiverConfig, useArchiverFolders, useArchiverSearch, useArchiverStatus } from './api';
+import { ArchiveMessage, forwardArchived, replyToArchived } from './ArchiveMessage';
 import { ArchiveSetupCard } from './ArchiveSettings';
 
 type Dir = 'all' | 'incoming' | 'outgoing';
@@ -70,6 +78,29 @@ function ArchiveBrowser() {
   const sort = params.get('sort') ?? 'sentDate:desc';
   const selected = params.get('id') ? Number(params.get('id')) : undefined;
   const [showFilters, setShowFilters] = useState(false);
+  const qc = useQueryClient();
+  const ctx = useContextMenu();
+
+  /** Rechtsklick auf einen Treffer */
+  const messageMenu = (m: { id: number; subject: string; sentDate: string; from: string; to: string; isOutgoing: boolean }): MenuItem[] => {
+    const run = (fn: () => Promise<void>) => void fn().catch((err) => toast.error(errorMessage(err)));
+    const partner = parseAddressList(m.isOutgoing ? m.to : m.from)[0]?.address;
+    return [
+      { label: 'Anzeigen', icon: <Eye />, onClick: () => set({ id: m.id }, false) },
+      { divider: true, label: '' },
+      { label: 'Antworten', icon: <Reply />, onClick: () => run(async () => replyToArchived(await qc.fetchQuery({ queryKey: ak.email(m.id), queryFn: () => fetchArchiverEmail(m.id) }))) },
+      { label: 'Weiterleiten', icon: <Forward />, onClick: () => run(() => forwardArchived(m)) },
+      { label: 'Als .eml herunterladen', icon: <Download />, onClick: () => window.location.assign(emlUrl(m.id)) },
+      { divider: true, label: '' },
+      ...(partner
+        ? [
+            { label: m.isOutgoing ? 'Mails an diese Adresse suchen' : 'Mails von diesem Absender suchen', icon: <UserSearch />, onClick: () => set({ q: `${m.isOutgoing ? 'to' : 'from'}:${partner}` }) },
+            { label: 'Adresse kopieren', icon: <Copy />, onClick: () => void copyText(partner, 'Adresse kopiert') },
+          ]
+        : []),
+      ...(m.subject ? [{ label: 'Betreff kopieren', icon: <Copy />, onClick: () => void copyText(m.subject, 'Betreff kopiert') }] : []),
+    ];
+  };
 
   const set = (patch: Record<string, string | number | undefined | null>, resetPage = true) => {
     const next = new URLSearchParams(params);
@@ -216,6 +247,7 @@ function ArchiveBrowser() {
           )}
         </div>
       </aside>
+      {ctx.menu}
       {showFilters && <div className="fixed inset-0 z-30 bg-black/30 lg:hidden" onClick={() => setShowFilters(false)} />}
 
       {/* ── Ergebnisliste ── */}
@@ -287,6 +319,7 @@ function ArchiveBrowser() {
                     <button
                       type="button"
                       onClick={() => set({ id: m.id }, false)}
+                      onContextMenu={(e) => ctx.open(e, () => messageMenu(m))}
                       className={cn(
                         'group flex w-full items-start gap-3 rounded-xl px-3 py-2.5 text-left transition-colors',
                         active ? 'bg-primary-soft' : 'hover:bg-hover',

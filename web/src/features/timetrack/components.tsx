@@ -5,9 +5,9 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { format, isToday, isYesterday } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { ChevronRight, CheckCircle2, Circle, Group, MoreHorizontal, Pencil, Play, Plus, Square, SquareCheck, Tag, Trash2, Ungroup, X } from 'lucide-react';
+import { ChevronRight, CheckCircle2, Circle, Copy, Group, MoreHorizontal, Pencil, Play, Plus, Square, SquareCheck, Tag, Trash2, Ungroup, X } from 'lucide-react';
 import { TT_DESCRIPTION_MAX, TT_GROUP_LINK, type TtEntry, type TtEntryInput, type TtLink } from '@kuvert/shared';
-import { Badge, Button, Checkbox, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Textarea, useConfirm } from '@/components/ui';
+import { Badge, Button, Checkbox, ColorDot, Dropdown, EmptyState, Field, IconButton, Input, Modal, Textarea, copyText, useConfirm, useContextMenu, type MenuItem } from '@/components/ui';
 import { Combobox, type ComboItem } from '@/components/ui/Combobox';
 import { cn } from '@/lib/utils';
 import { TimeRangeEditor, type TimeRangeValue } from './TimeRangeEditor';
@@ -325,13 +325,28 @@ export function RecentList({ limit = 5 }: { limit?: number }) {
   const { start } = useEntryActions();
   const { data: active } = useActiveEntries();
   const items = (recent ?? []).slice(0, limit);
+  const ctx = useContextMenu();
   if (!items.length) return null;
   return (
     <div className="space-y-1">
       {items.map((r, i) => {
         const same = (active ?? []).some((a) => a.projectId === r.projectId && a.activityId === r.activityId && (a.description ?? '') === (r.description ?? ''));
         return (
-          <div key={i} className="group flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-hover">
+          <div
+            key={i}
+            className="group flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-hover"
+            onContextMenu={(e) =>
+              ctx.open(e, [
+                {
+                  label: 'Starten',
+                  icon: <Play />,
+                  disabled: !!same || start.isPending,
+                  onClick: () => start.mutate({ projectId: r.projectId, activityId: r.activityId, description: r.description, tags: r.tags }),
+                },
+                ...(r.description ? [{ label: 'Beschreibung kopieren', icon: <Copy />, onClick: () => void copyText(r.description!, 'Beschreibung kopiert') }] : []),
+              ])
+            }
+          >
             <div className="min-w-0 flex-1">
               <EntryTitle e={r} />
               {r.description && <div className="truncate pl-[18px] text-xs text-muted">{r.description}</div>}
@@ -347,6 +362,7 @@ export function RecentList({ limit = 5 }: { limit?: number }) {
           </div>
         );
       })}
+      {ctx.menu}
     </div>
   );
 }
@@ -596,6 +612,7 @@ function EntryGroup({
   renderRow: (e: TtEntry) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const ctx = useContextMenu();
   const { meta } = useEntryActions();
   const quick = useQuickTags();
   const doneTag = quick[0] ?? null;
@@ -630,9 +647,22 @@ function EntryGroup({
     );
   };
 
+  const groupMenu = (): MenuItem[] => [
+    { label: open ? 'Einträge zuklappen' : 'Einträge aufklappen', icon: <ChevronRight />, onClick: () => setOpen((o) => !o) },
+    ...(doneTag ? [{ label: allDone ? `„${doneTag}“ bei allen entfernen` : `Alle als „${doneTag}“ markieren`, icon: allDone ? <Circle /> : <CheckCircle2 />, onClick: toggleDone }] : []),
+    ...(description ? [{ label: 'Beschreibung kopieren', icon: <Copy />, onClick: () => void copyText(description, 'Beschreibung kopiert') }] : []),
+    { label: 'Dauer kopieren', icon: <Copy />, onClick: () => void copyText(formatDuration(total), 'Dauer kopiert') },
+    ...(selected === undefined ? [] : [{ label: selected ? 'Abwählen' : 'Auswählen', icon: <SquareCheck />, onClick: onToggleSelect }]),
+    ...(onUngroup ? [{ divider: true, label: '' }, { label: 'Gruppe auflösen', icon: <Ungroup />, onClick: onUngroup }] : []),
+  ];
+
   return (
     <div>
-      <div className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60')}>
+      {ctx.menu}
+      <div
+        className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60')}
+        onContextMenu={(ev) => ctx.open(ev, groupMenu)}
+      >
         {selected !== undefined && <SelectBox on={selected} onClick={onToggleSelect} />}
         <div className="min-w-0 flex-1 max-sm:basis-full">
           <button type="button" className="block w-full min-w-0 text-left" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
@@ -734,9 +764,29 @@ function EntryRow({
   const elapsed = useElapsed(e);
   const running = !e.end;
   const extensions = useExtensions('timeEntryActions');
-  const { addLink, doneTag } = useEntryMeta(e);
+  const { addLink, doneTag, toggleTag } = useEntryMeta(e);
+  const ctx = useContextMenu();
+  const done = !!doneTag && e.tags.some((t) => t.toLowerCase() === doneTag.toLowerCase());
+  const entryMenu = (): MenuItem[] => [
+    { label: 'Bearbeiten', icon: <Pencil />, onClick: onEdit },
+    ...(!running ? [{ label: 'Erneut starten', icon: <Play />, onClick: onRestart }] : []),
+    ...(doneTag ? [{ label: done ? `„${doneTag}“ entfernen` : `Als „${doneTag}“ markieren`, icon: done ? <Circle /> : <CheckCircle2 />, onClick: () => toggleTag(doneTag) }] : []),
+    { divider: true, label: '' },
+    ...(e.description ? [{ label: 'Beschreibung kopieren', icon: <Copy />, onClick: () => void copyText(e.description!, 'Beschreibung kopiert') }] : []),
+    ...(!running ? [{ label: 'Dauer kopieren', icon: <Copy />, onClick: () => void copyText(formatDuration(e.duration), 'Dauer kopiert') }] : []),
+    { divider: true, label: '' },
+    ...(selected !== undefined && !running ? [{ label: selected ? 'Abwählen' : 'Auswählen', icon: <SquareCheck />, onClick: onToggleSelect }] : []),
+    ...(!running && !nested ? [{ label: 'Gruppieren mit …', icon: <Group />, onClick: onGroup }] : []),
+    ...(onUngroup ? [{ label: 'Aus Gruppe nehmen', icon: <Ungroup />, onClick: onUngroup }] : []),
+    { divider: true, label: '' },
+    { label: 'Löschen', icon: <Trash2 />, danger: true, onClick: onDelete },
+  ];
   return (
-    <div className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60', nested && (compact ? 'pl-4' : 'pl-8'))}>
+    <div
+      className={cn('group flex flex-wrap items-center gap-x-2 gap-y-1', compact ? 'rounded-lg px-1 py-1.5 hover:bg-hover' : 'gap-x-3 px-4 py-2.5 hover:bg-hover/60', nested && (compact ? 'pl-4' : 'pl-8'))}
+      onContextMenu={(ev) => ctx.open(ev, entryMenu)}
+    >
+      {ctx.menu}
       {selected !== undefined && !running && <SelectBox on={selected} onClick={onToggleSelect} />}
       {/* Auf dem Handy bekommt der Text die volle Breite, Zeiten und Knöpfe rutschen in eine zweite Zeile */}
       <div className="min-w-0 flex-1 max-sm:basis-full">

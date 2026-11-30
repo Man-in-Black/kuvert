@@ -69,6 +69,7 @@ export function DocumentRow({
   selected,
   onSelect,
   onPick,
+  onContextMenu,
   checkable,
 }: {
   doc: PaperlessDocument;
@@ -76,6 +77,7 @@ export function DocumentRow({
   selected: boolean;
   onSelect: () => void;
   onPick?: () => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
   checkable?: boolean;
 }) {
   const meta = [formatDate(doc.created), doc.correspondent ? names.correspondents.get(doc.correspondent)?.name : null, doc.documentType ? names.types.get(doc.documentType)?.name : null]
@@ -88,6 +90,7 @@ export function DocumentRow({
       aria-pressed={selected}
       onClick={onSelect}
       onDoubleClick={onPick}
+      onContextMenu={onContextMenu}
       onKeyDown={(e) => {
         if (e.key === ' ' || e.key === 'Enter') {
           e.preventDefault();

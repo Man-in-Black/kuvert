@@ -7,11 +7,11 @@ import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, FileText, Leaf, Link2, Mail, Paperclip, Search, SlidersHorizontal, X } from 'lucide-react';
-import type { PaperlessDocumentDetail, PaperlessShareLink, PaperlessSort, UploadInfo } from '@kuvert/shared';
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Copy, Download, ExternalLink, Eye, FileText, Filter, Leaf, Link2, Mail, Paperclip, Search, SlidersHorizontal, X } from 'lucide-react';
+import type { PaperlessDocument, PaperlessDocumentDetail, PaperlessShareLink, PaperlessSort, UploadInfo } from '@kuvert/shared';
 import { api, apiUrl, errorMessage } from '@/lib/api';
 import { cn, escapeHtml } from '@/lib/utils';
-import { Button, Card, Dropdown, EmptyState, IconButton, Input, Select, Skeleton, Tabs } from '@/components/ui';
+import { Button, Card, Dropdown, EmptyState, IconButton, Input, Select, Skeleton, Tabs, copyText, useContextMenu, type MenuItem } from '@/components/ui';
 import { openCompose } from '@/features/mail/compose-api';
 import { documentLink, previewUrl, usePaperlessConfig, usePaperlessMeta, usePaperlessSearch, usePaperlessStatus } from './api';
 import { DocumentRow, formatDate, TagBadges, usePaperlessNames, type PaperlessNames } from './components';
@@ -64,6 +64,7 @@ function PaperlessBrowser({ baseUrl }: { baseUrl: string | null }) {
   const page = Math.max(1, num('page') ?? 1);
   const selected = num('id');
   const [showFilters, setShowFilters] = useState(false);
+  const ctx = useContextMenu();
 
   const set = (patch: Record<string, string | number | undefined | null>, resetPage = true) => {
     const next = new URLSearchParams(params);
@@ -73,6 +74,27 @@ function PaperlessBrowser({ baseUrl }: { baseUrl: string | null }) {
     }
     if (resetPage && !('page' in patch)) next.delete('page');
     setParams(next, { replace: true });
+  };
+
+  /** Rechtsklick auf ein Dokument der Trefferliste */
+  const documentMenu = (doc: PaperlessDocument): MenuItem[] => {
+    const run = (fn: () => Promise<void>, failure = '') =>
+      void fn().catch((err) => toast.error(`${failure}${errorMessage(err)}`));
+    const corr = doc.correspondent ? names.correspondents.get(doc.correspondent)?.name : undefined;
+    const type = doc.documentType ? names.types.get(doc.documentType)?.name : undefined;
+    return [
+      { label: 'Anzeigen', icon: <Eye />, onClick: () => set({ id: doc.id }, false) },
+      ...(baseUrl ? [{ label: 'In Paperless öffnen', icon: <ExternalLink />, onClick: () => window.open(documentLink(baseUrl, doc.id), '_blank', 'noopener,noreferrer') }] : []),
+      { label: 'Herunterladen', icon: <Download />, onClick: () => triggerDownload(apiUrl(`/paperless/documents/${doc.id}/download`)) },
+      { divider: true, label: '' },
+      { label: 'Als Anhang mailen', icon: <Paperclip />, onClick: () => run(() => mailDocAttachment(doc, false)) },
+      { label: 'Link mailen (7 Tage gültig)', icon: <Link2 />, onClick: () => run(() => mailDocLink(doc, 7), 'Freigabelink fehlgeschlagen: ') },
+      { divider: true, label: '' },
+      { label: 'Titel kopieren', icon: <Copy />, onClick: () => void copyText(doc.title, 'Titel kopiert') },
+      ...(corr || type ? [{ divider: true, label: '' }] : []),
+      ...(corr ? [{ label: `Nur von „${corr}“`, icon: <Filter />, onClick: () => set({ corr: doc.correspondent }) }] : []),
+      ...(type ? [{ label: `Nur Typ „${type}“`, icon: <Filter />, onClick: () => set({ type: doc.documentType }) }] : []),
+    ];
   };
 
   const [input, setInput] = useState(q);
@@ -213,7 +235,14 @@ function PaperlessBrowser({ baseUrl }: { baseUrl: string | null }) {
           ) : (
             <div className={cn('space-y-0.5 transition-opacity', search.isPlaceholderData && 'opacity-60')}>
               {search.data.results.map((doc) => (
-                <DocumentRow key={doc.id} doc={doc} names={names} selected={selected === doc.id} onSelect={() => set({ id: doc.id }, false)} />
+                <DocumentRow
+                  key={doc.id}
+                  doc={doc}
+                  names={names}
+                  selected={selected === doc.id}
+                  onSelect={() => set({ id: doc.id }, false)}
+                  onContextMenu={(e) => ctx.open(e, () => documentMenu(doc))}
+                />
               ))}
             </div>
           )}
@@ -234,6 +263,7 @@ function PaperlessBrowser({ baseUrl }: { baseUrl: string | null }) {
         )}
       </section>
 
+      {ctx.menu}
       {/* ── Detail ── */}
       {selected ? (
         <section className="min-w-0 flex-1 border-l border-border bg-surface animate-slide-in-right">
@@ -257,6 +287,19 @@ function PaperlessBrowser({ baseUrl }: { baseUrl: string | null }) {
 }
 
 /* ───────────────────────────── Detailansicht ───────────────────────────── */
+
+/** Neue Mail mit dem Dokument als Anhang */
+async function mailDocAttachment(d: Pick<PaperlessDocument, 'id' | 'title'>, original: boolean) {
+  const up = await api<UploadInfo>(`/paperless/documents/${d.id}/attach`, { method: 'POST', body: { original } });
+  openCompose({ subject: d.title, attachments: [{ uploadId: up.id, filename: up.filename, contentType: up.contentType }] });
+}
+
+/** Neue Mail mit Freigabelink */
+async function mailDocLink(d: Pick<PaperlessDocument, 'id' | 'title'>, expiresDays: number | null) {
+  const link = await api<PaperlessShareLink>(`/paperless/documents/${d.id}/share`, { method: 'POST', body: { expiresDays } });
+  const until = link.expires ? ` (gültig bis ${formatDate(link.expires)})` : '';
+  openCompose({ subject: d.title, html: `<p></p><p>📎 <a href="${escapeHtml(link.url)}">${escapeHtml(d.title)}</a>${escapeHtml(until)}</p>` });
+}
 
 function triggerDownload(url: string) {
   const a = document.createElement('a');
@@ -298,12 +341,10 @@ function DocumentView({ id, names, baseUrl, onClose }: { id: number; names: Pape
   const hasArchive = !!d.archivedFileName;
   const isPdfOriginal = (d.mimeType ?? '').toLowerCase() === 'application/pdf';
 
-  /** Neue Mail mit dem Dokument als Anhang */
   const mailAttachment = async (original: boolean) => {
     setBusy(true);
     try {
-      const up = await api<UploadInfo>(`/paperless/documents/${d.id}/attach`, { method: 'POST', body: { original } });
-      openCompose({ subject: d.title, attachments: [{ uploadId: up.id, filename: up.filename, contentType: up.contentType }] });
+      await mailDocAttachment(d, original);
     } catch (err) {
       toast.error(errorMessage(err));
     } finally {
@@ -311,13 +352,10 @@ function DocumentView({ id, names, baseUrl, onClose }: { id: number; names: Pape
     }
   };
 
-  /** Neue Mail mit Freigabelink */
   const mailLink = async (expiresDays: number | null) => {
     setBusy(true);
     try {
-      const link = await api<PaperlessShareLink>(`/paperless/documents/${d.id}/share`, { method: 'POST', body: { expiresDays } });
-      const until = link.expires ? ` (gültig bis ${formatDate(link.expires)})` : '';
-      openCompose({ subject: d.title, html: `<p></p><p>📎 <a href="${escapeHtml(link.url)}">${escapeHtml(d.title)}</a>${escapeHtml(until)}</p>` });
+      await mailDocLink(d, expiresDays);
     } catch (err) {
       toast.error(`Freigabelink fehlgeschlagen: ${errorMessage(err)}`);
     } finally {
