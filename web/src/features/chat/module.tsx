@@ -6,6 +6,7 @@ import { useUnreadTotal } from './api';
 import { ChatService } from './ChatService';
 import { ChatSettingsSection } from './ChatSettingsSection';
 import { chatConversationSearch, chatMessageSearch } from './search';
+import { lastChatView } from './last-view';
 
 const ChatPage = lazy(() => import('./ChatPage'));
 const ChatPanel = lazy(() => import('./ChatPanel'));
@@ -15,7 +16,7 @@ const mod: WebModule = {
   id: 'chat',
   search: [chatConversationSearch, chatMessageSearch],
   feature: 'chat',
-  nav: [{ path: 'chat', label: 'Chat', icon: MessagesSquare, order: 15, useBadge: useUnreadTotal }],
+  nav: [{ path: 'chat', label: 'Chat', icon: MessagesSquare, order: 15, useBadge: useUnreadTotal, lastPath: lastChatView }],
   routes: [
     {
       path: 'chat/*',

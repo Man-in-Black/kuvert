@@ -36,6 +36,13 @@ import { eventColor, toDateInput } from './utils';
 import { COLLAPSED_KEY, HIDDEN_KEY, usePersistentSet } from './visibility';
 import './calendar.css';
 
+/**
+ * Zuletzt angezeigtes Datum, damit der Kalender nach einem Abstecher in andere Bereiche dort
+ * weitermacht (die Ansicht Monat/Woche/Tag steckt ohnehin in den Einstellungen). Bewusst nur
+ * im Speicher: nach dem Neuladen beginnt er wieder bei heute.
+ */
+let lastDate: Date | null = null;
+
 type ViewName = UserSettings['calendarView'];
 const VIEW_TABS: { value: ViewName; label: string }[] = [
   { value: 'dayGridMonth', label: 'Monat' },
@@ -88,7 +95,7 @@ export default function CalendarPage() {
   const mode = settings.calendarMode;
   const [view, setView] = useState<ViewName>(settings.calendarView);
   const [range, setRange] = useState<RangeState | null>(null);
-  const currentDate = useRef<Date>(new Date());
+  const currentDate = useRef<Date>(lastDate ?? new Date());
   const apis = useRef(new Map<string, CalendarApi>());
   /** Bereich der Kalender – ändert sich seine Größe (Seitenleisten auf/zu), muss FullCalendar neu messen */
   const areaRef = useRef<HTMLDivElement>(null);
@@ -170,6 +177,7 @@ export default function CalendarPage() {
 
   const onDatesSet = useCallback((arg: DatesSetArg) => {
     currentDate.current = arg.view.currentStart;
+    lastDate = arg.view.currentStart;
     setRange({
       start: arg.start.toISOString(),
       end: arg.end.toISOString(),

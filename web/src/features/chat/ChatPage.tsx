@@ -31,6 +31,7 @@ import { ConversationAvatar } from './components';
 import { ConversationView } from './ConversationView';
 import { bodyOf, previewOf, systemText } from './format';
 import { NewChatDialog, type NewChatMode } from './NewChatDialog';
+import { rememberChatView } from './last-view';
 
 export default function ChatPage() {
   const params = useParams();
@@ -40,6 +41,8 @@ export default function ChatPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const isMobile = useIsMobile();
+  // Unterhaltung merken, damit „Chat“ in der Navigation später hierher zurückführt
+  useEffect(() => rememberChatView(id ? chatPath(id) : '/chat'), [id]);
   // Mobil: in einer Unterhaltung nach rechts wischen = zurück zur Übersicht
   const detailBox = useRef<HTMLDivElement>(null);
   useSwipeNav(detailBox, { onSwipeRight: () => navigate('/chat'), onEdgeBack: () => navigate('/chat') }, isMobile && !!id);
