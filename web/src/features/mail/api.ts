@@ -68,7 +68,91 @@ export const mailKeys = {
 
 const PAGE = 50;
 
-export async function fetchListPage(view: ListView, cursor?: string): Promise<ListPage> {
+/* ─────────────── Laufende Flag-Änderungen (gegen zurückspringende Flags) ─────────────── */
+
+/**
+ * Gelesen/Markiert werden sofort lokal gesetzt und dann an den Server geschickt. Ein Abruf, der vor
+ * der Server-Bestätigung gestartet wurde (Push „mail.changed“, Intervall, Fokuswechsel …), liefert
+ * noch den alten Stand und würde die lokale Änderung überschreiben – die Mail spränge zurück.
+ * Deshalb merken wir uns laufende Änderungen und legen sie über solche veralteten Antworten.
+ */
+type FlagName = 'seen' | 'flagged';
+interface PendingFlag {
+  value: boolean;
+  /** Abruf-Zähler bei Server-Bestätigung; undefined = noch unterwegs */
+  doneSeq?: number;
+  doneAt?: number;
+}
+const pendingFlags = new Map<string, PendingFlag>();
+let fetchSeq = 0;
+/** So lange gelten bestätigte Änderungen für Suchtreffer (Index wird asynchron nachgezogen) */
+const SEARCH_LAG_MS = 30_000;
+const PENDING_KEEP_MS = 120_000;
+
+const flagKey = (r: MessageRef, f: FlagName) => `${refKey(r)}#${f}`;
+
+function beginFlags(refs: MessageRef[], flags: { seen?: boolean; flagged?: boolean }) {
+  const entries: [string, PendingFlag][] = [];
+  for (const r of refs) {
+    for (const f of ['seen', 'flagged'] as const) {
+      const value = flags[f];
+      if (value === undefined) continue;
+      const e: PendingFlag = { value };
+      pendingFlags.set(flagKey(r, f), e);
+      entries.push([flagKey(r, f), e]);
+    }
+  }
+  return {
+    done() {
+      const seq = ++fetchSeq;
+      const now = Date.now();
+      for (const [, e] of entries) {
+        e.doneSeq = seq;
+        e.doneAt = now;
+      }
+    },
+    failed() {
+      // Nur eigene Einträge entfernen – eine spätere Änderung derselben Nachricht bleibt bestehen
+      for (const [k, e] of entries) if (pendingFlags.get(k) === e) pendingFlags.delete(k);
+    },
+  };
+}
+
+/** Legt laufende/gerade bestätigte Flag-Änderungen über eine Server-Antwort */
+function overlayFlags<T extends MessageSummary>(m: T, startSeq: number, search: boolean): T {
+  if (!pendingFlags.size) return m;
+  let out = m;
+  const now = Date.now();
+  for (const f of ['seen', 'flagged'] as const) {
+    const k = flagKey(toRef(m), f);
+    const e = pendingFlags.get(k);
+    if (!e) continue;
+    if (e.doneAt !== undefined && now - e.doneAt > PENDING_KEEP_MS) {
+      pendingFlags.delete(k);
+      continue;
+    }
+    const stale = e.doneSeq === undefined || startSeq < e.doneSeq || (search && now - (e.doneAt ?? now) < SEARCH_LAG_MS);
+    if (stale && out[f] !== e.value) out = { ...out, [f]: e.value };
+  }
+  return out;
+}
+
+/** Führt einen Abruf aus und korrigiert veraltete Flags in der Antwort */
+async function withOverlay<T>(fetcher: () => Promise<T>, apply: (data: T, ov: <M extends MessageSummary>(m: M) => M) => T, search = false) {
+  const startSeq = ++fetchSeq;
+  const data = await fetcher();
+  return apply(data, (m) => overlayFlags(m, startSeq, search));
+}
+
+export function fetchListPage(view: ListView, cursor?: string): Promise<ListPage> {
+  return withOverlay(
+    () => fetchListPageRaw(view, cursor),
+    (p, ov) => ({ ...p, items: p.items.map(ov) }),
+    view.kind === 'search',
+  );
+}
+
+async function fetchListPageRaw(view: ListView, cursor?: string): Promise<ListPage> {
   if (view.kind === 'unified') {
     return api<ListPage>('/mail/unified', {
       query: { role: view.role, cursor, limit: PAGE, flaggedOnly: view.flaggedOnly || undefined, unreadOnly: view.unreadOnly || undefined },
@@ -112,14 +196,22 @@ export async function fetchListPage(view: ListView, cursor?: string): Promise<Li
 
 export const fetchFolders = (accountId: string) => api<FolderListResult>(`${acc(accountId)}/folders`);
 export const fetchMessage = (r: MessageRef) =>
-  api<MessageDetail>(`${acc(r.accountId)}/message`, { query: { folderId: r.folderId, id: r.id } }).then((m) => ({
-    ...m,
-    accountId: m.accountId || r.accountId,
-    folderId: m.folderId || r.folderId,
-    id: m.id || r.id,
-  }));
+  withOverlay(
+    () =>
+      api<MessageDetail>(`${acc(r.accountId)}/message`, { query: { folderId: r.folderId, id: r.id } }).then((m) => ({
+        ...m,
+        accountId: m.accountId || r.accountId,
+        folderId: m.folderId || r.folderId,
+        id: m.id || r.id,
+      })),
+    (m, ov) => ov(m),
+  );
 /** Unterhaltung ordnerübergreifend (Gesendet, Archiv, Papierkorb …) */
-export const fetchThread = (accountId: string, q: ThreadQuery) => api<ThreadResult>(`${acc(accountId)}/thread`, { method: 'POST', body: q });
+export const fetchThread = (accountId: string, q: ThreadQuery) =>
+  withOverlay(
+    () => api<ThreadResult>(`${acc(accountId)}/thread`, { method: 'POST', body: q }),
+    (d, ov) => ({ ...d, items: d.items.map(ov) }),
+  );
 
 export const fetchIdentities = (accountId: string) => api<MailIdentity[]>(`${acc(accountId)}/identities`);
 export const fetchScheduled = () => api<ScheduledSend[]>('/mail/scheduled');
@@ -226,8 +318,15 @@ export async function setFlags(qc: QueryClient, refs: MessageRef[], flags: { see
   if (flags.seen !== undefined && prev) {
     for (const m of prev) if (m.seen !== flags.seen) adjustUnread(qc, m.accountId, m.folderId, flags.seen ? -1 : 1);
   }
+  const pending = beginFlags(refs, flags);
   try {
     await Promise.all(groupRefs(refs).map((g) => api(`${acc(g.accountId)}/flags`, { method: 'POST', body: { folderId: g.folderId, ids: g.ids, ...flags } })));
+    pending.done();
+  } catch (err) {
+    // Fehlgeschlagen: lokale Änderung nicht weiter über Server-Antworten legen, echten Stand neu laden
+    pending.failed();
+    void qc.invalidateQueries({ queryKey: mailKeys.all });
+    throw err;
   } finally {
     void qc.invalidateQueries({ queryKey: ['mail', 'folders'] });
     notifyOtherWindows(mailKeys.all);
