@@ -501,11 +501,23 @@ function DaySection({
   children: ReactNode;
 }) {
   const total = useLiveTotal(list);
+  const extensions = useExtensions('timeDayActions');
+  const { meta } = useEntryActions();
+  const doneTag = useQuickTags()[0] ?? null;
+  const addLink = async (e: TtEntry, link: TtLink, opts?: { markDone?: boolean }) => {
+    const tags = opts?.markDone && doneTag && !e.tags.some((x) => lc(x) === lc(doneTag)) ? [...e.tags, doneTag] : undefined;
+    await meta.mutateAsync({ id: e.id, body: { links: [...e.links.filter((l) => !(l.type === link.type && l.id === link.id)), link], ...(tags ? { tags } : {}) } });
+  };
   return (
     <section className={cn(!compact && 'overflow-hidden rounded-2xl border border-border bg-surface shadow-card')}>
       <header className={cn('flex items-center justify-between gap-2', compact ? 'px-1 pb-1' : 'bg-surface-2/50 px-4 pb-1 pt-2')}>
         <span className="text-xs font-semibold uppercase tracking-wide text-muted">{dayLabel(day)}</span>
-        <span className="font-mono text-xs font-semibold tabular-nums">{formatDuration(total)}</span>
+        <span className="flex items-center gap-1">
+          {extensions.map((Ext, i) => (
+            <Ext key={i} day={day} entries={list} addLink={addLink} doneTag={doneTag} compact={compact} />
+          ))}
+          <span className="font-mono text-xs font-semibold tabular-nums">{formatDuration(total)}</span>
+        </span>
       </header>
       <div className={cn(!compact && 'border-b border-border bg-surface-2/50')}>
         <DayTimeline day={day} list={list} compact={compact} onSelect={onSelect} onFillGap={onFillGap} />

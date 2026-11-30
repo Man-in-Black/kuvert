@@ -84,6 +84,17 @@ export interface TimeEntryExtensionProps {
   compact?: boolean;
 }
 
+/** Erweiterung im Kopf eines Tages der Zeiterfassung (z. B. Tickets für alle Einträge zuordnen) */
+export interface TimeDayExtensionProps {
+  /** Tag als yyyy-MM-dd */
+  day: string;
+  entries: TtEntry[];
+  /** Verknüpfung an einem Eintrag hinzufügen; markDone setzt zusätzlich das erste Status-Schlagwort */
+  addLink: (entry: TtEntry, link: TtLink, opts?: { markDone?: boolean }) => Promise<void>;
+  doneTag: string | null;
+  compact?: boolean;
+}
+
 /** Dialog, der Links einfügt (z. B. Wiki-Seiten im Chat) */
 export interface LinkSourceDialogProps {
   open: boolean;
@@ -205,6 +216,8 @@ export interface WebModule {
   conversationActions?: ComponentType<ConversationExtensionProps>[];
   /** Knöpfe an jedem Zeiteintrag der Zeiterfassung (z. B. Ticket oder Lead verknüpfen) */
   timeEntryActions?: ComponentType<TimeEntryExtensionProps>[];
+  /** Knöpfe im Kopf eines Tages der Zeiterfassung (z. B. Tickets automatisch zuordnen) */
+  timeDayActions?: ComponentType<TimeDayExtensionProps>[];
   /** Quellen der zentralen Suche in der Befehlspalette (siehe SearchProvider) */
   search?: SearchProvider[];
   /** Wird einmal nach dem Login gerendert (unsichtbare Dienste, z. B. Benachrichtigungen) */
