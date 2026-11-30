@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { useQuery } from '@tanstack/react-query';
 import { X } from 'lucide-react';
 import type { AddressSuggestion, EmailAddress } from '@kuvert/shared';
@@ -28,6 +29,8 @@ export function AddressInput({
   const [active, setActive] = useState(0);
   const [focused, setFocused] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const fieldRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<CSSProperties>({});
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(text.trim()), 180);
@@ -42,6 +45,36 @@ export function AddressInput({
   });
   const filtered = suggestions.filter((s) => !value.some((v) => v.address.toLowerCase() === s.address.toLowerCase()));
   const showList = focused && debounced.length >= 2 && filtered.length > 0;
+
+  // Liste per Portal über allem anzeigen: Eltern mit overflow (Empfängerzeile, Verfassen-Fenster,
+  // Dialoge) würden eine absolut positionierte Liste sonst abschneiden. Lage am Feld ausrichten
+  // (unten, sonst oben) und bei Scrollen/Größenänderung/Umbruch der Chips nachführen.
+  useLayoutEffect(() => {
+    if (!showList) return;
+    const place = () => {
+      const r = fieldRef.current?.getBoundingClientRect();
+      if (!r) return;
+      const width = Math.min(Math.max(r.width, 260), window.innerWidth - 16);
+      const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8);
+      const below = window.innerHeight - r.bottom;
+      const up = below < 240 && r.top > below;
+      setPos(
+        up
+          ? { left, width, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(288, r.top - 12) }
+          : { left, width, top: r.bottom + 4, maxHeight: Math.min(288, below - 12) },
+      );
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    if (fieldRef.current) ro.observe(fieldRef.current);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [showList]);
 
   const add = (addrs: EmailAddress[]) => {
     const next = [...value];
@@ -79,6 +112,7 @@ export function AddressInput({
   return (
     <div className={cn('relative', className)}>
       <div
+        ref={fieldRef}
         className="flex min-h-9 flex-wrap items-center gap-1 rounded-md px-1 py-1 pointer-coarse:min-h-11"
         onClick={() => inputRef.current?.focus()}
       >
@@ -131,31 +165,33 @@ export function AddressInput({
           className="min-w-[120px] flex-1 bg-transparent px-1 py-0.5 text-sm outline-none placeholder:text-muted max-md:text-base"
         />
       </div>
-      {showList && (
-        <div className="absolute left-0 right-0 z-30 mt-1 max-h-72 overflow-auto rounded-lg border border-border bg-surface py-1 shadow-xl">
-          {filtered.map((s, i) => (
-            <button
-              key={s.address}
-              type="button"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                add([{ name: s.name, address: s.address }]);
-              }}
-              onMouseEnter={() => setActive(i)}
-              className={cn('flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm pointer-coarse:py-2.5', i === active && 'bg-hover')}
-            >
-              <Avatar name={s.name} email={s.address} size={24} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate">{s.name || s.address}</span>
-                {s.name && <span className="block truncate text-xs text-muted">{s.address}</span>}
-              </span>
-              <span className="text-[10px] uppercase text-muted">
-                {s.label ?? (s.source === 'recent' ? 'Zuletzt' : s.source === 'directory' ? 'Verzeichnis' : 'Kontakt')}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
+      {showList &&
+        createPortal(
+          <div className="fixed z-[70] overflow-auto rounded-lg border border-border bg-surface py-1 shadow-xl" style={pos}>
+            {filtered.map((s, i) => (
+              <button
+                key={s.address}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  add([{ name: s.name, address: s.address }]);
+                }}
+                onMouseEnter={() => setActive(i)}
+                className={cn('flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm pointer-coarse:py-2.5', i === active && 'bg-hover')}
+              >
+                <Avatar name={s.name} email={s.address} size={24} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{s.name || s.address}</span>
+                  {s.name && <span className="block truncate text-xs text-muted">{s.address}</span>}
+                </span>
+                <span className="text-[10px] uppercase text-muted">
+                  {s.label ?? (s.source === 'recent' ? 'Zuletzt' : s.source === 'directory' ? 'Verzeichnis' : 'Kontakt')}
+                </span>
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
