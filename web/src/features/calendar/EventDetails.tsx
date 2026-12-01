@@ -93,8 +93,9 @@ export function EventDetails({
   const color = eventColor(event, calendar, account);
   const description = eventDescription(event);
   const meeting = eventMeeting(event);
-  const readOnly = !!calendar?.readOnly;
-  const canRespond = !event.isOrganizer && (!!event.myResponse || (event.attendees?.length ?? 0) > 0);
+  // Termine anderer Personen: nur ansehen – Antwort und Bearbeitung gehören der Person
+  const readOnly = !!calendar?.readOnly || !!event.owner;
+  const canRespond = !event.owner && !event.isOrganizer && (!!event.myResponse || (event.attendees?.length ?? 0) > 0);
   const isRecurring = isRecurringEvent(event);
   const occurrence = isOccurrence(event);
 
@@ -132,7 +133,7 @@ export function EventDetails({
                 {event.isException ? 'Serie · einzeln geändert' : 'Serientermin'}
               </Badge>
             )}
-            {event.showAs && event.showAs !== 'busy' && <Badge>{SHOW_AS_LABELS[event.showAs]}</Badge>}
+            {event.showAs && event.showAs !== 'busy' && !event.busyOnly && <Badge>{SHOW_AS_LABELS[event.showAs]}</Badge>}
             {event.myResponse && event.myResponse !== 'none' && !event.isOrganizer && <Badge>{STATUS_LABEL[event.myResponse]}</Badge>}
           </div>
         </div>
@@ -192,9 +193,13 @@ export function EventDetails({
         <Row icon={<CalendarDays />}>
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: color }} />
-            <span>{calendar?.name ?? 'Kalender'}</span>
+            <span>{event.owner ? `Kalender von ${calendar?.name ?? event.owner}` : (calendar?.name ?? 'Kalender')}</span>
           </div>
-          {account && <div className="text-xs text-muted">{account.name}</div>}
+          {event.busyOnly ? (
+            <div className="text-xs text-muted">Nur Frei/Gebucht sichtbar – die Person hat keine Details freigegeben</div>
+          ) : (
+            account && !event.owner && <div className="text-xs text-muted">{account.name}</div>
+          )}
         </Row>
 
         {event.organizer && (

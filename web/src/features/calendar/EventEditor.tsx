@@ -1,8 +1,9 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { addDays, addHours, differenceInMinutes, startOfHour } from 'date-fns';
-import { Info, Repeat, Video } from 'lucide-react';
+import { addDays, addHours, differenceInMinutes, format, startOfHour } from 'date-fns';
+import { ArrowLeft, Info, Repeat, Video } from 'lucide-react';
+import { de } from 'date-fns/locale';
 import type { AccountInfo, Attendee, CalendarEvent, CalendarInfo, EmailAddress, EventInput, MeetMeeting, ShowAs } from '@kuvert/shared';
 import { AddressInput } from '@/components/AddressInput';
 import { Button, Checkbox, Field, Input, Modal, Select, Textarea } from '@/components/ui';
@@ -10,10 +11,12 @@ import { api, errorMessage } from '@/lib/api';
 import { useFeature } from '@/lib/queries';
 import { safeHttpUrl } from '@/lib/utils';
 import { calKey, calKeyOf, createEvent, invalidateEvents, updateEvent } from './api';
+import { AvailabilityHint, FindTime } from './FindTime';
 import { LocationInput } from './LocationInput';
 import { isOccurrence, isSeriesMaster, splitSeries, type SplitContext } from './series';
 import { PRESET_LABELS, buildRRule, parseRRule, type RecurrencePreset, type RecurrenceState } from './rrule';
 import { REMINDER_OPTIONS, SHOW_AS_LABELS, eventDescription, eventMeeting, meetingLabel, parseEventDate, toDateInput, toTimeInput } from './utils';
+import { HIDDEN_KEY, usePersistentSet } from './visibility';
 
 export interface EditorInit {
   event?: CalendarEvent;
@@ -25,6 +28,8 @@ export interface EditorInit {
   split?: SplitContext;
   /** Vorbelegung für einen neuen Termin (z. B. aus einer E-Mail) */
   draft?: { title?: string; description?: string; location?: string; attendees?: EmailAddress[] };
+  /** Gleich mit der Terminsuche beginnen */
+  findTime?: boolean;
 }
 
 interface FormState {
@@ -38,6 +43,8 @@ interface FormState {
   location: string;
   description: string;
   attendees: EmailAddress[];
+  /** Adressen (klein) der optionalen Teilnehmenden */
+  optional: string[];
   reminder: string;
   recurrence: RecurrenceState;
   showAs: ShowAs;
@@ -77,6 +84,7 @@ function initialState(init: EditorInit, defaultKey: string): FormState {
     location: ev?.location ?? init.draft?.location ?? '',
     description: ev ? eventDescription(ev) : (init.draft?.description ?? ''),
     attendees: ev ? (ev.attendees ?? []).map((a) => ({ name: a.name, address: a.address })) : (init.draft?.attendees ?? []),
+    optional: (ev?.attendees ?? []).filter((a) => a.type === 'optional').map((a) => a.address.toLowerCase()),
     reminder: ev?.reminderMinutes === null || ev?.reminderMinutes === undefined ? (ev ? '' : '15') : String(ev.reminderMinutes),
     recurrence: parseRRule(ev?.recurrence),
     showAs: ev?.showAs ?? 'busy',
@@ -89,7 +97,8 @@ function toInput(s: FormState, original?: CalendarEvent): EventInput {
   const endBase = s.allDay ? addDays(parseEventDate(s.endDate), 1) : new Date(`${s.endDate}T${s.endTime || '00:00'}`);
   const attendees: Attendee[] = s.attendees.map((a) => {
     const prev = original?.attendees?.find((o) => o.address.toLowerCase() === a.address.toLowerCase());
-    return { name: a.name ?? prev?.name, address: a.address, type: prev?.type ?? 'required', status: prev?.status };
+    const type = prev?.type === 'resource' ? 'resource' : s.optional.includes(a.address.toLowerCase()) ? 'optional' : 'required';
+    return { name: a.name ?? prev?.name, address: a.address, type, status: prev?.status };
   });
   return {
     title: s.title.trim(),
@@ -147,6 +156,38 @@ export function EventEditor({
   const meetAvailable = useFeature('meet');
   const existingMeeting = editing ? eventMeeting(editing) : null;
   const [addKuvertCall, setAddKuvertCall] = useState(false);
+
+  /* ───── Terminsuche ───── */
+  const [finding, setFinding] = useState(!!init.findTime);
+  const [hidden] = usePersistentSet(HIDDEN_KEY);
+  /** Eigene, eingeblendete Kalender zählen als belegt – nicht die Kalender freigegebener Postfächer anderer */
+  const ownCalendars = useMemo(() => {
+    const own = new Set([...accountMap.values()].map((a) => a.email.toLowerCase()));
+    return calendars
+      .filter((c) => !hidden.has(calKeyOf(c)) && (!c.owner || own.has(c.owner.toLowerCase())))
+      .map((c) => ({ accountId: c.accountId, calendarId: c.id }));
+  }, [calendars, accountMap, hidden]);
+  const optionalSet = useMemo(() => new Set(s.optional), [s.optional]);
+  const selection = useMemo(() => {
+    if (s.allDay) return null;
+    const st = new Date(`${s.startDate}T${s.startTime || '00:00'}`).getTime();
+    const en = new Date(`${s.endDate}T${s.endTime || '00:00'}`).getTime();
+    return Number.isNaN(st) || Number.isNaN(en) || en <= st ? null : { s: st, e: en };
+  }, [s.allDay, s.startDate, s.startTime, s.endDate, s.endTime]);
+  const ignore = useMemo(
+    () => (editing && !editing.allDay ? { s: parseEventDate(editing.start).getTime(), e: parseEventDate(editing.end).getTime() } : undefined),
+    [editing],
+  );
+  const durationMin = selection ? Math.round((selection.e - selection.s) / 60_000) : 60;
+  const pickTime = useCallback((start: Date, end: Date) => {
+    setS((p) => ({ ...p, allDay: false, startDate: toDateInput(start), startTime: toTimeInput(start), endDate: toDateInput(end), endTime: toTimeInput(end) }));
+  }, []);
+  const toggleOptional = (address: string) =>
+    setS((p) => ({ ...p, optional: p.optional.includes(address) ? p.optional.filter((a) => a !== address) : [...p.optional, address] }));
+  const setDuration = (min: number) => {
+    const start = selection ? new Date(selection.s) : new Date(`${s.startDate}T${s.startTime || '09:00'}`);
+    pickTime(start, new Date(start.getTime() + min * 60_000));
+  };
 
   /** Beim Verschieben des Beginns die Dauer beibehalten */
   const shiftStart = (date: string, time: string) => {
@@ -253,18 +294,53 @@ export function EventEditor({
   return (
     <Modal
       open
-      size="lg"
+      size={finding ? 'xl' : 'lg'}
       onClose={onClose}
-      title={split ? 'Diesen und alle folgenden bearbeiten' : seriesMaster ? 'Serie bearbeiten' : editing ? 'Termin bearbeiten' : 'Neuer Termin'}
+      title={
+        finding
+          ? `Zeit finden${s.title.trim() ? ` – ${s.title.trim()}` : ''}`
+          : split
+            ? 'Diesen und alle folgenden bearbeiten'
+            : seriesMaster
+              ? 'Serie bearbeiten'
+              : editing
+                ? 'Termin bearbeiten'
+                : 'Neuer Termin'
+      }
       footer={
-        <>
-          <Button onClick={onClose}>Abbrechen</Button>
-          <Button variant="primary" loading={saving} onClick={save}>
-            Speichern
-          </Button>
-        </>
+        finding ? (
+          <>
+            <span className="mr-auto text-sm text-muted">
+              {selection ? `Gewählt: ${format(selection.s, 'EEE, d. MMM · HH:mm', { locale: de })}–${format(selection.e, 'HH:mm')}` : 'Noch keine Zeit gewählt'}
+            </span>
+            <Button icon={<ArrowLeft className="h-4 w-4" />} onClick={() => setFinding(false)}>
+              Zum Termin
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button onClick={onClose}>Abbrechen</Button>
+            <Button variant="primary" loading={saving} onClick={save}>
+              Speichern
+            </Button>
+          </>
+        )
       }
     >
+      {finding ? (
+        <FindTime
+          attendees={s.attendees}
+          onAttendeesChange={(v) => set('attendees', v)}
+          optional={optionalSet}
+          onToggleOptional={toggleOptional}
+          durationMin={durationMin}
+          onDurationChange={setDuration}
+          selection={selection}
+          ignore={ignore}
+          calendars={ownCalendars}
+          onPick={pickTime}
+        />
+      ) : (
       <form
         className="space-y-4"
         onSubmit={(e) => {
@@ -369,6 +445,24 @@ export function EventEditor({
             <AddressInput value={s.attendees} onChange={(v) => set('attendees', v)} placeholder="Personen einladen …" />
           </div>
         </Field>
+        {selection ? (
+          <AvailabilityHint
+            attendees={s.attendees}
+            optional={optionalSet}
+            selection={selection}
+            ignore={ignore}
+            calendars={ownCalendars}
+            onFind={() => setFinding(true)}
+          />
+        ) : (
+          !s.allDay || s.attendees.length > 0 ? (
+            <div className="flex justify-end">
+              <Button size="sm" variant="ghost" onClick={() => setFinding(true)}>
+                Zeit finden
+              </Button>
+            </div>
+          ) : null
+        )}
 
         <div className="grid gap-3 sm:grid-cols-3">
           <Field label="Erinnerung">
@@ -450,6 +544,7 @@ export function EventEditor({
         </Field>
         <button type="submit" className="hidden" />
       </form>
+      )}
     </Modal>
   );
 }

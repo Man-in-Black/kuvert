@@ -16,6 +16,7 @@ import { parse } from '../../routes/util.js';
 import { KimaiClient, importStatus, kimaiConn, normalizeKimaiUrl, startKimaiImport } from './kimai.js';
 import { cleanTagList, entries, masterData, migrations, ROUND_START_OPTIONS, ROUND_UP_OPTIONS, roundDownStart, toIso, ttAdmin, ttSettings } from './store.js';
 import { isAdminReq, requireAdmin } from '../../routes/admin.js';
+import { transferSections } from './transfer.js';
 
 type IdParams = { Params: { id: string } };
 
@@ -151,7 +152,7 @@ const csvCell = (v: unknown) => {
   return /[;"\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 };
 
-/** Export/Import: zentrale Vorgaben (System), persönliche Einstellungen und Kimai-Zugang (Benutzer) */
+/** Export/Import: zentrale Vorgaben (System), persönliche Einstellungen und Kimai-Zugang (Benutzer); Daten s. transfer.ts */
 const configSections: ConfigSection[] = [
   // ttAdmin.get() prüft jeden Wert beim Lesen – ungültige fallen auf die Vorgabe zurück
   kvSection({
@@ -208,7 +209,7 @@ const configSections: ConfigSection[] = [
 
 export default defineModule({
   id: 'timetrack',
-  configSections,
+  configSections: [...configSections, ...transferSections],
   name: 'Zeiterfassung',
   description: 'Zeiterfassung mit Timer, Kunden/Projekten/Tätigkeiten und Kimai-Import',
   features: ['timetrack'],

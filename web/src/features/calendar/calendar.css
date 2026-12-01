@@ -226,3 +226,15 @@
 .kuvert-cal .fc-timegrid-event-short .k-ev-meta {
   display: none;
 }
+
+/* Termine anderer Personen: dezenter, damit die eigenen im Vordergrund bleiben */
+.kuvert-cal .fc-event.is-person {
+  opacity: 0.88;
+}
+
+/* Nur Frei/Gebucht bekannt: helle, gestrichelte Kachel in der Farbe der Person (Farben setzt CalendarPage) */
+.kuvert-cal .fc-event.is-busy-only {
+  border-width: 1px !important;
+  border-style: dashed !important;
+  box-shadow: none;
+}

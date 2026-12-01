@@ -1,6 +1,6 @@
 /** Datenzugriff für den Kalender (React Query). Alle Keys beginnen mit 'calendar'. */
 import { keepPreviousData, useQuery, type QueryClient } from '@tanstack/react-query';
-import type { CalendarEvent, CalendarInfo, EventInput, EventResponse } from '@kuvert/shared';
+import type { BusySlot, CalendarEvent, CalendarInfo, CalendarPerson, EventInput, EventResponse, PersonAvailability, PersonCalendarResult } from '@kuvert/shared';
 import { api } from '@/lib/api';
 
 export interface AccountError {
@@ -17,6 +17,62 @@ export interface CalendarRef {
 /** Eindeutiger Schlüssel eines Kalenders über alle Konten */
 export const calKey = (c: CalendarRef) => `${c.accountId}|${c.calendarId}`;
 export const calKeyOf = (c: CalendarInfo) => calKey({ accountId: c.accountId, calendarId: c.id });
+
+/* ───────────── Kalender anderer Personen ───────────── */
+
+/** Pseudo-Konto der Personenkalender (Schlüssel „@person|adresse“) */
+export const PERSON_ACCOUNT = '@person';
+export const personKey = (address: string) => calKey({ accountId: PERSON_ACCOUNT, calendarId: address.toLowerCase() });
+/** Schlüssel des Kalenders, in dem ein Termin angezeigt wird (Termine anderer Personen: deren Personenkalender) */
+export const calKeyOfEvent = (ev: CalendarEvent) => (ev.owner ? personKey(ev.owner) : calKey({ accountId: ev.accountId, calendarId: ev.calendarId }));
+
+/** Farben für Personen ohne eigene Farbe (gut unterscheidbar von den üblichen Kontofarben) */
+const PERSON_COLORS = ['#0f766e', '#b45309', '#7c3aed', '#be185d', '#0369a1', '#4d7c0f', '#9f1239', '#6d28d9'];
+export const personColor = (p: CalendarPerson, index: number) => p.color || PERSON_COLORS[index % PERSON_COLORS.length]!;
+
+/** Person als (nur lesender) Kalender für Seitenleiste und Ansicht „Nebeneinander“ */
+export function personCalendar(p: CalendarPerson, index: number): CalendarInfo {
+  return { id: p.address.toLowerCase(), accountId: PERSON_ACCOUNT, name: p.name || p.address, color: personColor(p, index), readOnly: true, owner: p.address };
+}
+
+export function usePeopleEvents(range: { start: string; end: string } | null, people: string[]) {
+  const sel = [...people].sort().join(',');
+  return useQuery({
+    queryKey: ['calendar', 'people', range?.start, range?.end, sel],
+    queryFn: () =>
+      api<{ people: PersonCalendarResult[] }>('/calendar/people/events', {
+        method: 'POST',
+        body: { start: range!.start, end: range!.end, people, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      }),
+    enabled: !!range && people.length > 0,
+    placeholderData: keepPreviousData,
+    staleTime: 2 * 60_000,
+  });
+}
+
+/* ───────────── Terminsuche ───────────── */
+
+export interface AvailabilityResult {
+  self: { busy: BusySlot[]; workingHours?: { start: string; end: string }[] };
+  people: PersonAvailability[];
+  errors: AccountError[];
+}
+
+export function useAvailability(req: { start: string; end: string; attendees: string[]; calendars: CalendarRef[] } | null) {
+  const att = req ? [...req.attendees].map((a) => a.toLowerCase()).sort().join(',') : '';
+  const cals = req ? req.calendars.map(calKey).sort().join(',') : '';
+  return useQuery({
+    queryKey: ['calendar', 'availability', req?.start, req?.end, att, cals],
+    queryFn: () =>
+      api<AvailabilityResult>('/calendar/availability', {
+        method: 'POST',
+        body: { ...req!, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      }),
+    enabled: !!req,
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  });
+}
 
 export const calendarsQuery = {
   queryKey: ['calendar', 'calendars'],

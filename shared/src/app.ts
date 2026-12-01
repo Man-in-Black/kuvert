@@ -1,6 +1,6 @@
 import type { AccountTypeInfo } from './accounts';
 import type { EmailAddress } from './common';
-import type { CalendarEvent } from './pim';
+import type { CalendarEvent, CalendarPerson } from './pim';
 import type { MessageSummary } from './mail';
 import type { ChatCall, ChatMessage, ChatPresence, ChatRing } from './chat';
 import type { TriageInfo } from './triage';
@@ -91,6 +91,8 @@ export interface UserSettings {
   calendarMode: 'overlay' | 'split';
   calendarView: 'dayGridMonth' | 'timeGridWeek' | 'timeGridDay' | 'listWeek';
   weekStartsOn: 0 | 1;
+  /** Kalender anderer Personen, die zusätzlich angezeigt werden (wie „Kalender öffnen“ in Outlook) */
+  calendarPeople: CalendarPerson[];
   /** Externe Bilder/Inhalte standardmäßig blockieren (Tracking-Schutz) */
   blockRemoteContent: boolean;
   /** Absender/Domains, deren externe Inhalte immer geladen werden */
@@ -135,6 +137,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   calendarMode: 'overlay',
   calendarView: 'timeGridWeek',
   weekStartsOn: 1,
+  calendarPeople: [],
   blockRemoteContent: true,
   trustedSenders: [],
   undoSendSeconds: 10,

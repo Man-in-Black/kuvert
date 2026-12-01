@@ -25,6 +25,7 @@ import type {
   OnlineMeeting,
   OutOfOfficeSettings,
   Paged,
+  PersonAvailability,
   ShareLink,
   StorageItem,
   Task,
@@ -158,6 +159,16 @@ export interface CalendarProvider {
   /** Einzelnen Termin laden – bei einer Serien-ID den Serienmaster (Beginn = erster Termin) */
   getEvent?(calendarId: string, eventId: string): Promise<CalendarEvent>;
   respondToEvent?(calendarId: string, eventId: string, response: EventResponse, comment?: string): Promise<void>;
+  /**
+   * Termine aus dem (Standard-)Kalender einer anderen Person, sofern sie ihn freigegeben hat.
+   * null = keine Leseberechtigung bzw. Person unbekannt (dann bleibt Frei/Gebucht).
+   */
+  listPersonEvents?(address: string, range: { start: string; end: string }): Promise<CalendarEvent[] | null>;
+  /**
+   * Frei/Gebucht anderer Personen – geht beim Anbieter meist auch ohne Freigabe (innerhalb der Organisation).
+   * `timeZone` (IANA) dient als Rückfall für Arbeitszeiten ohne erkennbare Zone.
+   */
+  getAvailability?(addresses: string[], range: { start: string; end: string }, timeZone: string): Promise<PersonAvailability[]>;
   dispose?(): Promise<void>;
 }
 

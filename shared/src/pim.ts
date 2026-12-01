@@ -59,6 +59,53 @@ export interface CalendarEvent {
   webLink?: string;
   color?: string;
   etag?: string;
+  /** Termin aus dem Kalender einer anderen Person (deren Adresse) – nur lesend, keine eigene Antwort */
+  owner?: string;
+  /** Nur Frei/Gebucht bekannt (keine Freigabe der Details) – Titel ist dann eine Statusbezeichnung */
+  busyOnly?: boolean;
+}
+
+/* ─────────────────── Kalender anderer Personen & Terminsuche ─────────────────── */
+
+/** Person, deren Kalender in der Kalenderansicht mit angezeigt wird */
+export interface CalendarPerson {
+  address: string;
+  name?: string;
+  color?: string;
+}
+
+export type BusyStatus = 'busy' | 'tentative' | 'oof' | 'workingElsewhere';
+
+export interface BusySlot {
+  start: string;
+  end: string;
+  status: BusyStatus;
+  /** Nur wenn die Person Titel/Ort freigegeben hat */
+  title?: string;
+  location?: string;
+}
+
+/** Frei/Gebucht einer Person im angefragten Zeitraum */
+export interface PersonAvailability {
+  address: string;
+  /** Konto, über das die Daten abgefragt wurden */
+  accountId?: string;
+  /** ok = Belegung bekannt, unknown = kein verbundenes Konto liefert Daten (z. B. externe Adresse) */
+  status: 'ok' | 'unknown';
+  error?: string;
+  busy: BusySlot[];
+  /** Arbeitszeiten als konkrete Zeiträume im angefragten Bereich (nur wenn der Anbieter sie kennt) */
+  workingHours?: { start: string; end: string }[];
+}
+
+/** Termine einer anderen Person für die Kalenderansicht */
+export interface PersonCalendarResult {
+  address: string;
+  accountId?: string;
+  /** full = Kalender freigegeben (Details), freebusy = nur Frei/Gebucht, none = keine Daten */
+  access: 'full' | 'freebusy' | 'none';
+  events: CalendarEvent[];
+  error?: string;
 }
 
 export interface EventInput {

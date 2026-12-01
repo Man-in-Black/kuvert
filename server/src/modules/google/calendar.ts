@@ -2,8 +2,9 @@
  * Google Kalender (Calendar API v3) inkl. Google-Meet-Konferenzen.
  */
 import crypto from 'node:crypto';
-import type { Attendee, AttendeeStatus, CalendarEvent, CalendarInfo, EventInput, EventResponse, ShowAs } from '@kuvert/shared';
-import { BadRequestError, HttpError } from '../../core/errors.js';
+import type { Attendee, AttendeeStatus, CalendarEvent, CalendarInfo, EventInput, EventResponse, PersonAvailability, ShowAs } from '@kuvert/shared';
+import { splitRange } from '../../core/availability.js';
+import { AppError, AuthError, BadRequestError, HttpError } from '../../core/errors.js';
 import { htmlToText } from '../../core/mime.js';
 import type { CalendarProvider } from '../../core/providers.js';
 import { gurl, type GoogleClient } from './client.js';
@@ -302,6 +303,52 @@ export class GoogleCalendarProvider implements CalendarProvider {
       if (err instanceof HttpError && (err.status === 410 || err.status === 404)) return; // bereits gelöscht
       throw err;
     }
+  }
+
+  /* ───────────── Kalender anderer Personen ───────────── */
+
+  async listPersonEvents(address: string, range: { start: string; end: string }): Promise<CalendarEvent[] | null> {
+    const id = address.trim().toLowerCase();
+    try {
+      const events = await this.listEvents(id, range);
+      return events.map((e) => ({
+        ...e,
+        owner: id,
+        myResponse: undefined,
+        isOrganizer: false,
+        // Nur Frei/Gebucht freigegeben: Google liefert die Termine dann ohne Titel
+        ...(e.title ? {} : { title: 'Gebucht', busyOnly: true }),
+      }));
+    } catch (err) {
+      if (!(err instanceof AuthError) && err instanceof AppError && [400, 403, 404].includes(err.status)) return null;
+      throw err;
+    }
+  }
+
+  async getAvailability(addresses: string[], range: { start: string; end: string }): Promise<PersonAvailability[]> {
+    const list = [...new Set(addresses.map((a) => a.trim().toLowerCase()).filter(Boolean))];
+    const byAddr = new Map<string, PersonAvailability>();
+    for (let i = 0; i < list.length; i += 50) {
+      const chunk = list.slice(i, i + 50);
+      for (const piece of splitRange(range, 60)) {
+        const res = await this.g.json<{ calendars?: Record<string, { busy?: { start: string; end: string }[]; errors?: { reason?: string }[] }> }>(
+          `${BASE}/freeBusy`,
+          { method: 'POST', body: { timeMin: piece.start, timeMax: piece.end, items: chunk.map((id) => ({ id })) } },
+        );
+        for (const [key, cal] of Object.entries(res.calendars ?? {})) {
+          const addr = key.toLowerCase();
+          const entry = byAddr.get(addr) ?? { address: addr, accountId: this.g.accountId, status: 'ok', busy: [] };
+          byAddr.set(addr, entry);
+          if (cal.errors?.length) {
+            entry.status = 'unknown';
+            entry.error = cal.errors.map((e) => e.reason).filter(Boolean).join(', ') || 'Keine Frei/Gebucht-Daten';
+            continue;
+          }
+          for (const b of cal.busy ?? []) entry.busy.push({ start: new Date(b.start).toISOString(), end: new Date(b.end).toISOString(), status: 'busy' });
+        }
+      }
+    }
+    return list.map((a) => byAddr.get(a) ?? { address: a, accountId: this.g.accountId, status: 'unknown', busy: [] });
   }
 
   async respondToEvent(calendarId: string, eventId: string, response: EventResponse, comment?: string): Promise<void> {

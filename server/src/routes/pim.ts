@@ -4,7 +4,22 @@
  */
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { AddressBook, AddressSuggestion, CalendarEvent, CalendarInfo, Contact, EventInput, PlaceDetails, PlaceSuggestion, Task, TaskList } from '@kuvert/shared';
+import type {
+  AddressBook,
+  AddressSuggestion,
+  BusySlot,
+  BusyStatus,
+  CalendarEvent,
+  CalendarInfo,
+  Contact,
+  EventInput,
+  PersonAvailability,
+  PersonCalendarResult,
+  PlaceDetails,
+  PlaceSuggestion,
+  Task,
+  TaskList,
+} from '@kuvert/shared';
 import { getDb } from '../core/db.js';
 import { BadRequestError } from '../core/errors.js';
 import { contactMatches } from '../core/contact-search.js';
@@ -13,6 +28,7 @@ import { SOURCE_BOOK_ID, type ContactSource } from '../core/hooks.js';
 import type { AccountRecord, ModuleContext } from '../core/module.js';
 import { uploads } from '../core/uploads.js';
 import { isSafeRrule } from '../modules/dav/ical.js';
+import { normalizeTzid, zonedToUtc } from '../modules/dav/time.js';
 import { parse, sendFile, settleByAccount } from './util.js';
 
 type AccParams = { Params: { accountId: string } };
@@ -102,6 +118,86 @@ const taskInput = z.object({
     .optional(),
 });
 
+const DAY_MS = 86_400_000;
+
+/** E-Mail-Adresse einer Person (für Personenkalender und Terminsuche) */
+const personAddress = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(254)
+  .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Ungültige E-Mail-Adresse');
+
+const domainOf = (address: string) => address.slice(address.lastIndexOf('@') + 1).toLowerCase();
+
+/** Zeitraum prüfen und normalisieren (Anbieter begrenzen Frei/Gebucht-Abfragen) */
+function checkedRange(r: { start: string; end: string }, maxDays: number): { start: string; end: string } {
+  const s = Date.parse(r.start);
+  const e = Date.parse(r.end);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) throw new BadRequestError('Ungültiger Zeitraum');
+  if (e - s > maxDays * DAY_MS) throw new BadRequestError(`Der Zeitraum darf höchstens ${maxDays} Tage umfassen`);
+  return { start: new Date(s).toISOString(), end: new Date(e).toISOString() };
+}
+
+const BUSY_LABEL: Record<BusyStatus, string> = {
+  busy: 'Gebucht',
+  tentative: 'Mit Vorbehalt',
+  oof: 'Abwesend',
+  workingElsewhere: 'Woanders tätig',
+};
+
+/** Uhrzeit (HH:MM) und Datum eines Zeitpunkts in einer Zone */
+function localParts(iso: string, tz: string): { date: string; time: string } {
+  const f = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const p = Object.fromEntries(f.formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
+}
+
+/** Frei/Gebucht-Block einer Person als (nur lesender) Termin für die Kalenderansicht */
+function busyToEvent(address: string, accountId: string, b: BusySlot, index: number, tz: string): CalendarEvent {
+  // Ganztägige Einträge kommen als Mitternacht-bis-Mitternacht (in der Zone der Person bzw. des Betrachters)
+  const s = localParts(b.start, tz);
+  const e = localParts(b.end, tz);
+  const allDay = s.time === '00:00' && e.time === '00:00' && Date.parse(b.end) - Date.parse(b.start) >= DAY_MS - 3_600_000;
+  return {
+    id: `busy:${index}:${b.start}`,
+    accountId,
+    calendarId: `person:${address}`,
+    title: b.title || BUSY_LABEL[b.status],
+    location: b.location,
+    start: allDay ? s.date : b.start,
+    end: allDay ? e.date : b.end,
+    allDay,
+    showAs: b.status,
+    status: b.status === 'tentative' ? 'tentative' : 'confirmed',
+    owner: address,
+    busyOnly: true,
+  };
+}
+
+/** Eigene Termine → belegte Zeiten (frei, abgesagt und ganztägige Hinweise wie Geburtstage blockieren nicht) */
+function ownBusy(events: CalendarEvent[], tz: string): BusySlot[] {
+  const out: BusySlot[] = [];
+  for (const ev of events) {
+    if (ev.status === 'cancelled' || ev.showAs === 'free' || ev.myResponse === 'declined') continue;
+    const status: BusyStatus = ev.showAs ?? 'busy';
+    if (ev.allDay) {
+      if (status !== 'oof') continue;
+      const [y, m, d] = ev.start.slice(0, 10).split('-').map(Number);
+      const [y2, m2, d2] = ev.end.slice(0, 10).split('-').map(Number);
+      out.push({
+        start: zonedToUtc(y!, m!, d!, 0, 0, 0, tz).toISOString(),
+        end: zonedToUtc(y2!, m2!, d2!, 0, 0, 0, tz).toISOString(),
+        status,
+        title: ev.title,
+      });
+      continue;
+    }
+    out.push({ start: new Date(ev.start).toISOString(), end: new Date(ev.end).toISOString(), status, title: ev.title, location: ev.location });
+  }
+  return out;
+}
+
 export async function pimRoutes(app: FastifyInstance, ctx: ModuleContext) {
   const { accounts } = ctx;
 
@@ -161,6 +257,123 @@ export async function pimRoutes(app: FastifyInstance, ctx: ModuleContext) {
     });
     const events: CalendarEvent[] = results.flatMap((r) => r.value.map((e) => ({ ...e, accountId: r.accountId })));
     return { events, errors };
+  });
+
+  /* ───────────── Kalender anderer Personen & Terminsuche ───────────── */
+
+  /** Kalender-Konten, deren Anbieter die Abfrage kann – Konten mit derselben Domain wie die Personen zuerst */
+  const capableAccounts = (userId: string, method: 'listPersonEvents' | 'getAvailability', domains: Set<string>) =>
+    accounts
+      .withCapability(userId, 'calendar')
+      .filter((a) => {
+        try {
+          return typeof accounts.providersFor(a as AccountRecord).calendar?.[method] === 'function';
+        } catch {
+          return false;
+        }
+      })
+      .sort((a, b) => Number(domains.has(domainOf(b.email))) - Number(domains.has(domainOf(a.email))));
+
+  /** Frei/Gebucht: Konten der Reihe nach fragen, bis jede Adresse Daten hat */
+  async function availabilityFor(userId: string, addresses: string[], range: { start: string; end: string }, tz: string) {
+    const result = new Map<string, PersonAvailability>();
+    for (const acc of capableAccounts(userId, 'getAvailability', new Set(addresses.map(domainOf)))) {
+      const open = addresses.filter((a) => result.get(a)?.status !== 'ok');
+      if (!open.length) break;
+      try {
+        const list = await accounts.providersFor(acc as AccountRecord).calendar!.getAvailability!(open, range, tz);
+        for (const p of list) if (p.status === 'ok' || !result.has(p.address)) result.set(p.address, { ...p, accountId: acc.id });
+      } catch (err) {
+        ctx.log.debug({ err, account: acc.id }, 'Frei/Gebucht nicht abrufbar');
+        for (const a of open) if (!result.has(a)) result.set(a, { address: a, status: 'unknown', busy: [], error: (err as Error).message });
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Termine anderer Personen für die Kalenderansicht: freigegebener Kalender mit Details,
+   * sonst Frei/Gebucht (wie Outlook, wenn nur „Frei/Gebucht anzeigen“ erlaubt ist).
+   */
+  app.post('/api/calendar/people/events', async (req): Promise<{ people: PersonCalendarResult[] }> => {
+    const body = parse(
+      z.object({ start: z.string(), end: z.string(), timeZone: z.string().max(100).optional(), people: z.array(personAddress).max(30) }),
+      req.body,
+    );
+    const range = checkedRange(body, 100);
+    const tz = normalizeTzid(body.timeZone) ?? 'UTC';
+    const people = [...new Set(body.people)];
+    const results = new Map<string, PersonCalendarResult>();
+
+    await Promise.all(
+      people.map(async (addr) => {
+        for (const acc of capableAccounts(req.user.id, 'listPersonEvents', new Set([domainOf(addr)]))) {
+          try {
+            const events = await accounts.providersFor(acc as AccountRecord).calendar!.listPersonEvents!(addr, range);
+            if (events) {
+              results.set(addr, { address: addr, accountId: acc.id, access: 'full', events: events.map((e) => ({ ...e, accountId: acc.id, owner: addr })) });
+              return;
+            }
+          } catch (err) {
+            ctx.log.debug({ err, account: acc.id }, 'Kalender der Person nicht lesbar');
+          }
+        }
+      }),
+    );
+
+    const rest = people.filter((a) => !results.has(a));
+    if (rest.length) {
+      const avail = await availabilityFor(req.user.id, rest, range, tz);
+      for (const addr of rest) {
+        const a = avail.get(addr);
+        if (!a || a.status !== 'ok' || !a.accountId) {
+          results.set(addr, { address: addr, access: 'none', events: [], error: a?.error ?? 'Kein verbundenes Konto liefert Daten zu dieser Person' });
+          continue;
+        }
+        results.set(addr, { address: addr, accountId: a.accountId, access: 'freebusy', events: a.busy.map((b, i) => busyToEvent(addr, a.accountId!, b, i, tz)) });
+      }
+    }
+    return { people: people.map((a) => results.get(a)!) };
+  });
+
+  /**
+   * Terminsuche: belegte Zeiten und Arbeitszeiten aller Teilnehmenden. Die eigene Belegung kommt aus
+   * den übergebenen eigenen Kalendern (kontoübergreifend), die eigenen Arbeitszeiten – falls bekannt – vom Anbieter.
+   */
+  app.post('/api/calendar/availability', async (req) => {
+    const body = parse(
+      z.object({
+        start: z.string(),
+        end: z.string(),
+        timeZone: z.string().max(100).optional(),
+        attendees: z.array(personAddress).max(50),
+        calendars: z.array(z.object({ accountId: z.string(), calendarId: z.string() })).max(200).optional(),
+      }),
+      req.body,
+    );
+    const range = checkedRange(body, 62);
+    const tz = normalizeTzid(body.timeZone) ?? 'UTC';
+    const own = new Set(accounts.list(req.user.id).map((a) => a.email.toLowerCase()));
+    const attendees = [...new Set(body.attendees)].filter((a) => !own.has(a));
+
+    // Eigene Adresse beim Anbieter mitfragen – liefert die eigenen Arbeitszeiten
+    const selfAcc = capableAccounts(req.user.id, 'getAvailability', new Set(attendees.map(domainOf)))[0];
+    const selfAddr = selfAcc?.email.toLowerCase();
+    const [avail, ownEvents] = await Promise.all([
+      availabilityFor(req.user.id, selfAddr ? [...attendees, selfAddr] : attendees, range, tz),
+      settleByAccount(accounts.withCapability(req.user.id, 'calendar'), async (a) => {
+        const ids = (body.calendars ?? []).filter((c) => c.accountId === a.id).map((c) => c.calendarId);
+        const cal = accounts.providersFor(a as AccountRecord).calendar!;
+        return (await Promise.all(ids.map((id) => cal.listEvents(id, range)))).flat();
+      }),
+    ]);
+    const selfAvail = selfAddr ? avail.get(selfAddr) : undefined;
+    const selfBusy = body.calendars ? ownBusy(ownEvents.results.flatMap((r) => r.value), tz) : (selfAvail?.busy ?? []);
+    return {
+      self: { busy: selfBusy, workingHours: selfAvail?.status === 'ok' ? selfAvail.workingHours : undefined },
+      people: attendees.map((a) => avail.get(a) ?? { address: a, status: 'unknown', busy: [] }),
+      errors: ownEvents.errors,
+    };
   });
 
   app.post<AccParams>('/api/calendar/accounts/:accountId/events', async (req) => {

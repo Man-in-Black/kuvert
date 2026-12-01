@@ -26,6 +26,7 @@ import {
   CalendarDays,
   CalendarPlus,
   CalendarRange,
+  CalendarSearch,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -41,16 +42,33 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  UserMinus,
+  UserPlus,
   Video,
   X,
 } from 'lucide-react';
-import type { AccountInfo, CalendarEvent, CalendarInfo, UserSettings } from '@kuvert/shared';
-import { Button, ColorDot, EmptyState, IconButton, SidebarSheet, Spinner, Tabs, copyText, useContextMenu, type MenuItem } from '@/components/ui';
+import type { AccountInfo, CalendarEvent, CalendarInfo, CalendarPerson, EmailAddress, PersonCalendarResult, UserSettings } from '@kuvert/shared';
+import { AddressInput } from '@/components/AddressInput';
+import { Button, ColorDot, EmptyState, IconButton, Modal, SidebarSheet, Spinner, Tabs, copyText, useContextMenu, type MenuItem } from '@/components/ui';
 import { errorMessage } from '@/lib/api';
 import { useAccountMap, useSettings, useUpdateSettings } from '@/lib/queries';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/lib/useIsMobile';
-import { SEARCH_POOL_KEY, calKey, calKeyOf, getEvent, invalidateEvents, updateEvent, useCalendars, useEvents, type AccountError } from './api';
+import {
+  PERSON_ACCOUNT,
+  SEARCH_POOL_KEY,
+  calKey,
+  calKeyOf,
+  calKeyOfEvent,
+  getEvent,
+  invalidateEvents,
+  personCalendar,
+  updateEvent,
+  useCalendars,
+  useEvents,
+  usePeopleEvents,
+  type AccountError,
+} from './api';
 import { EventDetails } from './EventDetails';
 import { useEventActions } from './event-actions';
 import { eventMeta, renderEventContent } from './EventContent';
@@ -109,13 +127,22 @@ export default function CalendarPage() {
   const updateSettings = useUpdateSettings();
   const accountMap = useAccountMap();
   const { data: calData, isLoading: calLoading } = useCalendars();
-  const calendars = calData?.calendars ?? [];
-  const calendarMap = useMemo(() => new Map(calendars.map((c) => [calKeyOf(c), c])), [calendars]);
+  const calendars = useMemo(() => calData?.calendars ?? [], [calData]);
+  /** Kalender anderer Personen (wie „Kalender öffnen“ in Outlook) – als nur lesende Pseudo-Kalender */
+  const people = useMemo(() => settings.calendarPeople ?? [], [settings.calendarPeople]);
+  const personCals = useMemo(() => people.map(personCalendar), [people]);
+  const allCalendars = useMemo(() => [...calendars, ...personCals], [calendars, personCals]);
+  const calendarMap = useMemo(() => new Map(allCalendars.map((c) => [calKeyOf(c), c])), [allCalendars]);
 
   const [hidden, updateHidden] = usePersistentSet(HIDDEN_KEY);
   const [collapsed, updateCollapsed] = usePersistentSet(COLLAPSED_KEY);
-  const visible = useMemo(() => calendars.filter((c) => !hidden.has(calKeyOf(c))), [calendars, hidden]);
-  const visibleRefs = useMemo(() => visible.map((c) => ({ accountId: c.accountId, calendarId: c.id })), [visible]);
+  const visible = useMemo(() => allCalendars.filter((c) => !hidden.has(calKeyOf(c))), [allCalendars, hidden]);
+  const visibleRefs = useMemo(
+    () => visible.filter((c) => c.accountId !== PERSON_ACCOUNT).map((c) => ({ accountId: c.accountId, calendarId: c.id })),
+    [visible],
+  );
+  const visiblePeople = useMemo(() => visible.filter((c) => c.accountId === PERSON_ACCOUNT).map((c) => c.id), [visible]);
+  const [addPerson, setAddPerson] = useState(false);
 
   const mode = settings.calendarMode;
   const [view, setView] = useState<ViewName>(settings.calendarView);
@@ -151,7 +178,10 @@ export default function CalendarPage() {
     if (!isMobile) setNavOpen(false);
   }, [isMobile]);
 
-  const { data: evData, isFetching, error: evError } = useEvents(range ? { start: range.start, end: range.end } : null, visibleRefs);
+  const { data: evData, isFetching: evFetching, error: evError } = useEvents(range ? { start: range.start, end: range.end } : null, visibleRefs);
+  const { data: peopleData, isFetching: peopleFetching } = usePeopleEvents(range ? { start: range.start, end: range.end } : null, visiblePeople);
+  const isFetching = evFetching || (visiblePeople.length > 0 && peopleFetching);
+  const peopleResults = useMemo(() => new Map((peopleData?.people ?? []).map((p) => [p.address, p])), [peopleData]);
 
   // Einstellungen aus dem Server übernehmen, sobald sie geladen sind
   const viewTouched = useRef(false);
@@ -169,22 +199,29 @@ export default function CalendarPage() {
 
   const fcEvents = useMemo(() => {
     const out: (FcEventInput & { calKey: string })[] = [];
-    for (const ev of evData?.events ?? []) {
-      const key = calKey({ accountId: ev.accountId, calendarId: ev.calendarId });
+    const personEvents = visiblePeople.flatMap((a) => peopleResults.get(a)?.events ?? []);
+    for (const ev of [...(evData?.events ?? []), ...personEvents]) {
+      const key = calKeyOfEvent(ev);
       const cal = calendarMap.get(key);
+      if (ev.owner && !cal) continue; // Person inzwischen entfernt
       const color = eventColor(ev, cal, accountMap.get(ev.accountId));
+      const title = ev.title || '(Ohne Titel)';
       out.push({
         calKey: key,
         id: `${key}|${ev.id}`,
-        title: ev.title || '(Ohne Titel)',
+        // Überlagert: bei Terminen anderer Personen deren Vornamen voranstellen
+        title: ev.owner && mode === 'overlay' ? `${shortName(cal?.name ?? ev.owner)}: ${title}` : title,
         start: ev.start,
         end: ev.end,
         allDay: ev.allDay,
-        backgroundColor: color,
+        // Nur Frei/Gebucht: helle Kachel in der Farbe der Person (eigene Termine bleiben kräftig)
+        backgroundColor: ev.busyOnly ? `color-mix(in srgb, ${color} 22%, var(--k-surface))` : color,
         borderColor: color,
-        textColor: '#ffffff',
-        editable: !cal?.readOnly,
+        textColor: ev.busyOnly ? 'var(--k-fg)' : '#ffffff',
+        editable: !cal?.readOnly && !ev.owner,
         classNames: [
+          ev.owner ? 'is-person' : '',
+          ev.busyOnly ? 'is-busy-only' : '',
           ev.status === 'cancelled' ? 'is-cancelled' : '',
           ev.showAs === 'tentative' || ev.myResponse === 'tentative' ? 'is-tentative' : '',
           ev.showAs === 'free' ? 'is-free' : '',
@@ -196,7 +233,7 @@ export default function CalendarPage() {
       });
     }
     return out;
-  }, [evData, calendarMap, accountMap]);
+  }, [evData, peopleResults, visiblePeople, calendarMap, accountMap, mode]);
 
   /* ───────────── Navigation ───────────── */
 
@@ -264,13 +301,39 @@ export default function CalendarPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params, calLoading]);
 
+  /** Spalte einer Person (Ansicht „Nebeneinander“) → diese Person zum neuen Termin einladen */
+  const personDraft = (columnKey?: string): EditorInit['draft'] => {
+    const c = columnKey ? calendarMap.get(columnKey) : undefined;
+    return c?.accountId === PERSON_ACCOUNT ? { attendees: [{ address: c.id, name: c.name !== c.id ? c.name : undefined }] } : undefined;
+  };
+
   const onSelect = (arg: DateSelectArg, columnKey?: string) => {
     arg.view.calendar.unselect();
     let end = arg.end;
     // Ein einzelner Klick in der Wochenansicht → 1 Stunde statt 30 Minuten
     if (!arg.allDay && end.getTime() - arg.start.getTime() <= 30 * 60_000) end = addHours(arg.start, 1);
     setDetail(null);
-    setEditor({ start: arg.start, end, allDay: arg.allDay, calendarKey: columnKey && !calendarMap.get(columnKey)?.readOnly ? columnKey : writableDefault });
+    setEditor({
+      start: arg.start,
+      end,
+      allDay: arg.allDay,
+      calendarKey: columnKey && !calendarMap.get(columnKey)?.readOnly ? columnKey : writableDefault,
+      draft: personDraft(columnKey),
+    });
+  };
+
+  /** Termin mit Personen planen: neuer Termin mit ihnen als Teilnehmende, direkt in der Terminsuche */
+  const planWith = (attendees: EmailAddress[] = []) => {
+    setDetail(null);
+    setNavOpen(false);
+    setEditor({ calendarKey: writableDefault, draft: attendees.length ? { attendees } : undefined, findTime: true });
+  };
+
+  const savePeople = (next: CalendarPerson[]) =>
+    updateSettings.mutate({ calendarPeople: next }, { onError: (err) => toast.error(errorMessage(err)) });
+  const removePerson = (address: string) => {
+    savePeople(people.filter((p) => p.address.toLowerCase() !== address.toLowerCase()));
+    updateHidden((s) => s.delete(calKey({ accountId: PERSON_ACCOUNT, calendarId: address.toLowerCase() })));
   };
 
   /* ───────────── Rechtsklick auf einen Termin ───────────── */
@@ -279,13 +342,22 @@ export default function CalendarPage() {
   const ctx = useContextMenu();
   const evActions = useEventActions();
   const eventMenu = (ev: CalendarEvent): MenuItem[] => {
-    const cal = calendarMap.get(calKey({ accountId: ev.accountId, calendarId: ev.calendarId }));
-    const readOnly = !!cal?.readOnly;
+    const cal = calendarMap.get(calKeyOfEvent(ev));
+    const readOnly = !!cal?.readOnly || !!ev.owner;
     const meeting = eventMeeting(ev);
-    const canRespond = !ev.isOrganizer && (!!ev.myResponse || (ev.attendees?.length ?? 0) > 0);
-    const target = readOnly ? writableDefault : calKey({ accountId: ev.accountId, calendarId: ev.calendarId });
+    const canRespond = !ev.owner && !ev.isOrganizer && (!!ev.myResponse || (ev.attendees?.length ?? 0) > 0);
+    const target = ev.busyOnly ? '' : readOnly ? writableDefault : calKey({ accountId: ev.accountId, calendarId: ev.calendarId });
     return [
       { label: 'Details anzeigen', icon: <Eye />, onClick: () => setDetail(ev) },
+      ...(ev.owner
+        ? [
+            {
+              label: `Termin mit ${shortName(cal?.name ?? ev.owner)} planen`,
+              icon: <CalendarSearch />,
+              onClick: () => planWith([{ address: ev.owner!, name: cal?.name !== ev.owner ? cal?.name : undefined }]),
+            },
+          ]
+        : []),
       ...(readOnly
         ? []
         : [
@@ -377,12 +449,13 @@ export default function CalendarPage() {
     const start = allDay ? new Date(`${date}T00:00:00`) : new Date(`${date}T${time}`);
     if (Number.isNaN(start.getTime())) return;
     const target = columnKey && !calendarMap.get(columnKey)?.readOnly ? columnKey : writableDefault;
+    const draft = personDraft(columnKey);
     const create = (allDayEvent: boolean) => {
       setDetail(null);
       setEditor(
         allDayEvent
-          ? { start: new Date(`${date}T00:00:00`), end: addDays(new Date(`${date}T00:00:00`), 1), allDay: true, calendarKey: target }
-          : { start, end: addHours(start, 1), allDay: false, calendarKey: target },
+          ? { start: new Date(`${date}T00:00:00`), end: addDays(new Date(`${date}T00:00:00`), 1), allDay: true, calendarKey: target, draft }
+          : { start, end: addHours(start, 1), allDay: false, calendarKey: target, draft },
       );
     };
     const dayLabel = format(start, 'EEEE, d. MMMM', { locale: de });
@@ -516,6 +589,9 @@ export default function CalendarPage() {
         <Button variant="primary" className="w-full justify-center" icon={<Plus className="h-4 w-4" />} onClick={newEvent} disabled={noCalendars}>
           Neuer Termin
         </Button>
+        <Button className="mt-2 w-full justify-center" icon={<CalendarSearch className="h-4 w-4" />} onClick={() => planWith()} disabled={noCalendars}>
+          Terminsuche
+        </Button>
       </div>
       {isMobile && (
         <div className="px-3 pb-3">
@@ -555,6 +631,21 @@ export default function CalendarPage() {
             }
           />
         ))}
+        {!calLoading && (
+          <PeopleGroup
+            calendars={personCals}
+            hidden={hidden}
+            results={peopleResults}
+            loading={peopleFetching}
+            collapsed={collapsed.has(PERSON_ACCOUNT)}
+            onToggleCollapsed={() => updateCollapsed((s) => (s.has(PERSON_ACCOUNT) ? s.delete(PERSON_ACCOUNT) : s.add(PERSON_ACCOUNT)))}
+            onToggle={(key) => updateHidden((s) => (s.has(key) ? s.delete(key) : s.add(key)))}
+            onAdd={() => setAddPerson(true)}
+            onRemove={removePerson}
+            onPlan={(c) => planWith([{ address: c.id, name: c.name !== c.id ? c.name : undefined }])}
+            onOpenMenu={(e, items) => ctx.open(e, items)}
+          />
+        )}
         {accountErrors.length > 0 && (
           <div className="mt-2 space-y-1">
             {dedupeErrors(accountErrors).map((e) => (
@@ -675,7 +766,9 @@ export default function CalendarPage() {
                     <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3" style={{ boxShadow: `inset 0 3px 0 ${color}` }}>
                       <ColorDot color={color} />
                       <span className="truncate text-sm font-medium">{cal.name}</span>
-                      <span className="truncate text-xs text-muted">{acc?.name}</span>
+                      <span className="truncate text-xs text-muted">
+                        {cal.accountId === PERSON_ACCOUNT ? accessLabel(peopleResults.get(cal.id)) : acc?.name}
+                      </span>
                     </div>
                     <div className="kuvert-cal min-h-0 flex-1" onContextMenu={(e) => slotMenu(e, key)}>
                       <FullCalendar
@@ -704,7 +797,7 @@ export default function CalendarPage() {
       {detail && (
         <EventDetails
           event={detail}
-          calendar={calendarMap.get(calKey({ accountId: detail.accountId, calendarId: detail.calendarId }))}
+          calendar={calendarMap.get(calKeyOfEvent(detail))}
           account={accountMap.get(detail.accountId)}
           onClose={() => setDetail(null)}
           onEdit={(ev, split) => {
@@ -721,6 +814,21 @@ export default function CalendarPage() {
           accountMap={accountMap}
           defaultCalendarKey={writableDefault}
           onClose={() => setEditor(null)}
+        />
+      )}
+      {addPerson && (
+        <AddPersonDialog
+          onClose={() => setAddPerson(false)}
+          onAdd={(list) => {
+            const known = new Set(people.map((p) => p.address.toLowerCase()));
+            const added = list.filter((a) => !known.has(a.address.toLowerCase())).map((a) => ({ address: a.address.toLowerCase(), name: a.name }));
+            if (people.length + added.length > 30) {
+              toast.error('Höchstens 30 Personenkalender');
+              return;
+            }
+            if (added.length) savePeople([...people, ...added]);
+            setAddPerson(false);
+          }}
         />
       )}
       {dialog}
@@ -792,5 +900,133 @@ function CalendarGroup({
         </ul>
       )}
     </div>
+  );
+}
+
+/** Vorname bzw. erster Teil einer Adresse – für Präfixe in der überlagerten Ansicht */
+function shortName(name: string): string {
+  return name.split(/[\s@.]/)[0] || name;
+}
+
+function accessLabel(r?: PersonCalendarResult): string {
+  if (!r) return 'Person';
+  if (r.access === 'full') return 'freigegebener Kalender';
+  if (r.access === 'freebusy') return 'nur Frei/Gebucht';
+  return 'keine Daten';
+}
+
+/** Seitenleiste: Kalender anderer Personen */
+function PeopleGroup({
+  calendars,
+  hidden,
+  results,
+  loading,
+  collapsed,
+  onToggleCollapsed,
+  onToggle,
+  onAdd,
+  onRemove,
+  onPlan,
+  onOpenMenu,
+}: {
+  calendars: CalendarInfo[];
+  hidden: Set<string>;
+  results: Map<string, PersonCalendarResult>;
+  loading: boolean;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  onToggle: (key: string) => void;
+  onAdd: () => void;
+  onRemove: (address: string) => void;
+  onPlan: (c: CalendarInfo) => void;
+  onOpenMenu: (e: ReactMouseEvent, items: MenuItem[]) => void;
+}) {
+  return (
+    <div className="mb-2">
+      <div className="group flex items-center gap-1 rounded-md px-1 py-1 hover:bg-hover">
+        <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" onClick={onToggleCollapsed}>
+          <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 text-muted transition-transform', collapsed && '-rotate-90')} />
+          <span className="truncate text-xs font-semibold uppercase tracking-wide text-muted">Personen</span>
+        </button>
+        <button type="button" className="rounded p-0.5 text-muted hover:text-fg" onClick={onAdd} title="Kalender einer Person öffnen">
+          <UserPlus className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {!collapsed && (
+        <ul className="mt-0.5">
+          {calendars.length === 0 && (
+            <li>
+              <button type="button" onClick={onAdd} className="w-full rounded-md px-2 py-1 text-left text-xs text-muted hover:bg-hover hover:text-fg">
+                Kalender von Kolleg:innen mit anzeigen …
+              </button>
+            </li>
+          )}
+          {calendars.map((c) => {
+            const key = calKeyOf(c);
+            const checked = !hidden.has(key);
+            const r = results.get(c.id);
+            const note = !checked || !r ? null : r.access === 'full' ? null : r.access === 'freebusy' ? 'Frei/Gebucht' : 'keine Daten';
+            const menu: MenuItem[] = [
+              { label: 'Termin planen', icon: <CalendarSearch />, onClick: () => onPlan(c) },
+              { label: 'Adresse kopieren', icon: <Copy />, onClick: () => void copyText(c.id, 'Adresse kopiert') },
+              { divider: true, label: '' },
+              { label: 'Entfernen', icon: <UserMinus />, danger: true, onClick: () => onRemove(c.id) },
+            ];
+            return (
+              <li key={key} className="group/p" onContextMenu={(e) => onOpenMenu(e, menu)}>
+                <label
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-sm hover:bg-hover"
+                  title={`${c.id}${r ? ` – ${accessLabel(r)}` : ''}${r?.error ? `\n${r.error}` : ''}`}
+                >
+                  <input type="checkbox" checked={checked} onChange={() => onToggle(key)} className="h-3.5 w-3.5 rounded" style={{ accentColor: c.color }} />
+                  <span className={cn('min-w-0 flex-1 truncate', !checked && 'text-muted')}>{c.name}</span>
+                  {checked && loading && !r ? (
+                    <Spinner className="h-3 w-3" />
+                  ) : note ? (
+                    <span className={cn('text-[10px]', r?.access === 'none' ? 'text-danger' : 'text-muted')}>{note}</span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="hidden rounded p-0.5 text-muted hover:text-danger group-hover/p:block"
+                    title="Entfernen"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onRemove(c.id);
+                    }}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function AddPersonDialog({ onClose, onAdd }: { onClose: () => void; onAdd: (list: EmailAddress[]) => void }) {
+  const [list, setList] = useState<EmailAddress[]>([]);
+  return (
+    <Modal
+      open
+      size="md"
+      onClose={onClose}
+      title="Kalender einer Person öffnen"
+      description="Hat die Person ihren Kalender für dich freigegeben, siehst du ihre Termine. Sonst zeigt Kuvert – soweit dein Konto es darf – nur, wann sie frei oder gebucht ist."
+      footer={
+        <>
+          <Button onClick={onClose}>Abbrechen</Button>
+          <Button variant="primary" disabled={list.length === 0} onClick={() => onAdd(list)}>
+            Hinzufügen
+          </Button>
+        </>
+      }
+    >
+      <div className="rounded-md border border-border bg-surface">
+        <AddressInput autoFocus value={list} onChange={setList} placeholder="Name oder E-Mail-Adresse …" />
+      </div>
+    </Modal>
   );
 }

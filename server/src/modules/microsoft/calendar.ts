@@ -2,12 +2,13 @@
  * Kalender-Provider für Microsoft Graph (inkl. Teams-Besprechungen und
  * Kalendern freigegebener Postfächer). Kalender-IDs: "me|<id>" bzw. "<shared>|<id>".
  */
-import type { Attendee, AttendeeStatus, CalendarEvent, CalendarInfo, EventInput, EventResponse, ShowAs } from '@kuvert/shared';
-import { AuthError, BadRequestError } from '../../core/errors.js';
+import type { Attendee, AttendeeStatus, BusySlot, BusyStatus, CalendarEvent, CalendarInfo, EventInput, EventResponse, PersonAvailability, ShowAs } from '@kuvert/shared';
+import { WEEKDAYS, expandWorkingHours, splitRange } from '../../core/availability.js';
+import { AppError, AuthError, BadRequestError } from '../../core/errors.js';
 import { htmlToPlainText } from '../../core/mime.js';
 import type { AccountContext } from '../../core/module.js';
 import type { CalendarProvider } from '../../core/providers.js';
-import { addDays, decId, enc, encId, escapeHtml, fromGraphDateTime, localDate, mbPath, qs, toGraphZoned, type GraphClient } from './graph.js';
+import { addDays, decId, enc, encId, escapeHtml, fromGraphDateTime, localDate, mbPath, qs, toGraphUtc, toGraphZoned, type GraphClient } from './graph.js';
 import { TeamsMeetingsProvider } from './meetings.js';
 import { graphToRrule, rruleToGraph, type GraphRecurrence } from './recurrence.js';
 
@@ -113,6 +114,15 @@ const RESPONSE_MAP: Record<string, AttendeeStatus> = {
 };
 
 const SHOW_AS: ShowAs[] = ['free', 'busy', 'tentative', 'oof', 'workingElsewhere'];
+const BUSY_STATUS: BusyStatus[] = ['busy', 'tentative', 'oof', 'workingElsewhere'];
+
+/** Antwort von getSchedule (Frei/Gebucht samt Arbeitszeiten) je Person */
+interface GSchedule {
+  scheduleId: string;
+  error?: { message?: string; responseCode?: string } | null;
+  scheduleItems?: { status?: string; start?: GDateTime; end?: GDateTime; subject?: string; location?: string; isPrivate?: boolean }[];
+  workingHours?: { daysOfWeek?: string[]; startTime?: string; endTime?: string; timeZone?: { name?: string } } | null;
+}
 
 const isDateOnly = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s);
 
@@ -451,6 +461,68 @@ export class GraphCalendarProvider implements CalendarProvider {
   async deleteEvent(calendarId: string, eventId: string): Promise<void> {
     const c = decId(calendarId);
     await this.graph.raw(`${mbPath(c.mb)}/events/${enc(eventId)}`, { method: 'DELETE' });
+  }
+
+  /* ───────────── Kalender anderer Personen ───────────── */
+
+  async listPersonEvents(address: string, range: { start: string; end: string }): Promise<CalendarEvent[] | null> {
+    const mb = address.trim().toLowerCase();
+    const url = `${mbPath(mb)}/calendar/calendarView${qs({
+      startDateTime: new Date(range.start).toISOString(),
+      endDateTime: new Date(range.end).toISOString(),
+      $top: 250,
+      $select: EVENT_SELECT,
+    })}`;
+    try {
+      const events = await this.graph.all<GEvent>(url, { prefer: UTC_PREFER }, 3000);
+      const calendarId = encId(mb, 'calendar');
+      // Antwortstatus/Organisator beziehen sich auf die Person, nicht auf uns
+      return events.map((e) => ({ ...this.toEvent(e, calendarId), owner: mb, myResponse: undefined, isOrganizer: false }));
+    } catch (err) {
+      // Kein Lesezugriff (nur Frei/Gebucht freigegeben) bzw. Person nicht im Verzeichnis
+      if (!(err instanceof AuthError) && err instanceof AppError && [400, 403, 404].includes(err.status)) return null;
+      throw err;
+    }
+  }
+
+  async getAvailability(addresses: string[], range: { start: string; end: string }, timeZone: string): Promise<PersonAvailability[]> {
+    const byAddr = new Map<string, PersonAvailability>();
+    const list = [...new Set(addresses.map((a) => a.trim().toLowerCase()).filter(Boolean))];
+    for (let i = 0; i < list.length; i += 20) {
+      const chunk = list.slice(i, i + 20);
+      // getSchedule erlaubt höchstens 62 Tage je Abfrage
+      for (const piece of splitRange(range, 60)) {
+        const res = await this.graph.json<{ value?: GSchedule[] }>('/me/calendar/getSchedule', {
+          method: 'POST',
+          prefer: ['outlook.timezone="UTC"'],
+          body: { schedules: chunk, startTime: toGraphUtc(piece.start), endTime: toGraphUtc(piece.end), availabilityViewInterval: 30 },
+        });
+        for (const sch of res.value ?? []) {
+          const addr = sch.scheduleId.toLowerCase();
+          const entry = byAddr.get(addr) ?? { address: addr, accountId: this.ctx.account.id, status: 'ok', busy: [] };
+          byAddr.set(addr, entry);
+          if (sch.error) {
+            entry.status = 'unknown';
+            entry.error = sch.error.message || sch.error.responseCode || 'Keine Frei/Gebucht-Daten';
+            continue;
+          }
+          for (const it of sch.scheduleItems ?? []) {
+            if (!BUSY_STATUS.includes(it.status as BusyStatus)) continue;
+            const slot: BusySlot = { start: fromGraphDateTime(it.start), end: fromGraphDateTime(it.end), status: it.status as BusyStatus };
+            if (!it.isPrivate && it.subject) slot.title = it.subject;
+            if (!it.isPrivate && it.location) slot.location = it.location;
+            if (slot.start && slot.end) entry.busy.push(slot);
+          }
+          const wh = sch.workingHours;
+          if (wh?.daysOfWeek?.length) {
+            const days = wh.daysOfWeek.map((d) => WEEKDAYS.indexOf(d.toLowerCase() as (typeof WEEKDAYS)[number])).filter((d) => d >= 0);
+            const hours = expandWorkingHours({ days, start: wh.startTime, end: wh.endTime, timeZone: wh.timeZone?.name }, piece, timeZone);
+            entry.workingHours = [...(entry.workingHours ?? []), ...hours];
+          }
+        }
+      }
+    }
+    return list.map((a) => byAddr.get(a) ?? { address: a, accountId: this.ctx.account.id, status: 'unknown', busy: [] });
   }
 
   async respondToEvent(calendarId: string, eventId: string, response: EventResponse, comment?: string): Promise<void> {
